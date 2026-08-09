@@ -320,7 +320,7 @@ export function SettingsPage() {
 
   return (
     <AppShell active="系统设置">
-      <main className="content settings-page settings-control-center">
+      <main className="content settings-page settings-control-center institutional-workspace">
         <ResearchPageHeader
           code="SYSTEM CONTROL PLANE · CONFIGURATION"
           title="系统设置"

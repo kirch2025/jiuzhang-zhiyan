@@ -376,7 +376,7 @@ export function PortfolioRiskWorkspace() {
 
   return (
     <AppShell active="组合与风险">
-      <main className="portfolio-risk-workspace">
+      <main className="portfolio-risk-workspace institutional-workspace">
         <ResearchPageHeader
           code={`PORTFOLIO RISK CONTROL · ${overview?.model_version ?? "EVIDENCE PENDING"}`}
           title="组合与风险"

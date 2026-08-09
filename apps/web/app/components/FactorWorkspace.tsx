@@ -436,7 +436,7 @@ export function FactorWorkspace() {
 
   return (
     <AppShell active="因子研究">
-      <main className="content governance-workspace factor-workspace market-research-terminal">
+      <main className="content governance-workspace factor-workspace market-research-terminal institutional-workspace">
         <ResearchPageHeader
           code="FACTOR RESEARCH LAB · EVIDENCE V2"
           title="因子研究"

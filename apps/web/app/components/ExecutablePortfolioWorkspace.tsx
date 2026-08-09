@@ -536,7 +536,7 @@ export function ExecutablePortfolioWorkspace() {
 
   return (
     <AppShell active="策略实验室">
-      <main className="content governance-workspace market-research-terminal">
+      <main className="content governance-workspace strategy-laboratory-workspace market-research-terminal institutional-workspace">
         <ResearchPageHeader
           code="JZ EXECUTABLE PORTFOLIO · MODEL V1.3"
           title="策略实验室"

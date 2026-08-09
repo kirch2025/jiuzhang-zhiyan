@@ -1139,8 +1139,41 @@ test("keeps five core research workspaces on one decision-first visual contract"
   assert.match(ai, /不直连数据库、不运行未验收代码/);
   assert.match(styles, /\.research-decision-bar/);
   assert.match(styles, /\.research-decision-grid/);
+  assert.match(styles, /\.research-decision-bar\s*\{[^}]*margin:\s*18px 0/s);
+  assert.match(styles, /@media \(max-width: 760px\)[\s\S]*\.research-decision-bar\s*\{\s*margin:\s*14px 0/);
+  assert.match(styles, /--font-display:\s*var\(--font-ui\)/);
+  assert.match(styles, /--font-mono:\s*var\(--font-number\)/);
+  assert.match(styles, /--type-section-title:\s*20px/);
+  assert.match(styles, /Institutional workspace typography contract/);
+  assert.match(strategy, /strategy-laboratory-workspace/);
   assert.match(styles, /\.strategy-gate-details/);
   assert.match(styles, /\.top-actions \.snapshot-chip\s*\{\s*display:\s*none/);
+});
+
+test("applies one institutional typography contract to every primary workspace", async () => {
+  const workspaces = await Promise.all(
+    [
+      dashboardUrl,
+      marketWorkspaceUrl,
+      governanceWorkspaceUrl,
+      screenerWorkspaceUrl,
+      factorWorkspaceUrl,
+      executablePortfolioWorkspaceUrl,
+      backtestCenterWorkspaceUrl,
+      portfolioRiskWorkspaceUrl,
+      jiuzhangAiWorkspaceUrl,
+      settingsUrl,
+    ].map((url) => readFile(url, "utf8")),
+  );
+  const styles = await readFile(stylesUrl, "utf8");
+
+  for (const workspace of workspaces) {
+    assert.match(workspace, /institutional-workspace/);
+  }
+  assert.match(styles, /\.institutional-workspace h2/);
+  assert.match(styles, /\.institutional-workspace h3/);
+  assert.match(styles, /\.institutional-workspace :is\(button, input, select, textarea\)/);
+  assert.match(styles, /\.institutional-workspace :is\(table, \[role="table"\]\)/);
 });
 
 test("builds a governed multi-horizon backtest center without invented performance", async () => {

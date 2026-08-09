@@ -222,7 +222,7 @@ export function JiuzhangAiWorkspace() {
 
   return (
     <AppShell active="九章AI">
-      <main className="jiuzhang-ai-workspace">
+      <main className="jiuzhang-ai-workspace institutional-workspace">
         <ResearchPageHeader
           code={`JIUZHANG AI · ${model?.model ?? "MIMO PENDING"}`}
           title="九章AI"

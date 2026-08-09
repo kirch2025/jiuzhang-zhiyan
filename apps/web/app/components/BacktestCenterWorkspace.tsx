@@ -639,7 +639,7 @@ export function BacktestCenterWorkspace() {
 
   return (
     <AppShell active="回测中心">
-      <main className="backtest-center-workspace">
+      <main className="backtest-center-workspace institutional-workspace">
         <ResearchPageHeader
           code={`BACKTEST CENTER · ${state?.engine_version ?? "P2 CONTRACT"}`}
           title="回测中心"

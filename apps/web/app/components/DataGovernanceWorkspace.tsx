@@ -499,7 +499,7 @@ export function DataGovernanceWorkspace() {
 
   return (
     <AppShell active="数据治理">
-      <main className="content governance-workspace dg-workspace market-research-terminal">
+      <main className="content governance-workspace dg-workspace market-research-terminal institutional-workspace">
         <ResearchPageHeader
           code="DATA GOVERNANCE · AUTHORITATIVE EVIDENCE"
           title="数据治理"

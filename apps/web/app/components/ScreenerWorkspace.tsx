@@ -638,7 +638,7 @@ export function ScreenerWorkspace() {
 
   return (
     <AppShell active="智能选股">
-      <main className="screener-workspace">
+      <main className="screener-workspace institutional-workspace">
         <ResearchPageHeader
           code="ALPHA ASSEMBLY WORKBENCH"
           title="智能选股"

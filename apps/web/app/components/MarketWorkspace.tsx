@@ -325,7 +325,7 @@ export function MarketWorkspace() {
 
   return (
     <AppShell active="行情中心" showMarketStrip>
-      <main className="content market-workspace market-research-terminal">
+      <main className="content market-workspace market-research-terminal institutional-workspace">
         <ResearchPageHeader
           code="MARKET INTELLIGENCE TERMINAL"
           title="行情中心"

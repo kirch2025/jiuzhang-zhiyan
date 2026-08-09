@@ -14,7 +14,7 @@ const cockpitViews = [
 export function Dashboard() {
   return (
     <AppShell active="市场驾驶舱" showMarketStrip>
-      <main className="content terminal-dashboard cockpit-dashboard market-research-terminal">
+      <main className="content terminal-dashboard cockpit-dashboard market-research-terminal institutional-workspace">
         <ResearchPageHeader
           code="MARKET CONTROL PLANE"
           title="市场驾驶舱"
