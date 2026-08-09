@@ -1,0 +1,869 @@
+"use client";
+
+import { type CSSProperties, useEffect, useMemo, useState } from "react";
+import { AppShell } from "./AppShell";
+import { ResearchPageHeader } from "./ResearchPageHeader";
+import { authFetch } from "./ApplicationAuthGate";
+import {
+  SecurityResearchDrawer,
+  type SecuritySelection,
+} from "./SecurityResearchDrawer";
+
+const API_BASE = "/api/v1";
+
+type FactorCode =
+  | "momentum_20"
+  | "reversal_5"
+  | "volatility_20"
+  | "liquidity_20"
+  | "size_log_mv";
+
+type FactorWeight = {
+  factor_code: FactorCode;
+  weight: number;
+  orientation: "high" | "low";
+};
+
+type Filters = {
+  minimum_listing_trade_days: number;
+  exchanges: Array<"SH" | "SZ" | "BJ">;
+  minimum_market_value_yi: number | null;
+  maximum_market_value_yi: number | null;
+  maximum_pe_ttm: number | null;
+  minimum_dividend_yield_ttm: number | null;
+  minimum_amount_yi: number | null;
+};
+
+type FactorDefinition = {
+  factor_code: FactorCode;
+  factor_name: string;
+  category: string;
+  formula: string;
+  version: string;
+  research_direction: "positive" | "negative" | "research";
+  governance_note: string;
+};
+
+type TemplateState = {
+  template_code: string;
+  name: string;
+  description: string;
+  availability: "available" | "research_only" | "blocked";
+  factors: FactorWeight[];
+  filters: Filters;
+  boundary: string;
+};
+
+type Configuration = {
+  snapshot_id: string;
+  as_of_date: string;
+  factor_version: string;
+  preprocessing_version: string;
+  factors: FactorDefinition[];
+  templates: TemplateState[];
+  mandatory_gates: string[];
+  scoring_boundary: string;
+};
+
+type Evaluation = {
+  run_id: string;
+  snapshot_id: string;
+  as_of_date: string;
+  factor_trade_date: string;
+  signal_available_date: string | null;
+  preprocessing_version: string;
+  factor_version: string;
+  scoring_method: string;
+  funnel: Array<{ stage: string; label: string; count: number; removed_count: number }>;
+  items: Array<{
+    rank: number;
+    ts_code: string;
+    name: string;
+    industry: string | null;
+    exchange: string;
+    close: string;
+    pct_change: string | null;
+    amount_yi: string;
+    total_market_value_yi: string | null;
+    pe_ttm: string | null;
+    dividend_yield_ttm: string | null;
+    listing_trade_day_number: number;
+    composite_score: number;
+    factor_values: Record<string, number>;
+    factor_contributions: Record<string, number>;
+    challenger_scores?: {
+      factor_trade_date?: string;
+      signal_available_date?: string;
+      consensus?: "both_high" | "both_low" | "divergent" | "neutral" | "single_model";
+      algorithms?: Record<string, {
+        universe_rank: number;
+        universe_percentile: number;
+        universe_count: number;
+        model_version: string;
+      }>;
+      research_only?: boolean;
+      affects_ranking?: false;
+    };
+  }>;
+  venn_factors: FactorCode[];
+  venn_segments: Array<{ membership: string; count: number }>;
+  profile: {
+    selected_count: number;
+    industry_count: number;
+    top_industry: string | null;
+    top_industry_share: number | null;
+    median_market_value_yi: string | null;
+    median_pe_ttm: string | null;
+    average_pct_change: string | null;
+    average_factor_exposures: Record<string, number>;
+    style_labels: string[];
+  };
+  attribution: Array<{
+    factor_code: FactorCode;
+    factor_name: string;
+    observation_count: number;
+    mean_rank_ic: number | null;
+    mean_long_short_return: number | null;
+    weighted_rank_ic_proxy: number | null;
+  }>;
+  result_boundary: string;
+};
+
+type FinancialQuality = {
+  run_id: string;
+  as_of_date: string;
+  factor_trade_date: string;
+  total_count: number;
+  accounting_coverage_count: number;
+  valuation_coverage_count: number;
+  evidence_boundary: string;
+  items: Array<{
+    rank: number;
+    ts_code: string;
+    name: string;
+    industry: string | null;
+    report_period: string | null;
+    announcement_date: string | null;
+    known_at: string | null;
+    source: string | null;
+    source_version: string | null;
+    report_type: "annual" | "semiannual" | "quarterly" | "other" | null;
+    data_status: "verified" | "partial" | "stale" | "unavailable";
+    revenue: string | null;
+    revenue_yoy: string | null;
+    net_profit_parent: string | null;
+    net_profit_parent_yoy: string | null;
+    deducted_net_profit: string | null;
+    deducted_net_profit_yoy: string | null;
+    roe: string | null;
+    gross_margin: string | null;
+    net_margin: string | null;
+    operating_cash_flow: string | null;
+    operating_cash_flow_to_net_profit: string | null;
+    debt_to_assets: string | null;
+    current_ratio: string | null;
+    eps: string | null;
+    pe_ttm: string | null;
+    pb: string | null;
+    dividend_yield_ttm: string | null;
+    risk_flags: string[];
+  }>;
+};
+
+type ShareholderFactorReadiness = {
+  status: "not_ready" | "research_only";
+  universe_count: number;
+  number_security_count: number;
+  float_holder_security_count: number;
+  coverage_ratio: number;
+  production_scoring_enabled: false;
+  production_weight: number;
+  research_weight_ceiling: number;
+  locked_items: string[];
+  evidence_boundary: string;
+};
+
+const DEFAULT_FILTERS: Filters = {
+  minimum_listing_trade_days: 60,
+  exchanges: ["SH", "SZ"],
+  minimum_market_value_yi: null,
+  maximum_market_value_yi: null,
+  maximum_pe_ttm: null,
+  minimum_dividend_yield_ttm: null,
+  minimum_amount_yi: 0.5,
+};
+
+const DEFAULT_FACTORS: FactorWeight[] = [
+  { factor_code: "reversal_5", weight: 60, orientation: "high" },
+  { factor_code: "volatility_20", weight: 40, orientation: "low" },
+];
+
+function numeric(value: string): number | null {
+  if (value.trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatNumber(value: number | string | null, digits = 2) {
+  if (value === null) return "—";
+  return Number(value).toLocaleString("zh-CN", { maximumFractionDigits: digits });
+}
+
+function formatYi(value: string | null) {
+  if (value === null) return "—";
+  return `${formatNumber(Number(value) / 100_000_000)} 亿`;
+}
+
+const FINANCIAL_STATUS_LABELS: Record<
+  FinancialQuality["items"][number]["data_status"],
+  string
+> = {
+  verified: "已核验",
+  partial: "字段不完整",
+  stale: "财报偏旧",
+  unavailable: "尚未接入",
+};
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : "智能选股服务暂不可用";
+}
+
+function markdownCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  return String(value)
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, "<br>");
+}
+
+function signed(value: number, digits = 4): string {
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
+}
+
+function downloadMarkdown(filename: string, content: string): void {
+  const url = URL.createObjectURL(
+    new Blob([`\uFEFF${content}`], { type: "text/markdown;charset=utf-8" }),
+  );
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+export function ScreenerWorkspace() {
+  const [configuration, setConfiguration] = useState<Configuration>();
+  const [factors, setFactors] = useState<FactorWeight[]>(DEFAULT_FACTORS);
+  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
+  const [neutralized, setNeutralized] = useState(true);
+  const [resultLimit, setResultLimit] = useState(50);
+  const [evaluation, setEvaluation] = useState<Evaluation>();
+  const [message, setMessage] = useState("正在装载受治理因子与统一研究快照");
+  const [loading, setLoading] = useState(false);
+  const [selection, setSelection] = useState<SecuritySelection>();
+  const [resultView, setResultView] = useState<"ranking" | "financial">("ranking");
+  const [financialQuality, setFinancialQuality] = useState<FinancialQuality>();
+  const [financialLoading, setFinancialLoading] = useState(false);
+  const [financialMessage, setFinancialMessage] = useState("");
+  const [exportingMarkdown, setExportingMarkdown] = useState<
+    "ranking" | "financial" | null
+  >(null);
+  const [shareholderReadiness, setShareholderReadiness] =
+    useState<ShareholderFactorReadiness>();
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${API_BASE}/screener/configuration`)
+      .then(async (response) => {
+        if (!response.ok) {
+          const body = (await response.json().catch(() => ({}))) as { detail?: string };
+          throw new Error(body.detail || "选股配置读取失败");
+        }
+        return response.json() as Promise<Configuration>;
+      })
+      .then((next) => {
+        if (cancelled) return;
+        setConfiguration(next);
+        setMessage(`可信快照 ${next.as_of_date} · ${next.factors.length} 个可计算因子`);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setMessage(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    authFetch(`${API_BASE}/factors/research/shareholders`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("股东结构研究状态读取失败");
+        return response.json() as Promise<ShareholderFactorReadiness>;
+      })
+      .then((next) => {
+        if (!cancelled) setShareholderReadiness(next);
+      })
+      .catch(() => {
+        if (!cancelled) setShareholderReadiness(undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const definitionByCode = useMemo(
+    () =>
+      new Map(
+        (configuration?.factors ?? []).map((factor) => [factor.factor_code, factor]),
+      ),
+    [configuration],
+  );
+  const weightTotal = factors.reduce((total, factor) => total + factor.weight, 0);
+
+  function applyTemplate(template: TemplateState) {
+    if (template.availability === "blocked") return;
+    setFactors(template.factors.map((factor) => ({ ...factor })));
+    setFilters({ ...template.filters, exchanges: [...template.filters.exchanges] });
+    setEvaluation(undefined);
+    setMessage(`${template.name}已装载 · ${template.boundary}`);
+  }
+
+  function toggleFactor(code: FactorCode) {
+    setFactors((current) => {
+      if (current.some((item) => item.factor_code === code)) {
+        return current.length === 1
+          ? current
+          : current.filter((item) => item.factor_code !== code);
+      }
+      return [...current, { factor_code: code, weight: 20, orientation: "high" }];
+    });
+    setEvaluation(undefined);
+  }
+
+  function updateFactor(code: FactorCode, patch: Partial<FactorWeight>) {
+    setFactors((current) =>
+      current.map((item) =>
+        item.factor_code === code ? { ...item, ...patch } : item,
+      ),
+    );
+    setEvaluation(undefined);
+  }
+
+  function updateFilter<K extends keyof Filters>(key: K, value: Filters[K]) {
+    setFilters((current) => ({ ...current, [key]: value }));
+    setEvaluation(undefined);
+  }
+
+  async function evaluate() {
+    if (!configuration || loading) return;
+    if (weightTotal <= 0) {
+      setMessage("因子权重合计必须大于0");
+      return;
+    }
+    setLoading(true);
+    setMessage("正在按统一快照执行门禁、过滤和多因子合成");
+    try {
+      const response = await authFetch(`${API_BASE}/screener/evaluate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          as_of_date: configuration.as_of_date,
+          use_size_neutralized: neutralized,
+          factors,
+          filters,
+          result_limit: resultLimit,
+        }),
+      });
+      const body = (await response.json().catch(() => ({}))) as
+        | Evaluation
+        | { detail?: string };
+      if (!response.ok) {
+        throw new Error("detail" in body ? body.detail : "可信筛选执行失败");
+      }
+      const next = body as Evaluation;
+      setEvaluation(next);
+      setResultView("ranking");
+      setFinancialQuality(undefined);
+      setFinancialMessage("");
+      setMessage(
+        `筛选完成 · ${next.profile.selected_count} 只候选 · 结果指纹 ${next.run_id.slice(0, 8)}`,
+      );
+    } catch (error: unknown) {
+      setMessage(errorMessage(error));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function loadFinancialQuality(current: Evaluation): Promise<FinancialQuality> {
+    if (financialQuality?.run_id === current.run_id) return financialQuality;
+    const response = await authFetch(
+      `${API_BASE}/screener/evaluations/${current.run_id}/financial-quality`,
+    );
+    const body = (await response.json().catch(() => ({}))) as
+      | FinancialQuality
+      | { detail?: string };
+    if (!response.ok) {
+      throw new Error("detail" in body ? body.detail : "财报证据读取失败");
+    }
+    const next = body as FinancialQuality;
+    setFinancialQuality(next);
+    return next;
+  }
+
+  async function showFinancialQuality() {
+    if (!evaluation) return;
+    setResultView("financial");
+    if (financialQuality?.run_id === evaluation.run_id || financialLoading) return;
+    setFinancialLoading(true);
+    setFinancialMessage("正在核对候选池的财报历史时点与估值快照");
+    try {
+      await loadFinancialQuality(evaluation);
+      setFinancialMessage("");
+    } catch (error: unknown) {
+      setFinancialMessage(errorMessage(error));
+    } finally {
+      setFinancialLoading(false);
+    }
+  }
+
+  function exportContext(current: Evaluation) {
+    const factorRows = factors.map((factor) => {
+      const definition = definitionByCode.get(factor.factor_code);
+      return `| ${markdownCell(definition?.factor_name ?? factor.factor_code)} | ${markdownCell(factor.factor_code)} | ${factor.weight}% | ${factor.orientation === "high" ? "高暴露优先" : "低暴露优先"} |`;
+    });
+    const filterSummary = [
+      `上市交易日 ≥ ${filters.minimum_listing_trade_days}`,
+      `交易所 ${filters.exchanges.join("/")}`,
+      filters.minimum_amount_yi === null ? null : `成交额 ≥ ${filters.minimum_amount_yi} 亿元`,
+      filters.minimum_market_value_yi === null ? null : `市值 ≥ ${filters.minimum_market_value_yi} 亿元`,
+      filters.maximum_market_value_yi === null ? null : `市值 ≤ ${filters.maximum_market_value_yi} 亿元`,
+      filters.maximum_pe_ttm === null ? null : `PE TTM ≤ ${filters.maximum_pe_ttm}`,
+      filters.minimum_dividend_yield_ttm === null ? null : `股息率 TTM ≥ ${filters.minimum_dividend_yield_ttm}%`,
+    ].filter((value): value is string => value !== null).join("；");
+    const generatedAt = new Intl.DateTimeFormat("zh-CN", {
+      dateStyle: "medium",
+      timeStyle: "medium",
+      hour12: false,
+    }).format(new Date());
+    const header = [
+      `> 导出时间：${generatedAt}  `,
+      `> 研究截止：${current.as_of_date}  `,
+      `> 因子交易日：${current.factor_trade_date}  `,
+      `> 运行 ID：${current.run_id}`,
+    ];
+    return { factorRows, filterSummary, header };
+  }
+
+  function exportRankingMarkdown() {
+    if (!evaluation || exportingMarkdown) return;
+    setExportingMarkdown("ranking");
+    try {
+      const context = exportContext(evaluation);
+      const candidateRows = evaluation.items.map((item) => {
+        const exposures = Object.entries(item.factor_values)
+          .map(([code, value]) => `${definitionByCode.get(code as FactorCode)?.factor_name ?? code} ${signed(value, 2)}σ`)
+          .join("；");
+        const contributions = Object.entries(item.factor_contributions)
+          .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+          .map(([code, value]) => `${definitionByCode.get(code as FactorCode)?.factor_name ?? code} ${signed(value, 2)}`)
+          .join("；");
+        const lightgbm = item.challenger_scores?.algorithms?.lightgbm_lambdarank;
+        const xgboost = item.challenger_scores?.algorithms?.xgboost_ranker;
+        return [
+          item.rank,
+          item.ts_code,
+          item.name,
+          item.industry ?? "未分类",
+          signed(item.composite_score),
+          item.close,
+          item.pct_change === null ? "—" : `${signed(Number(item.pct_change), 2)}%`,
+          `${formatNumber(item.amount_yi)} 亿`,
+          item.total_market_value_yi === null ? "—" : `${formatNumber(item.total_market_value_yi)} 亿`,
+          item.pe_ttm,
+          item.dividend_yield_ttm === null ? "—" : `${formatNumber(item.dividend_yield_ttm)}%`,
+          item.listing_trade_day_number,
+          exposures,
+          contributions,
+          lightgbm ? `${Number(lightgbm.universe_percentile).toFixed(1)}%` : "—",
+          xgboost ? `${Number(xgboost.universe_percentile).toFixed(1)}%` : "—",
+        ].map(markdownCell).join(" | ");
+      });
+      const report = [
+        "# 九章智研候选证券排名",
+        "",
+        ...context.header,
+        "",
+        "## 筛选与评分口径",
+        "",
+        `- 候选证券：${evaluation.items.length} 只`,
+        `- 市值中性化：${neutralized ? "已启用" : "未启用"}`,
+        `- 过滤条件：${context.filterSummary}`,
+        `- 评分边界：${evaluation.result_boundary}`,
+        "",
+        "| 因子 | 代码 | 原始权重 | 方向 |",
+        "|---|---|---:|---|",
+        ...context.factorRows,
+        "",
+        "## 候选证券排名",
+        "",
+        "| 排名 | 代码 | 名称 | 行业 | 综合得分 | 收盘价 | 涨跌幅 | 成交额 | 总市值 | PE TTM | 股息率TTM | 上市交易日 | 标准化暴露 | 因子贡献 | LightGBM分位 | XGBoost分位 |",
+        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|",
+        ...candidateRows.map((row) => `| ${row} |`),
+        "",
+        "## 使用边界",
+        "",
+        "- 排名按多因子综合得分取Top N；因子交叉区是诊断视图，不是额外硬门禁。",
+        "- 候选排名是研究筛选结果，不是买入建议、收益承诺或交易指令。",
+        "",
+      ].join("\n");
+      downloadMarkdown(
+        `九章智研-候选证券排名-${evaluation.as_of_date}-${evaluation.run_id.slice(0, 8)}.md`,
+        report,
+      );
+      setMessage(`候选排名 Markdown 已导出 · ${evaluation.items.length} 只`);
+    } catch (error: unknown) {
+      setMessage(`候选排名导出失败：${errorMessage(error)}`);
+    } finally {
+      setExportingMarkdown(null);
+    }
+  }
+
+  async function exportFinancialMarkdown() {
+    if (!evaluation || exportingMarkdown) return;
+    setExportingMarkdown("financial");
+    setFinancialMessage("正在汇总财报与质量核验证据");
+    try {
+      const financial = await loadFinancialQuality(evaluation);
+      const context = exportContext(evaluation);
+      const financialRows = financial.items.map((item) => [
+        item.rank,
+        item.ts_code,
+        item.name,
+        item.industry ?? "未分类",
+        FINANCIAL_STATUS_LABELS[item.data_status],
+        item.report_period,
+        item.announcement_date,
+        item.known_at,
+        item.revenue === null ? "—" : formatYi(item.revenue),
+        item.revenue_yoy === null ? "—" : `${formatNumber(item.revenue_yoy)}%`,
+        item.net_profit_parent === null ? "—" : formatYi(item.net_profit_parent),
+        item.net_profit_parent_yoy === null ? "—" : `${formatNumber(item.net_profit_parent_yoy)}%`,
+        item.roe === null ? "—" : `${formatNumber(item.roe)}%`,
+        item.operating_cash_flow_to_net_profit,
+        item.debt_to_assets === null ? "—" : `${formatNumber(item.debt_to_assets)}%`,
+        item.pe_ttm,
+        item.pb,
+        item.dividend_yield_ttm === null ? "—" : `${formatNumber(item.dividend_yield_ttm)}%`,
+        item.risk_flags.length ? item.risk_flags.join("；") : "无规则性提示",
+      ].map(markdownCell).join(" | "));
+      const report = [
+        "# 九章智研财报与质量核验",
+        "",
+        ...context.header,
+        "",
+        "## 核验摘要",
+        "",
+        `- 候选证券：${financial.total_count} 只`,
+        `- 财报覆盖：${financial.accounting_coverage_count}/${financial.total_count}`,
+        `- 估值覆盖：${financial.valuation_coverage_count}/${financial.total_count}`,
+        `- 财报边界：${financial.evidence_boundary}`,
+        "",
+        "## 财报与质量核验",
+        "",
+        "| 排名 | 代码 | 名称 | 行业 | 财报质量 | 报告期 | 公告日 | 首次可用日 | 营收 | 营收同比 | 归母净利 | 净利同比 | ROE | 经营现金流/净利润 | 资产负债率 | PE TTM | PB | 股息率TTM | 规则性风险提示 |",
+        "|---:|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ...financialRows.map((row) => `| ${row} |`),
+        "",
+        "## 使用边界",
+        "",
+        "- 财报只使用研究截止日前已公开且已入库的证据，缺失、偏旧和部分可用状态均原样保留。",
+        "- 估值来自因子交易日快照，不冒充财务报表；本报告不改变候选排名。",
+        "",
+      ].join("\n");
+      downloadMarkdown(
+        `九章智研-财报与质量核验-${evaluation.as_of_date}-${evaluation.run_id.slice(0, 8)}.md`,
+        report,
+      );
+      setFinancialMessage("");
+      setMessage(`财报核验 Markdown 已导出 · 覆盖 ${financial.accounting_coverage_count}/${financial.total_count}`);
+    } catch (error: unknown) {
+      setFinancialMessage(`财报核验导出失败：${errorMessage(error)}`);
+      setMessage("财报核验 Markdown 导出失败，未生成残缺报告");
+    } finally {
+      setExportingMarkdown(null);
+    }
+  }
+
+  const vennTotals = evaluation?.venn_factors.map((code) => ({
+    code,
+    count: evaluation.venn_segments
+      .filter((segment) => segment.membership.split("&").includes(code))
+      .reduce((total, segment) => total + segment.count, 0),
+  }));
+  const allIntersection = evaluation?.venn_factors.length
+    ? evaluation.venn_segments.find(
+        (segment) =>
+          segment.membership.split("&").length === evaluation.venn_factors.length,
+      )?.count ?? 0
+    : 0;
+  const intersectionUniverseCount =
+    evaluation?.funnel.find((stage) => stage.stage === "filters")?.count ?? 0;
+
+  return (
+    <AppShell active="智能选股">
+      <main className="screener-workspace">
+        <ResearchPageHeader
+          code="ALPHA ASSEMBLY WORKBENCH"
+          title="智能选股"
+          description="把受治理因子组装为可解释、可追溯、可下钻的候选证券池"
+          status={configuration ? "统一快照与因子契约已装载" : "正在核验研究底座"}
+          detail={
+            configuration
+              ? `截止 ${configuration.as_of_date} · 因子 ${configuration.factor_version} · 预处理 ${configuration.preprocessing_version}`
+              : message
+          }
+          action={
+            <button className="screener-header-button" onClick={evaluate} disabled={!configuration || loading}>
+              {loading ? "计算中" : "执行可信筛选"}
+            </button>
+          }
+        />
+
+        <section className="screener-flow" aria-label="智能选股工作流">
+          {["01 股票池过滤", "02 多因子合成", "03 结果画像", "04 证据审计"].map(
+            (step, index) => (
+              <div key={step} className={index < 2 || evaluation ? "is-active" : ""}>
+                <span>{step.slice(0, 2)}</span>
+                <strong>{step.slice(3)}</strong>
+              </div>
+            ),
+          )}
+        </section>
+
+        <section className="screener-template-section">
+          <div className="screener-section-heading">
+            <div><span>TEMPLATES</span><h2>经典研究模板</h2></div>
+            <p>只有数据契约和研究边界完整的模板才允许执行</p>
+          </div>
+          <div className="screener-template-grid">
+            {(configuration?.templates ?? []).map((template) => (
+              <button
+                key={template.template_code}
+                className={`screener-template-card is-${template.availability}`}
+                disabled={template.availability === "blocked"}
+                onClick={() => applyTemplate(template)}
+                title={template.boundary}
+              >
+                <span>{template.availability === "available" ? "可执行" : template.availability === "research_only" ? "研究观察" : "数据未就绪"}</span>
+                <strong>{template.name}</strong>
+                <em>{template.description}</em>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="screener-builder-grid">
+          <article className="screener-panel screener-filter-panel">
+            <div className="screener-panel-title"><span>UNIVERSE</span><h2>条件过滤漏斗</h2></div>
+            <div className="screener-gate-list">
+              {(configuration?.mandatory_gates ?? []).map((gate) => <span key={gate}>✓ {gate}</span>)}
+            </div>
+            <div className="screener-form-grid">
+              <label>最少上市交易日<input type="number" min="20" value={filters.minimum_listing_trade_days} onChange={(event) => updateFilter("minimum_listing_trade_days", Number(event.target.value))} /></label>
+              <label>最低成交额（亿元）<input type="number" min="0" step="0.1" value={filters.minimum_amount_yi ?? ""} onChange={(event) => updateFilter("minimum_amount_yi", numeric(event.target.value))} /></label>
+              <label>最小市值（亿元）<input type="number" min="0" value={filters.minimum_market_value_yi ?? ""} onChange={(event) => updateFilter("minimum_market_value_yi", numeric(event.target.value))} placeholder="不限制" /></label>
+              <label>最大市值（亿元）<input type="number" min="0" value={filters.maximum_market_value_yi ?? ""} onChange={(event) => updateFilter("maximum_market_value_yi", numeric(event.target.value))} placeholder="不限制" /></label>
+              <label>最大 PE TTM<input type="number" min="0" value={filters.maximum_pe_ttm ?? ""} onChange={(event) => updateFilter("maximum_pe_ttm", numeric(event.target.value))} placeholder="不限制" /></label>
+              <label>最低股息率 TTM（%）<input type="number" min="0" step="0.1" value={filters.minimum_dividend_yield_ttm ?? ""} onChange={(event) => updateFilter("minimum_dividend_yield_ttm", numeric(event.target.value))} placeholder="不限制" /></label>
+            </div>
+            <div className="screener-exchanges">
+              <small>交易所范围</small>
+              {(["SH", "SZ", "BJ"] as const).map((exchange) => (
+                <button
+                  key={exchange}
+                  className={filters.exchanges.includes(exchange) ? "is-selected" : ""}
+                  onClick={() => {
+                    const next = filters.exchanges.includes(exchange)
+                      ? filters.exchanges.filter((item) => item !== exchange)
+                      : [...filters.exchanges, exchange];
+                    if (next.length) updateFilter("exchanges", next);
+                  }}
+                >{exchange}</button>
+              ))}
+            </div>
+          </article>
+
+          <article className="screener-panel screener-factor-panel">
+            <div className="screener-panel-title">
+              <div><span>SCORING ENGINE</span><h2>多因子合成器</h2></div>
+              <strong className={weightTotal === 100 ? "is-balanced" : ""}>原始权重 {weightTotal}%</strong>
+            </div>
+            <div className="screener-normalization-banner">
+              <strong>MAD 去极值 → Z-Score 标准化</strong>
+              <span>服务器自动归一化权重，禁止原始量纲直接相加</span>
+            </div>
+            <div className="screener-shareholder-boundary">
+              <div>
+                <strong>股东结构候选因子</strong>
+                <span>
+                  {shareholderReadiness
+                    ? `户数覆盖 ${shareholderReadiness.number_security_count}/${shareholderReadiness.universe_count} · 流通股东覆盖 ${shareholderReadiness.float_holder_security_count}/${shareholderReadiness.universe_count}`
+                    : "正在核验公告时点覆盖"}
+                </span>
+              </div>
+              <div>
+                <b>生产权重 0%</b>
+                <em>研究上限 {shareholderReadiness ? `${Math.round(shareholderReadiness.research_weight_ceiling * 100)}%` : "20%"}</em>
+              </div>
+              <small>
+                默认关闭；完成全市场覆盖、分层收益、IC 与样本外稳定性验证后，才允许进入合成器。
+              </small>
+            </div>
+            <div className="screener-factor-list">
+              {(configuration?.factors ?? []).map((definition) => {
+                const selected = factors.find((item) => item.factor_code === definition.factor_code);
+                return (
+                  <div key={definition.factor_code} className={selected ? "is-selected" : ""}>
+                    <button className="screener-factor-check" onClick={() => toggleFactor(definition.factor_code)} aria-label={`选择${definition.factor_name}`}>{selected ? "✓" : "+"}</button>
+                    <div className="screener-factor-copy"><strong>{definition.factor_name}</strong><span>{definition.factor_code} · {definition.version}</span><em>{definition.governance_note}</em></div>
+                    {selected ? <>
+                      <label>权重<input type="number" min="1" max="100" value={selected.weight} onChange={(event) => updateFactor(definition.factor_code, { weight: Math.max(1, Number(event.target.value)) })} /></label>
+                      <select value={selected.orientation} onChange={(event) => updateFactor(definition.factor_code, { orientation: event.target.value as "high" | "low" })} aria-label={`${definition.factor_name}方向`}><option value="high">高暴露优先</option><option value="low">低暴露优先</option></select>
+                    </> : <span className="screener-factor-off">未参与</span>}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="screener-engine-controls">
+              <button className={neutralized ? "is-selected" : ""} onClick={() => { setNeutralized((value) => !value); setEvaluation(undefined); }} title="当前仅支持市值中性化；历史行业分类契约完成后再开放行业中性化"><span>市值中性化</span><strong>{neutralized ? "已启用" : "未启用"}</strong></button>
+              <label>候选数量<select value={resultLimit} onChange={(event) => setResultLimit(Number(event.target.value))}><option value="20">20</option><option value="50">50</option><option value="100">100</option><option value="200">200</option></select></label>
+              <button className="screener-run-button" onClick={evaluate} disabled={!configuration || loading}>{loading ? "正在计算" : "生成候选池 →"}</button>
+            </div>
+          </article>
+        </section>
+
+        <section className={`screener-message ${evaluation ? "is-success" : ""}`}><span>{evaluation ? "✓" : "i"}</span><strong>{message}</strong></section>
+
+        {evaluation ? <>
+          <section className="screener-panel screener-funnel-panel">
+            <div className="screener-panel-title"><div><span>SELECTION FUNNEL</span><h2>筛选过程与损耗</h2></div><em>因子日 {evaluation.factor_trade_date} · 最早可用 {evaluation.signal_available_date ?? "—"}</em></div>
+            <div className="screener-funnel">
+              {evaluation.funnel.map((stage, index) => (
+                <div key={stage.stage} style={{ "--funnel-width": `${Math.max(18, 100 - index * 13)}%` } as CSSProperties}>
+                  <span>{String(index + 1).padStart(2, "0")}</span><strong>{stage.count.toLocaleString()}</strong><em>{stage.label}</em><small>{stage.removed_count ? `剔除 ${stage.removed_count.toLocaleString()}` : "输入全集"}</small>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="screener-insight-grid">
+            <article className="screener-panel screener-venn-panel">
+              <div className="screener-panel-title"><div><span>INTERSECTION</span><h2>因子方向交叉诊断</h2></div><em>诊断池 {intersectionUniverseCount.toLocaleString()} 只</em></div>
+              <div className="screener-venn">
+                {(vennTotals ?? []).map((item, index) => <div key={item.code} className={`venn-${index + 1}`}><strong>{item.count}</strong><span>{definitionByCode.get(item.code)?.factor_name ?? item.code}</span></div>)}
+                <b>{allIntersection}<small>三项同向暴露</small></b>
+              </div>
+              <div className="screener-intersection-summary"><span>诊断池 <strong>{intersectionUniverseCount.toLocaleString()}</strong></span><span>三项同向 <strong>{allIntersection.toLocaleString()}</strong></span><span>排名输出 <strong>{evaluation.items.length.toLocaleString()}</strong></span></div>
+              <p>交集是在过滤池中统计方向调整后的标准化暴露 ≥ 0，仅用于诊断因子一致性；最终候选按综合得分取 Top {evaluation.items.length}，不要求每项因子均为正。</p>
+            </article>
+
+            <article className="screener-panel screener-profile-panel">
+              <div className="screener-panel-title"><span>POOL PROFILE</span><h2>候选池画像</h2></div>
+              <div className="screener-profile-metrics">
+                <div><span>行业覆盖</span><strong>{evaluation.profile.industry_count}</strong></div>
+                <div><span>最大行业</span><strong>{evaluation.profile.top_industry ?? "—"}</strong><em>{evaluation.profile.top_industry_share === null ? "—" : `${(evaluation.profile.top_industry_share * 100).toFixed(1)}%`}</em></div>
+                <div><span>市值中位数</span><strong>{formatNumber(evaluation.profile.median_market_value_yi)} 亿</strong></div>
+                <div><span>PE 中位数</span><strong>{formatNumber(evaluation.profile.median_pe_ttm)}</strong></div>
+              </div>
+              <div className="screener-style-tags">{evaluation.profile.style_labels.map((label) => <span key={label}>{label}</span>)}</div>
+              <div className="screener-exposure-bars">
+                {Object.entries(evaluation.profile.average_factor_exposures).map(([code, value]) => <div key={code}><span>{definitionByCode.get(code as FactorCode)?.factor_name ?? code}</span><i><b style={{ width: `${Math.min(100, Math.abs(value) * 35 + 8)}%` }} /></i><strong>{value > 0 ? "+" : ""}{value.toFixed(2)}σ</strong></div>)}
+              </div>
+            </article>
+
+            <article className="screener-panel screener-attribution-panel">
+              <div className="screener-panel-title"><span>RESEARCH PROXY</span><h2>因子贡献预览</h2></div>
+              <div className="screener-attribution-list">
+                {evaluation.attribution.map((item) => {
+                  const value = item.weighted_rank_ic_proxy;
+                  return <div key={item.factor_code}><span>{item.factor_name}</span><i><b className={value !== null && value < 0 ? "is-negative" : ""} style={{ width: `${value === null ? 0 : Math.min(100, Math.abs(value) * 900)}%` }} /></i><strong>{value === null ? "证据不足" : `${value >= 0 ? "+" : ""}${value.toFixed(4)}`}</strong><small>{item.observation_count} 期</small></div>;
+                })}
+              </div>
+              <p>加权 RankIC 研究代理，仅说明历史横截面关系，不是组合收益归因。</p>
+            </article>
+          </section>
+
+          <section className="screener-panel screener-results-panel">
+            <div className="screener-panel-title screener-results-heading">
+              <div><span>RANKED UNIVERSE</span><h2>{resultView === "ranking" ? "候选证券排名" : "财报与质量核验"}</h2></div>
+              <div className="screener-result-actions">
+                <div className="screener-result-tabs" role="tablist" aria-label="候选证券结果视图">
+                  <button className={resultView === "ranking" ? "is-active" : ""} onClick={() => setResultView("ranking")} role="tab">候选排名</button>
+                  <button className={resultView === "financial" ? "is-active" : ""} onClick={showFinancialQuality} role="tab">财报与质量</button>
+                </div>
+                <div className="screener-export-actions">
+                  <button className="screener-export-button" onClick={exportRankingMarkdown} disabled={exportingMarkdown !== null}>
+                    {exportingMarkdown === "ranking" ? "正在导出…" : "导出候选排名"}
+                  </button>
+                  <button className="screener-export-button" onClick={exportFinancialMarkdown} disabled={exportingMarkdown !== null || financialLoading}>
+                    {exportingMarkdown === "financial" ? "正在核验…" : "导出财报核验"}
+                  </button>
+                </div>
+              </div>
+            </div>
+            {resultView === "ranking" ? <>
+              <div className="screener-results-table">
+                <div className="is-header"><span>排名 / 证券</span><span>行业</span><span>综合得分</span><span>涨跌幅</span><span>市值 / PE</span><span>挑战模型分位</span></div>
+                {evaluation.items.map((item) => (
+                  <button key={item.ts_code} onClick={() => setSelection({ ts_code: item.ts_code, name: item.name, industry: item.industry ?? "未分类" })}>
+                    <span><b>{String(item.rank).padStart(2, "0")}</b><strong>{item.name}</strong><small>{item.ts_code}</small></span>
+                    <span>{item.industry ?? "未分类"}</span>
+                    <span className="score">{item.composite_score >= 0 ? "+" : ""}{item.composite_score.toFixed(4)}</span>
+                    <span className={Number(item.pct_change) >= 0 ? "is-up" : "is-down"}>{item.pct_change === null ? "—" : `${Number(item.pct_change) >= 0 ? "+" : ""}${formatNumber(item.pct_change)}%`}</span>
+                    <span>{formatNumber(item.total_market_value_yi)} 亿<small>PE {formatNumber(item.pe_ttm)}</small></span>
+                    <span className="contributions">
+                      {item.challenger_scores?.algorithms?.lightgbm_lambdarank ? <em>LightGBM {Number(item.challenger_scores.algorithms.lightgbm_lambdarank.universe_percentile).toFixed(1)}%</em> : <em>LightGBM —</em>}
+                      {item.challenger_scores?.algorithms?.xgboost_ranker ? <em>XGBoost {Number(item.challenger_scores.algorithms.xgboost_ranker.universe_percentile).toFixed(1)}%</em> : <em>XGBoost —</em>}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <footer><span>快照 {evaluation.snapshot_id} · 运行 {evaluation.run_id}</span><strong>{evaluation.result_boundary}</strong></footer>
+            </> : <>
+              {financialLoading ? <div className="screener-financial-loading">正在读取受控财报证据…</div> : null}
+              {financialMessage ? <div className="screener-financial-loading is-error">{financialMessage}</div> : null}
+              {financialQuality ? <>
+                <div className="screener-financial-summary">
+                  <div><span>候选证券</span><strong>{financialQuality.total_count}</strong><small>运行绑定</small></div>
+                  <div><span>财报覆盖</span><strong>{financialQuality.accounting_coverage_count}/{financialQuality.total_count}</strong><small>公告日在截止日前</small></div>
+                  <div><span>估值覆盖</span><strong>{financialQuality.valuation_coverage_count}/{financialQuality.total_count}</strong><small>因子日快照</small></div>
+                  <div><span>研究截止</span><strong>{financialQuality.as_of_date}</strong><small>因子日 {financialQuality.factor_trade_date}</small></div>
+                </div>
+                {financialQuality.accounting_coverage_count === 0 ? <div className="screener-financial-notice"><strong>财务报表尚未规范化入库</strong><span>当前仅展示真实估值快照；营收、利润、现金流、ROE等字段保持“未接入”，不会以零值或模拟数据补齐。</span></div> : null}
+                <div className="screener-results-table screener-financial-table">
+                  <div className="is-header"><span>排名 / 证券</span><span>报告时点</span><span>营收 / 同比</span><span>归母净利 / 同比</span><span>ROE / 现金质量</span><span>估值 / 核验</span></div>
+                  {financialQuality.items.map((item) => (
+                    <button key={item.ts_code} onClick={() => setSelection({ ts_code: item.ts_code, name: item.name, industry: item.industry ?? "未分类" })}>
+                      <span><b>{String(item.rank).padStart(2, "0")}</b><strong>{item.name}</strong><small>{item.ts_code} · {item.industry ?? "未分类"}</small></span>
+                      <span>{item.report_period ?? "未接入"}<small>{item.announcement_date ? `公告 ${item.announcement_date}` : "公告日未入库"}</small></span>
+                      <span>{formatYi(item.revenue)}<small>同比 {item.revenue_yoy === null ? "—" : `${formatNumber(item.revenue_yoy)}%`}</small></span>
+                      <span>{formatYi(item.net_profit_parent)}<small>同比 {item.net_profit_parent_yoy === null ? "—" : `${formatNumber(item.net_profit_parent_yoy)}%`}</small></span>
+                      <span>{item.roe === null ? "—" : `${formatNumber(item.roe)}%`}<small>现金/净利 {formatNumber(item.operating_cash_flow_to_net_profit)}</small></span>
+                      <span className="financial-verdict"><em className={`is-${item.data_status}`}>{FINANCIAL_STATUS_LABELS[item.data_status]}</em><small>PE {formatNumber(item.pe_ttm)} · PB {formatNumber(item.pb)} · 股息 {item.dividend_yield_ttm === null ? "—" : `${formatNumber(item.dividend_yield_ttm)}%`}</small>{item.risk_flags.slice(0, 1).map((flag) => <small className="is-risk" key={flag}>{flag}</small>)}</span>
+                    </button>
+                  ))}
+                </div>
+                <footer><span>财报可用日不晚于 {financialQuality.as_of_date}</span><strong>{financialQuality.evidence_boundary}</strong></footer>
+              </> : null}
+            </>}
+          </section>
+        </> : <section className="screener-empty-state"><span>ASSEMBLY READY</span><h2>从零件仓库进入组装车间</h2><p>配置真实过滤条件与因子方向后执行筛选；系统会返回筛选损耗、候选画像、交叉集合和证据绑定结果。</p></section>}
+      </main>
+      <SecurityResearchDrawer selection={selection} onClose={() => setSelection(undefined)} />
+    </AppShell>
+  );
+}

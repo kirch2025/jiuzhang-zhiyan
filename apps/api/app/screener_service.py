@@ -1,0 +1,903 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter
+from datetime import date, timedelta
+from decimal import Decimal
+from statistics import median
+from typing import Any, cast
+from uuid import uuid4
+
+from psycopg.types.json import Jsonb
+
+from .config_store import EncryptedBootstrapStore
+from .database import open_database
+from .migrations import apply_migrations
+from .research_snapshot_service import ResearchSnapshotService
+from .schemas import ScreenerEvaluationRequest
+
+FACTOR_COLUMNS: dict[str, tuple[str, str]] = {
+    "momentum_20": ("momentum_20_standardized", "momentum_20_neutralized"),
+    "reversal_5": ("reversal_5_standardized", "reversal_5_neutralized"),
+    "volatility_20": (
+        "volatility_20_standardized",
+        "volatility_20_neutralized",
+    ),
+    "liquidity_20": ("liquidity_20_standardized", "liquidity_20_neutralized"),
+    "size_log_mv": ("size_log_mv_standardized", "size_log_mv_neutralized"),
+}
+
+FACTOR_NAMES = {
+    "momentum_20": "20日动量",
+    "reversal_5": "5日反转",
+    "volatility_20": "20日波动率",
+    "liquidity_20": "20日平均换手率",
+    "size_log_mv": "对数总市值",
+}
+
+RESULT_BOUNDARY = (
+    "结果是绑定研究快照的候选证券排序，不是买入建议、回测收益或可成交订单；"
+    "行业来自当前证券主数据分类，下一交易日订单仍须重新执行方向性门禁。"
+)
+
+FINANCIAL_EVIDENCE_BOUNDARY = (
+    "财报页只读取研究截止日当时已经公开且已入库的报表版本；"
+    "报告期不等于可用日期，缺失值不会按零填充。PE、PB与股息率来自候选因子日的"
+    "每日估值快照，不属于三大财务报表。财报质量标签仅用于风险核验，不改变当前综合排名。"
+)
+
+
+class ScreenerError(RuntimeError):
+    """Raised when a governed screener evaluation cannot be produced."""
+
+
+class ScreenerService:
+    def __init__(self, *, store: EncryptedBootstrapStore | None = None) -> None:
+        self.store = store or EncryptedBootstrapStore()
+
+    def configuration(self) -> dict[str, Any]:
+        snapshot = ResearchSnapshotService(store=self.store).current()
+        if snapshot["as_of_date"] is None:
+            raise ScreenerError("统一研究快照尚无可用截止日")
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            watermark = self._factor_watermark(connection, snapshot["as_of_date"])
+            definitions = connection.execute(
+                """
+                select factor_code, factor_name, category, formula,
+                       direction, version
+                from factor_definition
+                where status='active' and factor_code = any(%s)
+                order by array_position(
+                    array['momentum_20','reversal_5','volatility_20',
+                          'liquidity_20','size_log_mv'], factor_code
+                )
+                """,
+                (list(FACTOR_COLUMNS),),
+            ).fetchall()
+        notes = {
+            "momentum_20": "历史检验方向不稳定，默认仅作研究观察。",
+            "reversal_5": "历史全样本方向获得支持，仍需绑定具体样本外区间。",
+            "volatility_20": "以低暴露方向使用；不等同未来风险预测。",
+            "liquidity_20": "原正向假设未稳定获支持，使用时必须显式选择方向。",
+            "size_log_mv": "可用于大小盘风格表达，不代表独立Alpha。",
+        }
+        factor_items = [
+            {
+                "factor_code": row["factor_code"],
+                "factor_name": row["factor_name"],
+                "category": row["category"],
+                "formula": row["formula"],
+                "version": row["version"],
+                "research_direction": row["direction"],
+                "governance_note": notes[str(row["factor_code"])],
+            }
+            for row in definitions
+        ]
+        return {
+            "snapshot_id": snapshot["snapshot_id"],
+            "as_of_date": snapshot["as_of_date"],
+            "factor_version": watermark["source_factor_version"],
+            "preprocessing_version": watermark["preprocessing_version"],
+            "factors": factor_items,
+            "templates": self._templates(),
+            "mandatory_gates": [
+                "ST状态必须已知且非ST",
+                "涨跌停状态必须已知",
+                "停牌与非正成交量剔除",
+                "上市交易日龄不少于用户阈值",
+                "行情、每日指标与因子使用同一交易日",
+            ],
+            "scoring_boundary": (
+                "综合得分使用已完成MAD去极值和Z-Score标准化的暴露；"
+                "开启市值中性化时读取neutralized列，权重自动归一化；"
+                "历史行业分类契约未完成，当前不宣称行业中性化。"
+            ),
+        }
+
+    def evaluate(self, request: ScreenerEvaluationRequest) -> dict[str, Any]:
+        snapshot = ResearchSnapshotService(store=self.store).current()
+        snapshot_date = cast(date | None, snapshot["as_of_date"])
+        if snapshot_date is None:
+            raise ScreenerError("统一研究快照尚无可用截止日")
+        as_of_date = request.as_of_date or snapshot_date
+        if as_of_date != snapshot_date:
+            raise ScreenerError("当前版本只允许使用统一研究快照截止日，历史选股应进入回测中心")
+
+        normalized_weights = self._normalized_weights(request)
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            watermark = self._factor_watermark(connection, as_of_date)
+            factor_date = cast(date, watermark["trade_date"])
+            tradeability_run = connection.execute(
+                """
+                select id
+                from tradeability_calculation_run
+                where status='succeeded'
+                  and requested_start<=%s and requested_end>=%s
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+                """,
+                (factor_date, factor_date),
+            ).fetchone()
+            if tradeability_run is None:
+                raise ScreenerError("目标因子日没有成功的历史时点可交易性快照")
+
+            listed_row = connection.execute(
+                """
+                select count(*)::integer as row_count
+                from security_master
+                where right(ts_code, 2) = any(%s)
+                  and (list_date is null or list_date<=%s)
+                  and (delist_date is null or delist_date>=%s)
+                """,
+                (request.filters.exchanges, factor_date, factor_date),
+            ).fetchone()
+            listed_count = int(listed_row["row_count"] or 0) if listed_row else 0
+            rows = connection.execute(
+                """
+                select security.ts_code, security.name, security.industry,
+                       right(security.ts_code, 2) as exchange,
+                       bar.close, bar.pct_change, bar.amount,
+                       metric.total_market_value, metric.pe_ttm, metric.pb,
+                       metric.dividend_yield_ttm,
+                       processed.preprocessing_version,
+                       processed.signal_available_date,
+                       processed.momentum_20_standardized,
+                       processed.momentum_20_neutralized,
+                       processed.reversal_5_standardized,
+                       processed.reversal_5_neutralized,
+                       processed.volatility_20_standardized,
+                       processed.volatility_20_neutralized,
+                       processed.liquidity_20_standardized,
+                       processed.liquidity_20_neutralized,
+                       processed.size_log_mv_standardized,
+                       processed.size_log_mv_neutralized,
+                       tradeability.listing_trade_day_number,
+                       tradeability.listing_age_known,
+                       tradeability.st_status_known,
+                       tradeability.is_st,
+                       tradeability.is_suspended,
+                       tradeability.price_limit_known,
+                       tradeability.eligible_for_research,
+                       tradeability.restriction_reasons
+                from daily_factor_processed processed
+                join daily_factor_snapshot factor
+                  on factor.ts_code=processed.ts_code
+                 and factor.trade_date=processed.trade_date
+                 and factor.quality_status='valid'
+                join security_master security on security.ts_code=processed.ts_code
+                join daily_bar bar
+                  on bar.ts_code=processed.ts_code
+                 and bar.trade_date=processed.trade_date
+                 and bar.quality_status='valid'
+                join daily_basic_metric metric
+                  on metric.ts_code=processed.ts_code
+                 and metric.trade_date=processed.trade_date
+                 and metric.quality_status='valid'
+                left join daily_tradeability_snapshot tradeability
+                  on tradeability.calculation_run_id=%s
+                 and tradeability.ts_code=processed.ts_code
+                 and tradeability.trade_date=processed.trade_date
+                where processed.trade_date=%s
+                  and right(security.ts_code, 2) = any(%s)
+                  and (security.list_date is null or security.list_date<=%s)
+                  and (security.delist_date is null or security.delist_date>=%s)
+                order by security.ts_code
+                """,
+                (
+                    tradeability_run["id"],
+                    factor_date,
+                    request.filters.exchanges,
+                    factor_date,
+                    factor_date,
+                ),
+            ).fetchall()
+
+            factor_ready = [row for row in rows if self._factor_values(row, request) is not None]
+            tradeability_ready = [
+                row for row in factor_ready if self._passes_mandatory_gates(row, request)
+            ]
+            filter_ready = [row for row in tradeability_ready if self._passes_filters(row, request)]
+            scored = [self._score_row(row, request, normalized_weights) for row in filter_ready]
+            scored.sort(key=lambda item: (-item["composite_score"], item["ts_code"]))
+            selected = scored[: request.result_limit]
+            for rank, item in enumerate(selected, start=1):
+                item["rank"] = rank
+            self._attach_challenger_scores(connection, factor_date, selected)
+
+            attribution = self._attribution(
+                connection,
+                request,
+                normalized_weights,
+                as_of_date,
+            )
+            profile = self._profile(selected)
+            venn_factors, venn_segments = self._venn(
+                filter_ready,
+                request,
+                normalized_weights,
+            )
+            run_id = uuid4()
+            digest = self._result_digest(selected)
+            funnel = self._funnel(
+                listed_count,
+                len(factor_ready),
+                len(tradeability_ready),
+                len(filter_ready),
+                len(selected),
+            )
+            connection.execute(
+                """
+                insert into screener_evaluation_run(
+                    id, status, snapshot_id, as_of_date, factor_trade_date,
+                    signal_available_date, preprocessing_version, request,
+                    listed_universe_count, factor_complete_count,
+                    tradeability_pass_count, filter_pass_count, result_count,
+                    result_digest
+                ) values (
+                    %s, 'succeeded', %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s
+                )
+                """,
+                (
+                    run_id,
+                    snapshot["snapshot_id"],
+                    as_of_date,
+                    factor_date,
+                    watermark["signal_available_date"],
+                    watermark["preprocessing_version"],
+                    Jsonb(request.model_dump(mode="json")),
+                    listed_count,
+                    len(factor_ready),
+                    len(tradeability_ready),
+                    len(filter_ready),
+                    len(selected),
+                    digest,
+                ),
+            )
+            if selected:
+                with connection.cursor() as cursor:
+                    cursor.executemany(
+                        """
+                        insert into screener_evaluation_result(
+                            run_id, rank, ts_code, composite_score,
+                            factor_values, factor_contributions, evidence
+                        ) values (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        [
+                            (
+                                run_id,
+                                item["rank"],
+                                item["ts_code"],
+                                item["composite_score"],
+                                Jsonb(item["factor_values"]),
+                                Jsonb(item["factor_contributions"]),
+                                Jsonb(
+                                    {
+                                        "factor_trade_date": factor_date.isoformat(),
+                                        "signal_available_date": (
+                                            watermark["signal_available_date"].isoformat()
+                                            if watermark["signal_available_date"]
+                                            else None
+                                        ),
+                                        "restriction_reasons": item["restriction_reasons"],
+                                        "challenger_scores": item["challenger_scores"],
+                                    }
+                                ),
+                            )
+                            for item in selected
+                        ],
+                    )
+            connection.commit()
+
+        return {
+            "run_id": run_id,
+            "snapshot_id": snapshot["snapshot_id"],
+            "as_of_date": as_of_date,
+            "factor_trade_date": factor_date,
+            "signal_available_date": watermark["signal_available_date"],
+            "preprocessing_version": watermark["preprocessing_version"],
+            "factor_version": watermark["source_factor_version"],
+            "scoring_method": (
+                "MAD去极值 → Z-Score标准化 → "
+                + ("市值中性化暴露" if request.use_size_neutralized else "标准化暴露")
+                + " → 归一化加权合成"
+            ),
+            "funnel": funnel,
+            "items": selected,
+            "venn_factors": venn_factors,
+            "venn_segments": venn_segments,
+            "profile": profile,
+            "attribution": attribution,
+            "result_boundary": RESULT_BOUNDARY,
+        }
+
+    def financial_quality(self, run_id: Any) -> dict[str, Any]:
+        """Return point-in-time financial evidence for one persisted screener run."""
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            run = connection.execute(
+                """
+                select id, as_of_date, factor_trade_date
+                from screener_evaluation_run
+                where id=%s and status='succeeded'
+                """,
+                (run_id,),
+            ).fetchone()
+            if run is None:
+                raise ScreenerError("候选池运行不存在或尚未成功完成")
+            rows = connection.execute(
+                """
+                select result.rank, result.ts_code, security.name, security.industry,
+                       metric.pe_ttm, metric.pb, metric.dividend_yield_ttm,
+                       report.report_period, report.announcement_date, report.known_at,
+                       report.report_type, report.source, report.source_version,
+                       report.quality_status, report.revenue, report.revenue_yoy,
+                       report.net_profit_parent, report.net_profit_parent_yoy,
+                       report.deducted_net_profit, report.deducted_net_profit_yoy,
+                       report.roe, report.gross_margin, report.net_margin,
+                       report.operating_cash_flow,
+                       report.operating_cash_flow_to_net_profit,
+                       report.debt_to_assets, report.current_ratio, report.eps
+                from screener_evaluation_result result
+                join security_master security on security.ts_code=result.ts_code
+                left join daily_basic_metric metric
+                  on metric.ts_code=result.ts_code
+                 and metric.trade_date=%s
+                 and metric.quality_status='valid'
+                left join lateral (
+                    select financial.*
+                    from financial_report_metric financial
+                    where financial.ts_code=result.ts_code
+                      and financial.known_at<=%s
+                      and financial.quality_status in ('valid', 'partial')
+                    order by financial.report_period desc,
+                             financial.known_at desc,
+                             financial.updated_at desc
+                    limit 1
+                ) report on true
+                where result.run_id=%s
+                order by result.rank
+                """,
+                (run["factor_trade_date"], run["as_of_date"], run_id),
+            ).fetchall()
+
+        items = [self._financial_item(dict(row), run["as_of_date"]) for row in rows]
+        return {
+            "run_id": run["id"],
+            "as_of_date": run["as_of_date"],
+            "factor_trade_date": run["factor_trade_date"],
+            "total_count": len(items),
+            "accounting_coverage_count": sum(
+                item["data_status"] != "unavailable" for item in items
+            ),
+            "valuation_coverage_count": sum(
+                item["pe_ttm"] is not None
+                or item["pb"] is not None
+                or item["dividend_yield_ttm"] is not None
+                for item in items
+            ),
+            "items": items,
+            "evidence_boundary": FINANCIAL_EVIDENCE_BOUNDARY,
+        }
+
+    @classmethod
+    def _financial_item(cls, row: dict[str, Any], as_of_date: date) -> dict[str, Any]:
+        report_period = cast(date | None, row.get("report_period"))
+        status = cls._financial_status(row, as_of_date)
+        return {
+            "rank": int(row["rank"]),
+            "ts_code": row["ts_code"],
+            "name": row["name"],
+            "industry": row["industry"],
+            "report_period": report_period,
+            "announcement_date": row.get("announcement_date"),
+            "known_at": row.get("known_at"),
+            "source": row.get("source"),
+            "source_version": row.get("source_version"),
+            "report_type": row.get("report_type"),
+            "data_status": status,
+            "revenue": row.get("revenue"),
+            "revenue_yoy": row.get("revenue_yoy"),
+            "net_profit_parent": row.get("net_profit_parent"),
+            "net_profit_parent_yoy": row.get("net_profit_parent_yoy"),
+            "deducted_net_profit": row.get("deducted_net_profit"),
+            "deducted_net_profit_yoy": row.get("deducted_net_profit_yoy"),
+            "roe": row.get("roe"),
+            "gross_margin": row.get("gross_margin"),
+            "net_margin": row.get("net_margin"),
+            "operating_cash_flow": row.get("operating_cash_flow"),
+            "operating_cash_flow_to_net_profit": row.get(
+                "operating_cash_flow_to_net_profit"
+            ),
+            "debt_to_assets": row.get("debt_to_assets"),
+            "current_ratio": row.get("current_ratio"),
+            "eps": row.get("eps"),
+            "pe_ttm": row.get("pe_ttm"),
+            "pb": row.get("pb"),
+            "dividend_yield_ttm": row.get("dividend_yield_ttm"),
+            "risk_flags": cls._financial_risk_flags(row, status),
+        }
+
+    @staticmethod
+    def _financial_status(
+        row: dict[str, Any], as_of_date: date
+    ) -> str:
+        report_period = row.get("report_period")
+        if report_period is None:
+            return "unavailable"
+        if (as_of_date - report_period).days > 200:
+            return "stale"
+        required = (
+            row.get("revenue"),
+            row.get("net_profit_parent"),
+            row.get("operating_cash_flow"),
+        )
+        if row.get("quality_status") == "partial" or any(
+            value is None for value in required
+        ):
+            return "partial"
+        return "verified"
+
+    @staticmethod
+    def _financial_risk_flags(row: dict[str, Any], status: str) -> list[str]:
+        if status == "unavailable":
+            return ["财务报表尚未接入，不能执行基本面核验"]
+        flags: list[str] = []
+        net_profit = row.get("net_profit_parent")
+        operating_cash_flow = row.get("operating_cash_flow")
+        if (
+            net_profit is not None
+            and operating_cash_flow is not None
+            and net_profit > 0
+            and operating_cash_flow < 0
+        ):
+            flags.append("归母净利润为正但经营现金流为负")
+        revenue_yoy = row.get("revenue_yoy")
+        net_profit_yoy = row.get("net_profit_parent_yoy")
+        if (
+            revenue_yoy is not None
+            and net_profit_yoy is not None
+            and revenue_yoy > 0
+            and net_profit_yoy < 0
+        ):
+            flags.append("营收增长但归母净利润下降")
+        industry = str(row.get("industry") or "")
+        financial_industry = any(
+            keyword in industry for keyword in ("银行", "证券", "保险", "多元金融")
+        )
+        debt_to_assets = row.get("debt_to_assets")
+        if (
+            not financial_industry
+            and debt_to_assets is not None
+            and debt_to_assets > Decimal("80")
+        ):
+            flags.append("非金融企业资产负债率高于80%")
+        if status == "stale":
+            flags.append("最新可用财报距研究截止日超过200天")
+        if status == "partial":
+            flags.append("核心财报字段不完整")
+        return flags
+
+    @staticmethod
+    def _factor_watermark(connection: Any, as_of_date: date) -> dict[str, Any]:
+        row = connection.execute(
+            """
+            select trade_date, max(signal_available_date) as signal_available_date,
+                   max(preprocessing_version) as preprocessing_version,
+                   max(source_factor_version) as source_factor_version
+            from daily_factor_processed
+            where trade_date=(
+                select max(trade_date)
+                from daily_factor_processed
+                where trade_date<=%s
+            )
+            group by trade_date
+            """,
+            (as_of_date,),
+        ).fetchone()
+        if row is None:
+            raise ScreenerError("截止日之前没有已处理因子横截面")
+        return dict(row)
+
+    @staticmethod
+    def _normalized_weights(request: ScreenerEvaluationRequest) -> dict[str, float]:
+        total = float(sum((item.weight for item in request.factors), Decimal("0")))
+        return {item.factor_code: float(item.weight) / total for item in request.factors}
+
+    @staticmethod
+    def _factor_values(
+        row: dict[str, Any], request: ScreenerEvaluationRequest
+    ) -> dict[str, float] | None:
+        variant_index = 1 if request.use_size_neutralized else 0
+        result: dict[str, float] = {}
+        for config in request.factors:
+            column = FACTOR_COLUMNS[config.factor_code][variant_index]
+            value = row[column]
+            if value is None:
+                return None
+            result[config.factor_code] = float(value)
+        return result
+
+    @staticmethod
+    def _passes_mandatory_gates(row: dict[str, Any], request: ScreenerEvaluationRequest) -> bool:
+        return bool(
+            row["listing_age_known"]
+            and row["listing_trade_day_number"] is not None
+            and int(row["listing_trade_day_number"]) >= request.filters.minimum_listing_trade_days
+            and row["st_status_known"]
+            and row["is_st"] is False
+            and row["is_suspended"] is False
+            and row["price_limit_known"]
+            and row["eligible_for_research"]
+        )
+
+    @staticmethod
+    def _passes_filters(row: dict[str, Any], request: ScreenerEvaluationRequest) -> bool:
+        filters = request.filters
+        market_value = row["total_market_value"]
+        if filters.minimum_market_value_yi is not None and (
+            market_value is None
+            or market_value < filters.minimum_market_value_yi * Decimal("100000000")
+        ):
+            return False
+        if filters.maximum_market_value_yi is not None and (
+            market_value is None
+            or market_value > filters.maximum_market_value_yi * Decimal("100000000")
+        ):
+            return False
+        if filters.maximum_pe_ttm is not None and (
+            row["pe_ttm"] is None or row["pe_ttm"] <= 0 or row["pe_ttm"] > filters.maximum_pe_ttm
+        ):
+            return False
+        if filters.minimum_dividend_yield_ttm is not None and (
+            row["dividend_yield_ttm"] is None
+            or row["dividend_yield_ttm"] < filters.minimum_dividend_yield_ttm
+        ):
+            return False
+        return not (
+            filters.minimum_amount_yi is not None
+            and row["amount"] < filters.minimum_amount_yi * Decimal("100000000")
+        )
+
+    def _score_row(
+        self,
+        row: dict[str, Any],
+        request: ScreenerEvaluationRequest,
+        weights: dict[str, float],
+    ) -> dict[str, Any]:
+        values = self._factor_values(row, request)
+        if values is None:
+            raise ScreenerError("评分阶段出现因子缺失")
+        orientations: dict[str, float] = {
+            item.factor_code: 1.0 if item.orientation == "high" else -1.0
+            for item in request.factors
+        }
+        contributions = {code: values[code] * weights[code] * orientations[code] for code in values}
+        return {
+            "rank": 0,
+            "ts_code": row["ts_code"],
+            "name": row["name"],
+            "industry": row["industry"],
+            "exchange": row["exchange"],
+            "close": row["close"],
+            "pct_change": row["pct_change"],
+            "amount_yi": row["amount"] / Decimal("100000000"),
+            "total_market_value_yi": (
+                row["total_market_value"] / Decimal("100000000")
+                if row["total_market_value"] is not None
+                else None
+            ),
+            "pe_ttm": row["pe_ttm"],
+            "pb": row["pb"],
+            "dividend_yield_ttm": row["dividend_yield_ttm"],
+            "listing_trade_day_number": int(row["listing_trade_day_number"]),
+            "composite_score": sum(contributions.values()),
+            "factor_values": values,
+            "factor_contributions": contributions,
+            "challenger_scores": {},
+            "restriction_reasons": list(row["restriction_reasons"] or []),
+        }
+
+    @staticmethod
+    def _attach_challenger_scores(
+        connection: Any,
+        factor_date: date,
+        items: list[dict[str, Any]],
+    ) -> None:
+        if not items:
+            return
+        inference = connection.execute(
+            """
+            select id, model_run_id, factor_trade_date, signal_available_date
+            from model_research_inference_run
+            where status='succeeded' and factor_trade_date=%s
+            order by completed_at desc nulls last, requested_at desc
+            limit 1
+            """,
+            (factor_date,),
+        ).fetchone()
+        if inference is None:
+            return
+        rows = connection.execute(
+            """
+            select ts_code, algorithm_code, model_version, universe_rank,
+                   universe_percentile, universe_count, artifact_checksum
+            from daily_challenger_model_score
+            where inference_run_id=%s and ts_code=any(%s)
+            order by ts_code, algorithm_code
+            """,
+            (inference["id"], [item["ts_code"] for item in items]),
+        ).fetchall()
+        by_security: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            by_security.setdefault(str(row["ts_code"]), {})[str(row["algorithm_code"])] = {
+                "model_version": row["model_version"],
+                "universe_rank": int(row["universe_rank"]),
+                "universe_percentile": float(row["universe_percentile"]),
+                "universe_count": int(row["universe_count"]),
+                "artifact_checksum": row["artifact_checksum"],
+            }
+        for item in items:
+            algorithms = by_security.get(str(item["ts_code"]), {})
+            if not algorithms:
+                continue
+            percentiles = [float(value["universe_percentile"]) for value in algorithms.values()]
+            if len(percentiles) < 2:
+                consensus = "single_model"
+            elif all(value >= 80 for value in percentiles):
+                consensus = "both_high"
+            elif all(value <= 20 for value in percentiles):
+                consensus = "both_low"
+            elif max(percentiles) - min(percentiles) >= 40:
+                consensus = "divergent"
+            else:
+                consensus = "neutral"
+            item["challenger_scores"] = {
+                "inference_run_id": str(inference["id"]),
+                "model_run_id": str(inference["model_run_id"]),
+                "factor_trade_date": inference["factor_trade_date"].isoformat(),
+                "signal_available_date": inference["signal_available_date"].isoformat(),
+                "consensus": consensus,
+                "algorithms": algorithms,
+                "research_only": True,
+                "affects_ranking": False,
+            }
+
+    @staticmethod
+    def _funnel(
+        listed: int,
+        factor_ready: int,
+        gate_ready: int,
+        filter_ready: int,
+        selected: int,
+    ) -> list[dict[str, Any]]:
+        values = [listed, factor_ready, gate_ready, filter_ready, selected]
+        labels = [
+            ("listed", "历史时点上市范围"),
+            ("factor", "因子数据完整"),
+            ("tradeability", "研究门禁通过"),
+            ("filters", "风格与估值过滤"),
+            ("selected", "最终候选"),
+        ]
+        return [
+            {
+                "stage": stage,
+                "label": label,
+                "count": count,
+                "removed_count": 0 if index == 0 else max(0, values[index - 1] - count),
+            }
+            for index, ((stage, label), count) in enumerate(zip(labels, values, strict=True))
+        ]
+
+    @staticmethod
+    def _profile(items: list[dict[str, Any]]) -> dict[str, Any]:
+        industries = Counter(str(item["industry"] or "未分类") for item in items)
+        market_values = [
+            item["total_market_value_yi"]
+            for item in items
+            if item["total_market_value_yi"] is not None
+        ]
+        pe_values = [item["pe_ttm"] for item in items if item["pe_ttm"] is not None]
+        pct_values = [item["pct_change"] for item in items if item["pct_change"] is not None]
+        factor_codes = list(items[0]["factor_values"]) if items else []
+        averages = (
+            {
+                code: sum(float(item["factor_values"][code]) for item in items) / len(items)
+                for code in factor_codes
+            }
+            if items
+            else {}
+        )
+        top_industry, top_count = industries.most_common(1)[0] if industries else (None, 0)
+        styles: list[str] = []
+        if averages.get("size_log_mv", 0) <= -0.3:
+            styles.append("小盘偏好")
+        elif averages.get("size_log_mv", 0) >= 0.3:
+            styles.append("大盘偏好")
+        if averages.get("volatility_20", 0) <= -0.3:
+            styles.append("低波特征")
+        elif averages.get("volatility_20", 0) >= 0.3:
+            styles.append("高波特征")
+        if averages.get("momentum_20", 0) >= 0.3:
+            styles.append("动量偏强")
+        if averages.get("reversal_5", 0) >= 0.3:
+            styles.append("短期反转")
+        if items and top_count / len(items) >= 0.25:
+            styles.append("行业集中")
+        elif items:
+            styles.append("行业分散")
+        return {
+            "selected_count": len(items),
+            "industry_count": len(industries),
+            "top_industry": top_industry,
+            "top_industry_share": top_count / len(items) if items else None,
+            "median_market_value_yi": median(market_values) if market_values else None,
+            "median_pe_ttm": median(pe_values) if pe_values else None,
+            "average_pct_change": (
+                sum(pct_values, Decimal("0")) / len(pct_values) if pct_values else None
+            ),
+            "average_factor_exposures": averages,
+            "style_labels": styles,
+        }
+
+    def _venn(
+        self,
+        rows: list[dict[str, Any]],
+        request: ScreenerEvaluationRequest,
+        weights: dict[str, float],
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        top_codes = sorted(weights, key=lambda code: (-weights[code], code))[:3]
+        orientations: dict[str, float] = {
+            item.factor_code: 1.0 if item.orientation == "high" else -1.0
+            for item in request.factors
+        }
+        memberships: Counter[str] = Counter()
+        for row in rows:
+            values = self._factor_values(row, request)
+            if values is None:
+                continue
+            passed = [code for code in top_codes if values[code] * orientations[code] >= 0]
+            memberships["&".join(passed) if passed else "none"] += 1
+        return top_codes, [
+            {"membership": key, "count": value} for key, value in sorted(memberships.items())
+        ]
+
+    def _attribution(
+        self,
+        connection: Any,
+        request: ScreenerEvaluationRequest,
+        weights: dict[str, float],
+        as_of_date: date,
+    ) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select factor_code, count(*)::integer as observation_count,
+                   avg(rank_ic) as mean_rank_ic,
+                   avg(long_short_return) as mean_long_short_return
+            from factor_daily_evaluation
+            where factor_code = any(%s)
+              and horizon_days=20
+              and evaluation_available_date<=%s
+              and trade_date>=%s
+            group by factor_code
+            """,
+            (
+                [item.factor_code for item in request.factors],
+                as_of_date,
+                as_of_date - timedelta(days=365),
+            ),
+        ).fetchall()
+        by_code = {str(row["factor_code"]): row for row in rows}
+        result: list[dict[str, Any]] = []
+        for config in request.factors:
+            row = by_code.get(config.factor_code)
+            mean_rank_ic = (
+                float(row["mean_rank_ic"]) if row and row["mean_rank_ic"] is not None else None
+            )
+            orientation = 1.0 if config.orientation == "high" else -1.0
+            result.append(
+                {
+                    "factor_code": config.factor_code,
+                    "factor_name": FACTOR_NAMES[config.factor_code],
+                    "observation_count": int(row["observation_count"]) if row else 0,
+                    "mean_rank_ic": mean_rank_ic,
+                    "mean_long_short_return": (
+                        float(row["mean_long_short_return"])
+                        if row and row["mean_long_short_return"] is not None
+                        else None
+                    ),
+                    "weighted_rank_ic_proxy": (
+                        mean_rank_ic * weights[config.factor_code] * orientation
+                        if mean_rank_ic is not None
+                        else None
+                    ),
+                }
+            )
+        return result
+
+    @staticmethod
+    def _result_digest(items: list[dict[str, Any]]) -> str:
+        payload = [
+            [item["rank"], item["ts_code"], round(item["composite_score"], 12)] for item in items
+        ]
+        canonical = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _templates() -> list[dict[str, Any]]:
+        base_filters = {
+            "minimum_listing_trade_days": 60,
+            "exchanges": ["SH", "SZ"],
+            "minimum_market_value_yi": None,
+            "maximum_market_value_yi": None,
+            "maximum_pe_ttm": None,
+            "minimum_dividend_yield_ttm": None,
+            "minimum_amount_yi": 0.5,
+        }
+        return [
+            {
+                "template_code": "reversal_low_vol",
+                "name": "反转低波研究",
+                "description": "5日反转与低波动的双因子候选排序。",
+                "availability": "available",
+                "factors": [
+                    {"factor_code": "reversal_5", "weight": 60, "orientation": "high"},
+                    {"factor_code": "volatility_20", "weight": 40, "orientation": "low"},
+                ],
+                "filters": base_filters,
+                "boundary": "两项方向有历史研究支持，但当前组合仍须独立样本外验证。",
+            },
+            {
+                "template_code": "small_low_vol",
+                "name": "小盘低波观察",
+                "description": "小市值风格与低波动暴露的研究组合。",
+                "availability": "research_only",
+                "factors": [
+                    {"factor_code": "size_log_mv", "weight": 50, "orientation": "low"},
+                    {"factor_code": "volatility_20", "weight": 50, "orientation": "low"},
+                ],
+                "filters": base_filters,
+                "boundary": "规模是风格暴露，不得把本模板直接解释为Alpha策略。",
+            },
+            {
+                "template_code": "low_vol_dividend_watch",
+                "name": "低波红利观察",
+                "description": "低波动评分叠加真实TTM股息率硬过滤。",
+                "availability": "research_only",
+                "factors": [{"factor_code": "volatility_20", "weight": 100, "orientation": "low"}],
+                "filters": {**base_filters, "minimum_dividend_yield_ttm": 2},
+                "boundary": "股息率尚未纳入标准化因子与IC检验，只作为过滤条件。",
+            },
+            {
+                "template_code": "growth_breakout",
+                "name": "成长突破策略",
+                "description": "净利润增长、布林带压缩与成交量放大。",
+                "availability": "blocked",
+                "factors": [],
+                "filters": base_filters,
+                "boundary": "净利润增长和标准化突破因子数据契约尚未验收，禁止运行。",
+            },
+        ]

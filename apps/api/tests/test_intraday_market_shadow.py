@@ -1,0 +1,155 @@
+from datetime import date, datetime
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from app.intraday_market_scheduler import market_session
+from app.intraday_market_service import (
+    INTRADAY_HISTORY_LIMIT,
+    MAX_BATCH_ATTEMPTS,
+    MIN_OPERATIONAL_SUCCESS_RATIO,
+    build_intraday_market_aggregate,
+    build_intraday_security_payload,
+    parse_tdx_shadow_quote,
+)
+from app.migrations import migration_directory
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def test_intraday_history_limit_covers_a_complete_trading_day() -> None:
+    assert INTRADAY_HISTORY_LIMIT == 300
+
+
+def test_intraday_market_shadow_contract_is_bounded() -> None:
+    migration = (
+        migration_directory() / "0044_intraday_market_shadow.sql"
+    ).read_text("utf-8")
+
+    assert "intraday_market_snapshot_run" in migration
+    assert "intraday_market_quote_current" in migration
+    assert "intraday_market_state_aggregate" in migration
+
+    assert MAX_BATCH_ATTEMPTS == 2
+    assert MIN_OPERATIONAL_SUCCESS_RATIO == Decimal("0.95")
+    assert "expected_security_count BETWEEN 0 AND 6000" in migration
+    assert "batch_count BETWEEN 0 AND 60" in migration
+    assert "numeric(20, 6)" in migration
+    assert "delete" not in migration.lower().split("--", 1)[0]
+    assert "CREATE EXTENSION timescaledb" not in migration
+    assert "tick" in migration.lower()
+    security_migration = (
+        migration_directory() / "0045_intraday_security_shadow.sql"
+    ).read_text("utf-8")
+    assert "ADD COLUMN IF NOT EXISTS open" in security_migration
+    assert "must never be backfilled from the current price" in security_migration
+
+
+def test_tdx_shadow_quote_uses_current_candle_and_batch_time() -> None:
+    captured = datetime(2026, 8, 3, 10, 1, tzinfo=SHANGHAI)
+    quote = parse_tdx_shadow_quote(
+        ts_code="000001.SZ",
+        row={
+            "ErrorId": 0,
+            "Date": ["20260731", "20260803"],
+            "Open": ["9.95", "10.10"],
+            "High": ["10.05", "10.60"],
+            "Low": ["9.90", "10.00"],
+            "Close": ["10.00", "10.50"],
+            "Volume": ["100", "200"],
+            "Amount": ["1.2", "2.5"],
+        },
+        trade_date=captured,
+        captured_at=captured,
+        universe={
+            "trade_date": date(2026, 7, 31),
+            "name": "平安银行",
+            "industry": "银行",
+            "circulating_market_value": Decimal("100000000"),
+        },
+    )
+
+    assert quote is not None
+    assert quote["pct_change"] == Decimal("5.000000")
+    assert quote["open"] == Decimal("10.10")
+    assert quote["high"] == Decimal("10.60")
+    assert quote["low"] == Decimal("10.00")
+    assert quote["amount"] == Decimal("25000.0")
+    assert quote["captured_at"] == captured
+    assert quote["authority_date"] == date(2026, 7, 31)
+
+
+def test_intraday_security_shadow_discloses_provisional_vwap_and_staleness() -> None:
+    captured = datetime(2026, 8, 3, 10, 1, tzinfo=SHANGHAI)
+    raw = {
+        "ts_code": "000001.SZ",
+        "trade_date": date(2026, 8, 3),
+        "authority_date": date(2026, 7, 31),
+        "captured_at": captured,
+        "open": Decimal("10.10"),
+        "high": Decimal("10.60"),
+        "low": Decimal("10.00"),
+        "price": Decimal("10.50"),
+        "previous_close": Decimal("10.00"),
+        "pct_change": Decimal("5.0"),
+        "volume": Decimal("200"),
+        "amount": Decimal("2100"),
+        "up_limit": Decimal("11.00"),
+        "down_limit": Decimal("9.00"),
+        "limit_source": "tushare",
+        "source": "tdx",
+        "quality_status": "valid",
+        "coverage_ratio": Decimal("0.99"),
+        "capture_skew_ms": 1200,
+        "duration_ms": 4200,
+    }
+    scheduler = {"market_session": "open", "refresh_seconds": 60}
+
+    ready = build_intraday_security_payload(
+        raw,
+        scheduler,
+        datetime(2026, 8, 3, 10, 2, tzinfo=SHANGHAI),
+    )
+    stale = build_intraday_security_payload(
+        raw,
+        scheduler,
+        datetime(2026, 8, 3, 10, 5, tzinfo=SHANGHAI),
+    )
+
+    assert ready["status"] == "ready"
+    assert ready["vwap"] == Decimal("10.500000")
+    assert ready["ohlc_complete"] is True
+    assert stale["status"] == "stale"
+    assert "不参与因子、回测或估值" in ready["evidence_boundary"]
+    assert "只用于人工执行核验" in ready["evidence_boundary"]
+
+
+def test_intraday_temperature_discloses_partial_coverage() -> None:
+    quotes = [
+        {"pct_change": Decimal("2"), "amount": Decimal("100")},
+        {"pct_change": Decimal("1"), "amount": Decimal("80")},
+        {"pct_change": Decimal("-1"), "amount": Decimal("50")},
+        {"pct_change": Decimal("-6"), "amount": Decimal("20")},
+    ]
+
+    result = build_intraday_market_aggregate(quotes)
+
+    assert result["calculation_status"] == "partial"
+    assert result["score_coverage"] == Decimal("0.70")
+    assert result["advancers"] == 2
+    assert result["decliners"] == 2
+    assert result["downside_ratio"] == Decimal("0.250000")
+    unavailable = [
+        item["key"] for item in result["components"] if not item["available"]
+    ]
+    assert unavailable == ["limit_balance", "activity"]
+
+
+def test_intraday_market_session_has_opening_warmup_and_lunch_freeze() -> None:
+    def local(hour: int, minute: int) -> datetime:
+        return datetime(2026, 8, 3, hour, minute, tzinfo=SHANGHAI)
+
+    assert market_session(local(9, 34)) == "preopen"
+    assert market_session(local(9, 35)) == "open"
+    assert market_session(local(11, 30)) == "lunch"
+    assert market_session(local(13, 0)) == "open"
+    assert market_session(local(15, 0)) == "closed"

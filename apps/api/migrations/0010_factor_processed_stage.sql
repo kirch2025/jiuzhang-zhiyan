@@ -1,0 +1,21 @@
+CREATE UNLOGGED TABLE IF NOT EXISTS factor_processed_stage (
+    ts_code text NOT NULL,
+    trade_date date NOT NULL,
+    signal_available_date date NOT NULL,
+    momentum_20_winsorized double precision,
+    momentum_20_standardized double precision,
+    momentum_20_neutralized double precision,
+    reversal_5_winsorized double precision,
+    reversal_5_standardized double precision,
+    reversal_5_neutralized double precision,
+    volatility_20_winsorized double precision,
+    volatility_20_standardized double precision,
+    volatility_20_neutralized double precision,
+    liquidity_20_winsorized double precision,
+    liquidity_20_standardized double precision,
+    liquidity_20_neutralized double precision,
+    size_log_mv_winsorized double precision,
+    size_log_mv_standardized double precision,
+    size_log_mv_neutralized double precision,
+    source_factor_version text NOT NULL
+);

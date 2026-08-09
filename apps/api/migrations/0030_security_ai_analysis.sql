@@ -1,0 +1,23 @@
+CREATE TABLE IF NOT EXISTS security_ai_analysis (
+    id uuid PRIMARY KEY,
+    ts_code text NOT NULL REFERENCES security_master(ts_code),
+    status text NOT NULL CHECK (
+        status IN ('running', 'succeeded', 'failed')
+    ),
+    evidence_hash char(64) NOT NULL,
+    evidence_snapshot jsonb NOT NULL,
+    analysis_result jsonb,
+    provider text NOT NULL CHECK (provider = 'mimo'),
+    model_id text NOT NULL,
+    prompt_version text NOT NULL,
+    error_message text,
+    requested_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS security_ai_analysis_security_idx
+    ON security_ai_analysis(ts_code, requested_at DESC);
+
+CREATE INDEX IF NOT EXISTS security_ai_analysis_evidence_idx
+    ON security_ai_analysis(ts_code, evidence_hash, requested_at DESC)
+    WHERE status = 'succeeded';
