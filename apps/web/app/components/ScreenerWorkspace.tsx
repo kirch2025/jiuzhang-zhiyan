@@ -822,8 +822,11 @@ export function ScreenerWorkspace() {
             <div className="screener-panel-title"><div><span>SELECTION FUNNEL</span><h2>筛选过程与损耗</h2></div><em>因子日 {evaluation.factor_trade_date} · 最早可用 {evaluation.signal_available_date ?? "—"}</em></div>
             <div className="screener-funnel">
               {evaluation.funnel.map((stage, index) => (
-                <div key={stage.stage} style={{ "--funnel-width": `${Math.max(18, 100 - index * 13)}%` } as CSSProperties}>
-                  <span>{String(index + 1).padStart(2, "0")}</span><strong>{stage.count.toLocaleString()}</strong><em>{stage.label}</em><small>{stage.removed_count ? `剔除 ${stage.removed_count.toLocaleString()}` : "输入全集"}</small>
+                <div className={index === evaluation.funnel.length - 1 ? "is-final" : ""} key={stage.stage} style={{ "--funnel-width": `${Math.max(18, 100 - index * 13)}%` } as CSSProperties}>
+                  <span>{String(index + 1).padStart(2, "0")}</span>
+                  <strong>{stage.count.toLocaleString()}</strong>
+                  <em>{stage.label}</em>
+                  <small>{stage.removed_count ? <>本阶段剔除 <b>{stage.removed_count.toLocaleString()}</b></> : "输入全集"}</small>
                 </div>
               ))}
             </div>

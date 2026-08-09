@@ -1074,6 +1074,8 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(styles, /\.screener-manual-boundary/);
   assert.match(styles, /\.screener-results-panel \{ order: 2/);
   assert.match(styles, /\.screener-venn/);
+  assert.match(styles, /\.screener-funnel > div\.is-final/);
+  assert.match(styles, /\.screener-funnel > div:not\(:last-child\)::after/);
   assert.match(styles, /\.screener-results-table/);
   assert.match(styles, /\.screener-financial-summary/);
   assert.match(styles, /\.screener-export-button/);
