@@ -3624,6 +3624,35 @@ class ManualResearchActionItem(BaseModel):
     automatic_order: Literal[False] = False
 
 
+class ManualPositionEventItem(BaseModel):
+    event_key: str
+    ts_code: str
+    name: str
+    event_type: Literal[
+        "disclosure",
+        "share_float",
+        "holder_trade",
+        "dividend_ex_date",
+        "dividend_pay_date",
+    ]
+    event_date: date
+    observed_on: date
+    title: str
+    detail: str
+    severity: Literal["info", "watch", "attention"]
+    source: str
+
+
+class ManualPositionEventState(BaseModel):
+    status: Literal["ready", "no_positions", "unavailable"]
+    as_of: date | None = None
+    window_end: date | None = None
+    held_security_count: int = 0
+    covered_security_count: int = 0
+    event_count: int = 0
+    evidence_boundary: str
+
+
 class ManualOperationalReadinessItem(BaseModel):
     code: str
     name: str
@@ -3696,6 +3725,8 @@ class ManualAccountOverviewState(BaseModel):
     cash_flow_count: int = 0
     recent_cash_flows: list[dict[str, Any]] = Field(default_factory=list)
     action_items: list[ManualResearchActionItem] = Field(default_factory=list)
+    position_events: list[ManualPositionEventItem] = Field(default_factory=list)
+    position_event_state: ManualPositionEventState | None = None
     operational_readiness: ManualOperationalReadiness | None = None
     result_boundary: str = "仅记录人工在外部券商完成的成交；系统不会创建、路由或提交订单。"
 

@@ -318,6 +318,11 @@ class ManualTradingService:
             score_available_date = evidence.get("score_signal_available_date")
             tradeability_date = evidence.get("tradeability_trade_date")
             next_open_date = evidence.get("next_open_trade_date")
+            position_events, position_event_state = self._position_events(
+                connection,
+                positions,
+                authority_date,
+            )
             account_control_ready = (
                 account["lifecycle_status"] == "active"
                 and not bool(account["automatic_order_allowed"])
@@ -510,6 +515,8 @@ class ManualTradingService:
                 "cash_flow_count": int(cash_flow["cash_flow_count"]),
                 "recent_cash_flows": [dict(item) for item in recent_cash_flows],
                 "action_items": action_items,
+                "position_events": position_events,
+                "position_event_state": position_event_state,
                 "operational_readiness": operational_readiness,
                 "initial_position_budget_cny": _money(INITIAL_CAPITAL * TOTAL_POSITION_LIMIT),
                 "single_position_budget_cny": _money(INITIAL_CAPITAL * SINGLE_POSITION_LIMIT),
@@ -517,6 +524,159 @@ class ManualTradingService:
                 "result_boundary": "仅记录人工在外部券商完成的成交；系统不会创建、路由或提交订单。",
             }
             return cast(dict[str, Any], _json_safe(result))
+
+    @staticmethod
+    def _position_events(
+        connection: Any,
+        positions: list[dict[str, Any]],
+        as_of: date | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        codes = sorted({str(item["ts_code"]) for item in positions})
+        boundary = (
+            "仅扫描人工实操账户当前持仓；事件必须在权威截止日前已知，"
+            "并且事件发生日在未来45个自然日窗口内。"
+        )
+        if not codes:
+            return [], {
+                "status": "no_positions",
+                "as_of": as_of,
+                "window_end": as_of + timedelta(days=45) if as_of else None,
+                "held_security_count": 0,
+                "covered_security_count": 0,
+                "event_count": 0,
+                "evidence_boundary": boundary,
+            }
+        if as_of is None:
+            return [], {
+                "status": "unavailable",
+                "as_of": None,
+                "window_end": None,
+                "held_security_count": len(codes),
+                "covered_security_count": 0,
+                "event_count": 0,
+                "evidence_boundary": "缺少权威交易日，禁止使用未绑定截止时点的持仓事件。",
+            }
+
+        window_end = as_of + timedelta(days=45)
+        rows = connection.execute(
+            """
+            with parameters as (
+                select %s::date as as_of, %s::date as window_end
+            ), held as (
+                select unnest(%s::text[]) as ts_code
+            ), event_stream as (
+                select d.event_key::text, d.ts_code, m.name,
+                       'disclosure'::text as event_type,
+                       coalesce(d.actual_date, d.planned_date) as event_date,
+                       d.announcement_date as observed_on,
+                       '财报披露'::text as title,
+                       concat('报告期 ', d.report_period::text) as detail,
+                       'watch'::text as severity, d.source
+                from security_disclosure_schedule d
+                join held h on h.ts_code=d.ts_code
+                join security_master m on m.ts_code=d.ts_code
+                cross join parameters p
+                where d.quality_status='valid'
+                  and d.announcement_date<=p.as_of
+                  and coalesce(d.actual_date, d.planned_date)
+                      between p.as_of and p.window_end
+
+                union all
+
+                select s.event_key::text, s.ts_code, m.name,
+                       'share_float'::text,
+                       s.float_date, s.announcement_date,
+                       '限售解禁'::text,
+                       concat_ws(' · ', coalesce(s.share_type, '限售股份'),
+                           case when s.float_ratio is not null
+                                then concat('占比 ', round(s.float_ratio, 2), '%') end),
+                       'attention'::text, s.source
+                from security_share_float_event s
+                join held h on h.ts_code=s.ts_code
+                join security_master m on m.ts_code=s.ts_code
+                cross join parameters p
+                where s.quality_status='valid'
+                  and s.announcement_date<=p.as_of
+                  and s.float_date between p.as_of and p.window_end
+
+                union all
+
+                select t.event_key::text, t.ts_code, m.name,
+                       'holder_trade'::text,
+                       coalesce(t.begin_date, t.close_date, t.announcement_date),
+                       t.announcement_date,
+                       case when t.direction='decrease' then '股东减持'
+                            else '股东增持' end,
+                       concat_ws(' · ', t.holder_name,
+                           case when t.change_ratio is not null
+                                then concat('比例 ', round(t.change_ratio, 3), '%') end),
+                       case when t.direction='decrease' then 'attention'
+                            else 'info' end,
+                       t.source
+                from security_holder_trade_event t
+                join held h on h.ts_code=t.ts_code
+                join security_master m on m.ts_code=t.ts_code
+                cross join parameters p
+                where t.quality_status='valid'
+                  and t.announcement_date<=p.as_of
+                  and coalesce(t.begin_date, t.close_date, t.announcement_date)
+                      between p.as_of and p.window_end
+
+                union all
+
+                select concat(v.event_key, ':ex'), v.ts_code, m.name,
+                       'dividend_ex_date'::text,
+                       v.ex_date, v.known_at,
+                       '分红除权除息'::text,
+                       concat_ws(' · ', v.div_proc,
+                           case when v.cash_div is not null
+                                then concat('每股现金 ', v.cash_div) end),
+                       'watch'::text, v.source
+                from dividend_event v
+                join held h on h.ts_code=v.ts_code
+                join security_master m on m.ts_code=v.ts_code
+                cross join parameters p
+                where v.quality_status='valid' and v.known_at<=p.as_of
+                  and v.ex_date between p.as_of and p.window_end
+
+                union all
+
+                select concat(v.event_key, ':pay'), v.ts_code, m.name,
+                       'dividend_pay_date'::text,
+                       v.pay_date, v.known_at,
+                       '现金分红到账'::text,
+                       concat_ws(' · ', v.div_proc,
+                           case when v.cash_div_tax is not null
+                                then concat('税后每股 ', v.cash_div_tax) end),
+                       'info'::text, v.source
+                from dividend_event v
+                join held h on h.ts_code=v.ts_code
+                join security_master m on m.ts_code=v.ts_code
+                cross join parameters p
+                where v.quality_status='valid' and v.known_at<=p.as_of
+                  and v.pay_date between p.as_of and p.window_end
+            )
+            select event_key, ts_code, name, event_type, event_date,
+                   observed_on, title, detail, severity, source
+            from event_stream
+            order by event_date,
+                     case severity when 'attention' then 1
+                                   when 'watch' then 2 else 3 end,
+                     ts_code, event_key
+            limit 30
+            """,
+            (as_of, window_end, codes),
+        ).fetchall()
+        events = [dict(item) for item in rows]
+        return events, {
+            "status": "ready",
+            "as_of": as_of,
+            "window_end": window_end,
+            "held_security_count": len(codes),
+            "covered_security_count": len(codes),
+            "event_count": len(events),
+            "evidence_boundary": boundary,
+        }
 
     @staticmethod
     def _research_actions(

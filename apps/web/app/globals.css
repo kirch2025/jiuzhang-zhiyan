@@ -21392,6 +21392,479 @@ h1 {
   letter-spacing: 0.14em;
 }
 
+/* Market cockpit command-deck V3: balanced vertical rhythm without fake fill. */
+.cockpit-dashboard .market-operations-panel {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--cyan) 35%, var(--border));
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--cyan) 5%, transparent) 1px, transparent 1px),
+    linear-gradient(color-mix(in srgb, var(--cyan) 4%, transparent) 1px, transparent 1px),
+    radial-gradient(circle at 88% 2%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 34rem),
+    var(--panel);
+  background-size: 84px 100%, 100% 44px, auto, auto;
+  box-shadow: 0 22px 56px rgba(0, 0, 0, .24);
+}
+
+.cockpit-dashboard .market-operations-panel::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: linear-gradient(var(--cyan), var(--accent), transparent 88%);
+  content: "";
+  pointer-events: none;
+}
+
+.cockpit-dashboard .market-operations-header {
+  background: linear-gradient(90deg, rgba(8, 28, 45, .96), rgba(7, 21, 35, .72));
+}
+
+.cockpit-dashboard .quant-command-summary {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  background: rgba(5, 18, 30, .62);
+}
+
+.cockpit-dashboard .quant-command-summary article {
+  min-height: 84px;
+  padding-block: 12px;
+}
+
+.cockpit-dashboard .quant-command-grid {
+  grid-template-columns: minmax(620px, 1.18fr) minmax(500px, .82fr);
+  grid-template-areas:
+    "account regime"
+    "account risk";
+  grid-template-rows: auto 1fr;
+  align-items: stretch;
+  gap: 14px;
+  padding: 14px;
+}
+
+.cockpit-dashboard .quant-strategy-card { grid-area: account; }
+.cockpit-dashboard .quant-regime-card { grid-area: regime; }
+.cockpit-dashboard .quant-risk-card { grid-area: risk; }
+
+.cockpit-dashboard .quant-command-grid > article {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  box-shadow: inset 0 2px 0 color-mix(in srgb, var(--cyan) 48%, transparent);
+}
+
+.cockpit-dashboard .quant-strategy-card {
+  background:
+    radial-gradient(circle at 0 0, color-mix(in srgb, var(--accent) 8%, transparent), transparent 28rem),
+    rgba(7, 22, 37, .94);
+}
+
+.cockpit-dashboard .quant-regime-card {
+  background:
+    radial-gradient(circle at 50% 38%, color-mix(in srgb, var(--cyan) 10%, transparent), transparent 18rem),
+    rgba(7, 22, 37, .96);
+}
+
+.cockpit-dashboard .quant-risk-card {
+  background:
+    radial-gradient(circle at 100% 0, color-mix(in srgb, var(--warning) 6%, transparent), transparent 22rem),
+    rgba(7, 22, 37, .96);
+}
+
+.cockpit-dashboard .quant-regime-card .quant-temperature-gauge {
+  padding-top: 2px;
+}
+
+.cockpit-dashboard .quant-regime-card .quant-temperature-gauge > div {
+  width: 118px;
+  height: 118px;
+  box-shadow: 0 0 30px color-mix(in srgb, var(--cyan) 10%, transparent);
+}
+
+.cockpit-dashboard .quant-regime-card .quant-temperature-gauge strong {
+  font-size: 34px;
+  font-weight: 820;
+}
+
+.quant-regime-components {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border: 1px solid var(--border);
+}
+
+.quant-regime-components article {
+  min-width: 0;
+  padding: 8px;
+  border-right: 1px solid var(--border);
+  display: grid;
+  align-content: space-between;
+  gap: 5px;
+}
+
+.quant-regime-components article:last-child { border-right: 0; }
+.quant-regime-components article[data-available="false"] { opacity: .55; }
+
+.quant-regime-components article > div {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.quant-regime-components span,
+.quant-regime-components em {
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 8px;
+  font-style: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quant-regime-components strong {
+  color: var(--text-strong);
+  font-family: var(--font-number);
+  font-size: 10px;
+}
+
+.quant-regime-components article > i {
+  height: 4px;
+  overflow: hidden;
+  background: var(--border);
+}
+
+.quant-regime-components article > i b {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--cyan));
+}
+
+.quant-action-overview {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--border);
+}
+
+.quant-action-overview > div {
+  min-width: 0;
+  min-height: 54px;
+  padding: 8px 10px;
+  border-right: 1px solid var(--border);
+  display: grid;
+  align-content: center;
+  gap: 4px;
+}
+
+.quant-action-overview > div:last-child { border-right: 0; }
+
+.quant-action-overview span {
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.quant-action-overview strong {
+  color: var(--text-strong);
+  font-family: var(--font-number);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.cockpit-dashboard .quant-action-tabs {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.cockpit-dashboard .quant-manual-action-list,
+.cockpit-dashboard .quant-position-event-list,
+.cockpit-dashboard .quant-risk-tab-panel {
+  min-height: 210px;
+  max-height: 260px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.quant-position-event-list {
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.quant-position-event-list > button {
+  width: 100%;
+  min-height: 62px;
+  padding: 8px 3px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  text-align: left;
+}
+
+.quant-position-event-list > button:hover {
+  background: color-mix(in srgb, var(--cyan) 6%, transparent);
+}
+
+.quant-position-event-list > button[data-severity="attention"] {
+  box-shadow: inset 2px 0 0 var(--warning);
+}
+
+.quant-position-event-list time {
+  color: var(--accent);
+  font-family: var(--font-number);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.quant-position-event-list > button > span {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.quant-position-event-list strong,
+.quant-position-event-list em,
+.quant-position-event-list small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quant-position-event-list strong { font-size: 10px; }
+
+.quant-position-event-list em,
+.quant-position-event-list small {
+  color: var(--faint);
+  font-size: 8px;
+  font-style: normal;
+}
+
+.quant-position-event-list b {
+  color: var(--warning);
+  font-size: 9px;
+}
+
+.quant-position-event-list small { grid-column: 2 / -1; }
+
+.quant-risk-tab-panel .quant-risk-summary {
+  margin-top: 8px;
+}
+
+.quant-risk-tab-panel .quant-alert-list {
+  min-height: 120px;
+  margin-top: 8px;
+}
+
+.quant-position-event-status {
+  min-height: 102px;
+  padding: 13px;
+  border: 1px solid var(--border-strong);
+  background:
+    linear-gradient(115deg, color-mix(in srgb, var(--cyan) 7%, transparent), transparent 70%),
+    var(--panel-solid);
+  display: grid;
+  align-content: center;
+  gap: 5px;
+}
+
+.quant-position-event-status span {
+  color: var(--cyan);
+  font-size: 9px;
+  font-weight: 780;
+}
+
+.quant-position-event-status strong {
+  color: var(--text-strong);
+  font-family: var(--font-number);
+  font-size: 20px;
+}
+
+.quant-position-event-status em {
+  color: var(--muted);
+  font-size: 9px;
+  font-style: normal;
+  line-height: 1.5;
+}
+
+.quant-position-event-status[data-state="no_positions"] strong { color: var(--cyan); }
+.quant-position-event-status[data-state="unavailable"] strong { color: var(--warning); }
+
+.manual-account-activity-deck {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  background: rgba(5, 18, 30, .58);
+}
+
+.quant-command-grid article .manual-account-activity-deck > header {
+  min-height: 46px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  align-items: center;
+}
+
+.manual-account-activity-deck > header > div {
+  display: grid;
+  gap: 3px;
+}
+
+.manual-account-activity-deck > header span {
+  color: var(--cyan);
+  font-family: var(--font-number);
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: .13em;
+}
+
+.manual-account-activity-deck > header strong {
+  color: var(--text-strong);
+  font-size: 11px;
+}
+
+.manual-account-activity-deck > header b {
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.manual-account-activity-deck > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(260px, .85fr);
+}
+
+.manual-account-activity-deck > div > article {
+  min-width: 0;
+  min-height: 250px;
+  padding: 11px 12px;
+}
+
+.manual-account-activity-deck > div > article + article {
+  border-left: 1px solid var(--border);
+}
+
+.manual-account-activity-deck > div > article > span {
+  color: var(--faint);
+  font-family: var(--font-number);
+  font-size: 8px;
+  font-weight: 780;
+  letter-spacing: .12em;
+}
+
+.manual-position-preview > p {
+  margin: 8px 0 0;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 10px;
+}
+
+.manual-position-preview > p strong { color: var(--text-strong); font-size: 10px; }
+.manual-position-preview > p em { color: var(--faint); font-size: 8px; font-style: normal; }
+.manual-position-preview > p b { grid-column: 2; grid-row: 1 / span 2; align-self: center; color: var(--cyan); font-family: var(--font-number); font-size: 11px; }
+
+.manual-activity-empty {
+  min-height: 118px;
+  display: grid;
+  place-content: center;
+  gap: 5px;
+  text-align: center;
+}
+
+.manual-activity-empty strong { color: var(--cyan); font-size: 11px; }
+.manual-activity-empty em { max-width: 280px; color: var(--muted); font-size: 9px; font-style: normal; line-height: 1.5; }
+
+.manual-ledger-preview > div {
+  margin-top: 9px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--border);
+}
+
+.manual-ledger-preview > div p {
+  margin: 0;
+  min-width: 0;
+  min-height: 70px;
+  padding: 8px;
+  border-right: 1px solid var(--border);
+  display: grid;
+  align-content: center;
+  gap: 4px;
+}
+
+.manual-ledger-preview > div p:last-child { border-right: 0; }
+.manual-ledger-preview p strong { color: var(--text-strong); font-family: var(--font-number); font-size: 18px; }
+.manual-ledger-preview p em { color: var(--muted); font-size: 8px; font-style: normal; }
+.manual-ledger-preview > small { display: block; margin-top: 10px; color: var(--faint); font-size: 8px; line-height: 1.55; }
+
+@media (max-width: 1450px) {
+  .cockpit-dashboard .quant-command-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas:
+      "account account"
+      "regime risk";
+  }
+}
+
+@media (max-width: 980px) {
+  .cockpit-dashboard .quant-command-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cockpit-dashboard .quant-command-summary article:nth-child(odd) {
+    border-left: 0;
+  }
+
+  .cockpit-dashboard .quant-command-summary article:nth-child(n + 3) {
+    border-top: 1px solid var(--border);
+  }
+
+  .cockpit-dashboard .quant-command-summary article:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .cockpit-dashboard .quant-command-grid {
+    grid-template-columns: 1fr;
+    grid-template-areas: "account" "regime" "risk";
+  }
+}
+
+@media (max-width: 620px) {
+  .cockpit-dashboard .quant-command-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .cockpit-dashboard .quant-command-summary article,
+  .cockpit-dashboard .quant-command-summary article:last-child {
+    grid-column: auto;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+
+  .quant-regime-components {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .quant-regime-components article {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .quant-regime-components article:nth-child(2n) { border-right: 0; }
+  .quant-regime-components article:last-child { grid-column: 1 / -1; }
+
+  .manual-account-activity-deck > div {
+    grid-template-columns: 1fr;
+  }
+
+  .manual-account-activity-deck > div > article + article {
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+
+  .manual-account-activity-deck > div > article {
+    min-height: 160px;
+  }
+}
+
 @media (max-width: 560px) {
   .topbar { gap: 8px; padding-inline: 8px; }
   .top-actions { gap: 5px; }

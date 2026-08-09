@@ -323,6 +323,7 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(foundationOverview, /series=\{chartSeries\}/);
   assert.match(foundationOverview, /source: "通达信 TDX"/);
   assert.match(foundationOverview, /regime=\{displayedRegime \?\? marketRegime\}/);
+  assert.match(foundationOverview, /onSelectSecurity=\{setSelectedSecurity\}/);
   assert.match(foundationOverview, /useIntradaySnapshot/);
   assert.match(foundationOverview, /fallback=\{false\}/);
   assert.match(foundationOverview, /cockpit-situation-ribbon/);
@@ -341,7 +342,7 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   }
   for (const label of [
     "人工实操账户",
-    "人工行动与风险",
+    "人工行动中心",
     "资金流向与拥挤度",
     "事件驱动与研究日历",
   ]) {
@@ -361,7 +362,15 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(quantCommandCenter, /静态证据就绪/);
   assert.match(styles, /\.manual-pilot-readiness/);
   assert.match(quantCommandCenter, /人工行动/);
+  assert.match(quantCommandCenter, /持仓事件/);
   assert.match(quantCommandCenter, /风险告警/);
+  assert.match(quantCommandCenter, /position_events/);
+  assert.match(quantCommandCenter, /position_event_state/);
+  assert.match(quantCommandCenter, /未来45日已知事件/);
+  assert.match(quantCommandCenter, /当前持仓与账户活动/);
+  assert.match(quantCommandCenter, /quant-regime-components/);
+  assert.match(quantCommandCenter, /manual-account-activity-deck/);
+  assert.doesNotMatch(quantCommandCenter, /待完成解禁、减持与财报时点校验/);
   assert.match(quantCommandCenter, /selectedManualAction/);
   assert.match(quantCommandCenter, /通达信盘中实时参考/);
   assert.match(quantCommandCenter, /\/settings\?tab=manual/);
@@ -381,6 +390,10 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(styles, /\.cockpit-zone-heading/);
   assert.match(styles, /\.quant-command-summary/);
   assert.match(styles, /\.quant-command-grid/);
+  assert.match(styles, /Market cockpit command-deck V3/);
+  assert.match(styles, /grid-template-areas:\s*"account regime"\s*"account risk"/);
+  assert.match(styles, /\.quant-position-event-list/);
+  assert.match(styles, /\.manual-account-activity-deck/);
   assert.match(styles, /\.quant-manual-action-list/);
   assert.match(styles, /\.manual-rating-evidence/);
   assert.match(styles, /\.quant-reserved-slot/);

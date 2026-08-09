@@ -17,6 +17,8 @@ from app.schemas import (
     ManualBrokerStatementLineRequest,
     ManualCashFlowRequest,
     ManualOperationalReadiness,
+    ManualPositionEventItem,
+    ManualPositionEventState,
     ManualResearchActionItem,
 )
 
@@ -132,6 +134,39 @@ def test_manual_pilot_readiness_keeps_intraday_and_reconciliation_non_blocking()
     )
     assert readiness.ready_for_manual_pilot is True
     assert readiness.items[0].blocking is False
+
+
+def test_manual_position_events_are_point_in_time_and_holding_scoped() -> None:
+    event = ManualPositionEventItem(
+        event_key="event-001",
+        ts_code="600000.SH",
+        name="契约测试证券",
+        event_type="share_float",
+        event_date=date(2026, 8, 20),
+        observed_on=date(2026, 8, 7),
+        title="限售解禁",
+        detail="首发限售股份 · 占比 1.20%",
+        severity="attention",
+        source="tushare",
+    )
+    state = ManualPositionEventState(
+        status="ready",
+        as_of=date(2026, 8, 7),
+        window_end=date(2026, 9, 21),
+        held_security_count=1,
+        covered_security_count=1,
+        event_count=1,
+        evidence_boundary="只扫描当前持仓且公告日在权威截止日前。",
+    )
+    assert event.observed_on <= state.as_of
+    assert state.event_count == 1
+
+    service = (ROOT / "app" / "manual_trading_service.py").read_text(encoding="utf-8")
+    assert "security_disclosure_schedule" in service
+    assert "security_share_float_event" in service
+    assert "security_holder_trade_event" in service
+    assert "d.announcement_date<=p.as_of" in service
+    assert "v.known_at<=p.as_of" in service
 
 
 def test_broker_reconciliation_is_normalized_append_only_evidence() -> None:

@@ -10,6 +10,7 @@ import {
 
 import { authFetch } from "./ApplicationAuthGate";
 import type { MarketRegimeState } from "./MarketRegimeCenter";
+import type { MarketTreemapSelection } from "./MarketTreemap";
 
 const BROKER_API =
   "/api/v1/models/broker-execution/overview";
@@ -218,6 +219,27 @@ export type ManualAccountOverview = {
     reason: string;
     automatic_order: false;
   }>;
+  position_events: Array<{
+    event_key: string;
+    ts_code: string;
+    name: string;
+    event_type: "disclosure" | "share_float" | "holder_trade" | "dividend_ex_date" | "dividend_pay_date";
+    event_date: string;
+    observed_on: string;
+    title: string;
+    detail: string;
+    severity: "info" | "watch" | "attention";
+    source: string;
+  }>;
+  position_event_state: {
+    status: "ready" | "no_positions" | "unavailable";
+    as_of: string | null;
+    window_end: string | null;
+    held_security_count: number;
+    covered_security_count: number;
+    event_count: number;
+    evidence_boundary: string;
+  } | null;
 };
 
 type ManualPrecheck = {
@@ -669,18 +691,20 @@ export function MarketOperationsPanel({
   mode = "close",
   capturedAt,
   fallback = false,
+  onSelectSecurity,
 }: {
   regime?: MarketRegimeState;
   mode?: "close" | "intraday";
   capturedAt?: string;
   fallback?: boolean;
+  onSelectSecurity?: (selection: MarketTreemapSelection) => void;
 }) {
   const [evidence, setEvidence] = useState<CommandEvidence>({ alerts: [] });
   const [unavailable, setUnavailable] = useState(false);
   const [accountRefresh, setAccountRefresh] = useState(0);
   const [manualDialog, setManualDialog] = useState<"DEPOSIT" | "WITHDRAWAL" | "TRADE" | null>(null);
   const [manualAccountTab, setManualAccountTab] = useState<"overview" | "funds" | "performance" | "reference">("overview");
-  const [actionCenterTab, setActionCenterTab] = useState<"manual" | "risk">("manual");
+  const [actionCenterTab, setActionCenterTab] = useState<"manual" | "events" | "risk">("manual");
   const [selectedManualAction, setSelectedManualAction] = useState<
     ManualAccountOverview["action_items"][number]
   >();
@@ -755,6 +779,8 @@ export function MarketOperationsPanel({
   const manualExposure = Number.isFinite(manualNav) && manualNav > 0 && Number.isFinite(manualEquity)
     ? Math.max(0, Math.min(100, (manualEquity / manualNav) * 100))
     : 0;
+  const positionEventCount = manualAccount?.position_event_state?.event_count ?? 0;
+  const positionEventState = manualAccount?.position_event_state;
   const regimeTimestamp =
     mode === "intraday" && capturedAt
       ? new Date(capturedAt).toLocaleString("zh-CN", {
@@ -801,6 +827,11 @@ export function MarketOperationsPanel({
           <span>当日风险告警</span>
           <strong>{risk ? `${risk.latest_alert_count} 项` : "—"}</strong>
           <em>{risk?.latest_trade_date ?? "等待风险证据"}</em>
+        </article>
+        <article data-state={positionEventCount > 0 ? "attention" : "clear"}>
+          <span>未来持仓事件</span>
+          <strong>{manualAccount ? `${positionEventCount} 项` : "—"}</strong>
+          <em>{positionEventState?.status === "no_positions" ? "当前无持仓" : `未来45日 · 截止 ${positionEventState?.as_of ?? "—"}`}</em>
         </article>
       </div>
       <div className="quant-command-grid">
@@ -872,6 +903,39 @@ export function MarketOperationsPanel({
                   <footer>{manualAccount.operational_readiness.conclusion}</footer>
                 </section>
               )}
+              <section className="manual-account-activity-deck" aria-label="当前持仓与账户活动">
+                <header>
+                  <div><span>LIVE ACCOUNT LEDGER</span><strong>当前持仓与账户活动</strong></div>
+                  <b>{manualAccount ? `${manualAccount.position_count} 只持仓 · ${manualAccount.fill_count} 笔成交` : "读取中"}</b>
+                </header>
+                <div>
+                  <article className="manual-position-preview">
+                    <span>POSITION SNAPSHOT</span>
+                    {manualAccount?.positions.slice(0, 3).map((position) => (
+                      <p key={position.ts_code}>
+                        <strong>{position.name}</strong>
+                        <em>{position.ts_code} · {Number(position.shares).toLocaleString("zh-CN")} 股</em>
+                        <b>{money(position.market_value)}</b>
+                      </p>
+                    ))}
+                    {manualAccount && manualAccount.positions.length === 0 && (
+                      <div className="manual-activity-empty"><strong>当前无持仓</strong><em>现金100%；首次真实成交登记后自动形成持仓快照</em></div>
+                    )}
+                    {!manualAccount && <div className="manual-activity-empty"><strong>持仓账本读取中</strong></div>}
+                  </article>
+                  <article className="manual-ledger-preview">
+                    <span>ACCOUNT ACTIVITY</span>
+                    <div>
+                      <p><strong>{manualAccount?.fill_count ?? "—"}</strong><em>真实成交</em></p>
+                      <p><strong>{manualAccount?.cash_flow_count ?? "—"}</strong><em>资金流水</em></p>
+                      <p><strong>{manualAccount?.completed_review_count ?? "—"}</strong><em>卖后复盘</em></p>
+                    </div>
+                    {manualAccount?.recent_cash_flows[0] ? (
+                      <small>最近{manualAccount.recent_cash_flows[0].flow_type === "DEPOSIT" ? "充值" : "取现"} · {money(manualAccount.recent_cash_flows[0].amount_cny)} · {new Date(manualAccount.recent_cash_flows[0].occurred_at).toLocaleString("zh-CN")}</small>
+                    ) : <small>当前尚无外部资金流水；初始资金不计为投资收益。</small>}
+                  </article>
+                </div>
+              </section>
             </div>
           )}
 
@@ -988,6 +1052,19 @@ export function MarketOperationsPanel({
             <div><span>涨跌幅中位数</span><strong className={tone(regime?.median_pct_change)}>{regime ? `${Number(regime.median_pct_change) > 0 ? "+" : ""}${Number(regime.median_pct_change).toFixed(2)}%` : "—"}</strong></div>
             <div><span>评分覆盖</span><strong>{ratioPercent(regime?.score_coverage)}</strong></div>
           </div>
+          <div className="quant-regime-components" aria-label="市场温度分项贡献">
+            {regime?.components.map((component) => {
+              const score = component.score === null ? 0 : Number(component.score);
+              return (
+                <article data-available={component.available} key={component.key}>
+                  <div><span>{component.label}</span><strong>{component.available ? `${score.toFixed(1)}分` : "未纳入"}</strong></div>
+                  <i><b style={{ width: `${Math.max(0, Math.min(100, score))}%` }} /></i>
+                  <em>{component.evidence}</em>
+                </article>
+              );
+            })}
+            {!regime && <div className="quant-alert-empty">等待市场温度分项证据</div>}
+          </div>
           <p className="quant-evidence-boundary">
             {fallback
               ? "盘中快照不可用 · 已明确回退收盘权威口径"
@@ -1001,21 +1078,24 @@ export function MarketOperationsPanel({
           <header>
             <div>
               <span>ACTION CENTER</span>
-              <h3>人工行动与风险</h3>
+              <h3>人工行动中心</h3>
             </div>
-            <em data-state={actionCenterTab === "manual" ? "ready" : risk?.latest_alert_count ? "warning" : "ready"}>
+            <em data-state={actionCenterTab === "manual" ? "ready" : actionCenterTab === "events" ? (positionEventCount ? "warning" : "ready") : risk?.latest_alert_count ? "warning" : "ready"}>
               {actionCenterTab === "manual"
                 ? `${manualAccount?.action_items.length ?? 0} 项待人工复核`
-                : risk ? `${risk.latest_alert_count} 项当日告警` : "等待证据"}
+                : actionCenterTab === "events"
+                  ? `${positionEventCount} 项持仓事件`
+                  : risk ? `${risk.latest_alert_count} 项当日告警` : "等待证据"}
             </em>
           </header>
-          <div className="quant-risk-summary">
-            <div><span>当前回撤</span><strong className={tone(risk?.latest_drawdown)}>{percent(risk?.latest_drawdown)}</strong></div>
-            <div><span>最大单券</span><strong>{ratioPercent(risk?.latest_maximum_security_weight)}</strong></div>
-            <div><span>前十大权重</span><strong>{ratioPercent(risk?.latest_top10_weight)}</strong></div>
+          <div className="quant-action-overview">
+            <div><span>人工复核</span><strong>{manualAccount?.action_items.length ?? "—"}</strong></div>
+            <div><span>持仓事件</span><strong>{manualAccount ? positionEventCount : "—"}</strong></div>
+            <div><span>风险告警</span><strong>{risk?.latest_alert_count ?? "—"}</strong></div>
           </div>
-          <nav className="quant-action-tabs" role="tablist" aria-label="人工行动与风险视图">
-            <button className={actionCenterTab === "manual" ? "active" : ""} onClick={() => setActionCenterTab("manual")} role="tab" aria-selected={actionCenterTab === "manual"} type="button">人工行动</button>
+          <nav className="quant-action-tabs" role="tablist" aria-label="人工行动、持仓事件与风险视图">
+            <button className={actionCenterTab === "manual" ? "active" : ""} onClick={() => setActionCenterTab("manual")} role="tab" aria-selected={actionCenterTab === "manual"} type="button">人工复核</button>
+            <button className={actionCenterTab === "events" ? "active" : ""} onClick={() => setActionCenterTab("events")} role="tab" aria-selected={actionCenterTab === "events"} type="button">持仓事件</button>
             <button className={actionCenterTab === "risk" ? "active" : ""} onClick={() => setActionCenterTab("risk")} role="tab" aria-selected={actionCenterTab === "risk"} type="button">风险告警</button>
           </nav>
           {actionCenterTab === "manual" ? (
@@ -1041,8 +1121,40 @@ export function MarketOperationsPanel({
               )}
               {!manualAccount && <div className="quant-alert-empty">人工账户与研究评级证据读取中</div>}
             </div>
+          ) : actionCenterTab === "events" ? (
+            <div className="quant-position-event-list">
+              {manualAccount?.position_events.map((event) => (
+                <button
+                  data-severity={event.severity}
+                  key={event.event_key}
+                  onClick={() => onSelectSecurity?.({ ts_code: event.ts_code, name: event.name, industry: "持仓事件" })}
+                  type="button"
+                >
+                  <time>{event.event_date}</time>
+                  <span><strong>{event.name} · {event.title}</strong><em>{event.ts_code} · {event.detail}</em></span>
+                  <b>{event.event_date === positionEventState?.as_of ? "今日" : "待关注"}</b>
+                  <small>{event.source} · 已知于 {event.observed_on}</small>
+                </button>
+              ))}
+              {manualAccount && positionEventState?.status === "no_positions" && (
+                <div className="quant-alert-clear"><strong>当前人工账户暂无持仓</strong><span>建立真实持仓后，系统按权威截止扫描未来45日已知事件</span></div>
+              )}
+              {manualAccount && positionEventState?.status === "ready" && positionEventCount === 0 && (
+                <div className="quant-alert-clear"><strong>未来45日无已验证持仓事件</strong><span>已覆盖 {positionEventState.covered_security_count}/{positionEventState.held_security_count} 只当前持仓</span></div>
+              )}
+              {manualAccount && positionEventState?.status === "unavailable" && (
+                <div className="quant-alert-empty">权威交易日缺失，持仓事件扫描未启用</div>
+              )}
+              {!manualAccount && <div className="quant-alert-empty">人工账户持仓与事件证据读取中</div>}
+            </div>
           ) : (
-            <div className="quant-alert-list">
+            <div className="quant-risk-tab-panel">
+              <div className="quant-risk-summary">
+                <div><span>当前回撤</span><strong className={tone(risk?.latest_drawdown)}>{percent(risk?.latest_drawdown)}</strong></div>
+                <div><span>最大单券</span><strong>{ratioPercent(risk?.latest_maximum_security_weight)}</strong></div>
+                <div><span>前十大权重</span><strong>{ratioPercent(risk?.latest_top10_weight)}</strong></div>
+              </div>
+              <div className="quant-alert-list">
               {latestAlerts.map((alert) => (
                 <div key={`${alert.trade_date}-${alert.alert_code}`} data-severity={alert.severity}>
                   <i />
@@ -1060,6 +1172,7 @@ export function MarketOperationsPanel({
                 </div>
               )}
               {!risk && <div className="quant-alert-empty">风险证据接口读取中</div>}
+              </div>
             </div>
           )}
           <footer>
@@ -1118,7 +1231,11 @@ export function MarketOperationsPanel({
           </div>
           <div className="quant-event-action-grid">
             <MacroCalendar state={macroCalendar} />
-            <ReservedSlot title="持仓事件提醒" note="待完成解禁、减持与财报时点校验" />
+            <div className="quant-position-event-status" data-state={positionEventState?.status ?? "loading"}>
+              <span>持仓事件提醒</span>
+              <strong>{manualAccount ? `${positionEventCount} 项` : "读取中"}</strong>
+              <em>{positionEventState?.status === "no_positions" ? "当前无持仓；事件扫描已就绪" : positionEventState?.status === "ready" ? `覆盖 ${positionEventState.covered_security_count}/${positionEventState.held_security_count} 只持仓 · 未来45日` : "等待权威截止与持仓证据"}</em>
+            </div>
           </div>
         </article>
       </div>

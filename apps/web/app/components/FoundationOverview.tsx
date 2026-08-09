@@ -699,6 +699,7 @@ export function FoundationOverview() {
         mode={useIntradaySnapshot ? "intraday" : "close"}
         capturedAt={intradayMarket?.snapshot?.captured_at}
         fallback={false}
+        onSelectSecurity={setSelectedSecurity}
       />
 
       <section className="cockpit-primary-grid">
