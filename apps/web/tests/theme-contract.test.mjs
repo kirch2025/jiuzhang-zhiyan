@@ -77,6 +77,10 @@ const researchPageHeaderUrl = new URL(
   "../app/components/ResearchPageHeader.tsx",
   import.meta.url,
 );
+const researchDecisionBarUrl = new URL(
+  "../app/components/ResearchDecisionBar.tsx",
+  import.meta.url,
+);
 const factorResearchChartsUrl = new URL(
   "../app/components/FactorResearchCharts.tsx",
   import.meta.url,
@@ -1099,6 +1103,44 @@ test("builds tradeability as an evidence-grounded active-defense workspace", asy
   assert.match(styles, /\.trade-defense-command-grid/);
   assert.match(styles, /\.trade-defense-reasons/);
   assert.doesNotMatch(workspace, /平安银行|贵州茅台|宁德时代/);
+});
+
+test("keeps five core research workspaces on one decision-first visual contract", async () => {
+  const [
+    decisionBar,
+    factor,
+    strategy,
+    backtest,
+    portfolio,
+    ai,
+    strategyHeader,
+    styles,
+  ] = await Promise.all([
+    readFile(researchDecisionBarUrl, "utf8"),
+    readFile(factorWorkspaceUrl, "utf8"),
+    readFile(executablePortfolioWorkspaceUrl, "utf8"),
+    readFile(backtestCenterWorkspaceUrl, "utf8"),
+    readFile(portfolioRiskWorkspaceUrl, "utf8"),
+    readFile(jiuzhangAiWorkspaceUrl, "utf8"),
+    readFile(strategyResearchHeaderUrl, "utf8"),
+    readFile(stylesUrl, "utf8"),
+  ]);
+
+  assert.match(decisionBar, /research-decision-bar/);
+  assert.match(decisionBar, /research-decision-grid/);
+  for (const workspace of [factor, strategy, backtest, portfolio, ai]) {
+    assert.match(workspace, /ResearchDecisionBar/);
+  }
+  assert.match(factor, /不自动入池、不自动交易/);
+  assert.match(strategy, /自动买卖永久关闭/);
+  assert.match(strategyHeader, /完整门禁与时效详情/);
+  assert.match(backtest, /相同日期、门禁、成本和账户规则/);
+  assert.match(portfolio, /不自动再平衡、不自动下单/);
+  assert.match(ai, /不直连数据库、不运行未验收代码/);
+  assert.match(styles, /\.research-decision-bar/);
+  assert.match(styles, /\.research-decision-grid/);
+  assert.match(styles, /\.strategy-gate-details/);
+  assert.match(styles, /\.top-actions \.snapshot-chip\s*\{\s*display:\s*none/);
 });
 
 test("builds a governed multi-horizon backtest center without invented performance", async () => {

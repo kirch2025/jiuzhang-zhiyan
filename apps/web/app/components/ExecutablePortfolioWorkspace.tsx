@@ -8,6 +8,7 @@ import { ForwardContinuationPanel } from "./ForwardContinuationPanel";
 import { ForwardStabilityPanel } from "./ForwardStabilityPanel";
 import { VerifiedTimeSeriesChart, type VerifiedSeries } from "./QuantCharts";
 import { ResearchPageHeader } from "./ResearchPageHeader";
+import { ResearchDecisionBar } from "./ResearchDecisionBar";
 import { RiskMonitorPanel } from "./RiskMonitorPanel";
 import {
   StrategyResearchHeader,
@@ -552,6 +553,46 @@ export function ExecutablePortfolioWorkspace() {
           busy={busy}
           onRefresh={load}
           onOpenAi={() => setAiDrawerOpen(true)}
+        />
+
+        <ResearchDecisionBar
+          ariaLabel="策略实验室决策摘要"
+          code="STRATEGY DECISION PATH"
+          title="冻结规则、验证执行、人工决策"
+          description="工程、数据、研究和执行证据分层放行；收益未通过只影响策略评价，不阻断继续研究与回测。"
+          steps={["冻结规则", "执行审计", "稳定观察", "人工决策"]}
+          items={[
+            {
+              label: "当前工作区",
+              value: ({ overview: "研究总览", execution: "执行与账本", forward: "前瞻推进", risk: "风险监控", stability: "稳定性", audit: "审计证据" } as const)[activeView],
+              detail: overview?.model_version ?? "等待策略版本",
+              tone: "accent",
+            },
+            {
+              label: "研究截止",
+              value: overview?.evaluation_end ?? "—",
+              detail: overview?.evaluation_start ? `起始 ${overview.evaluation_start}` : "等待权威区间",
+              tone: overview?.evaluation_end ? "ready" : "blocked",
+            },
+            {
+              label: "硬门禁",
+              value: `${gateRows.filter((row) => row.pass).length}/${gateRows.length}`,
+              detail: "逐项保留原始判定",
+              tone: gateRows.length > 0 && gateRows.every((row) => row.pass) ? "ready" : "watch",
+            },
+            {
+              label: "治理状态",
+              value: overview?.governance_status === "rejected" ? "研究未晋级" : overview?.governance_status === "shadow" ? "研究可观察" : "等待计算",
+              detail: "不阻断后续实验",
+              tone: overview?.governance_status === "rejected" ? "watch" : "ready",
+            },
+            {
+              label: "交易执行",
+              value: "仅人工决策",
+              detail: "自动买卖永久关闭",
+              tone: "manual",
+            },
+          ]}
         />
 
         <StrategyAiDrawer

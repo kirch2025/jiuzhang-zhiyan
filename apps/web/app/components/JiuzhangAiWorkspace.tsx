@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AppShell } from "./AppShell";
 import { ResearchPageHeader } from "./ResearchPageHeader";
+import { ResearchDecisionBar } from "./ResearchDecisionBar";
 import { authFetch } from "./ApplicationAuthGate";
 
 type Scope = "overview" | "execution" | "forward" | "risk" | "stability" | "audit";
@@ -175,6 +176,7 @@ export function JiuzhangAiWorkspace() {
   const configuredSteps = [database?.configured, Boolean(snapshot?.as_of_date), model?.configured && model.api_key_configured];
   const configuredCount = configuredSteps.filter(Boolean).length;
   const sessionCount = Object.values(sessions).filter(Boolean).length;
+  const staleSessionCount = Object.values(sessions).filter((item) => item?.stale).length;
 
   const visibleSections = useMemo(
     () => sectionDefinitions.filter((section) => viewMode === "exploratory" || section.strict),
@@ -228,6 +230,46 @@ export function JiuzhangAiWorkspace() {
           status={message}
           detail={snapshot?.as_of_date ? `权威研究水位 ${snapshot.as_of_date}` : "等待研究快照"}
           action={<button className="header-inline-refresh" type="button" onClick={() => void load()} disabled={loading}>{loading ? "核验中" : "刷新会话"}</button>}
+        />
+
+        <ResearchDecisionBar
+          ariaLabel="九章AI决策摘要"
+          code="AI RESEARCH DECISION PATH"
+          title="工具取证、受控解读、人工审核"
+          description="MiMo只接收结构化工具证据与绑定截止日；模型输出必须保留引用、限制与审核状态，不能替代量化计算或交易决策。"
+          steps={["工具取证", "MiMo分析", "人工审核", "结果归档"]}
+          items={[
+            {
+              label: "模型状态",
+              value: model?.configured && model.api_key_configured ? "MiMo已就绪" : "MiMo未就绪",
+              detail: model?.model ?? "等待模型配置",
+              tone: model?.configured && model.api_key_configured ? "ready" : "blocked",
+            },
+            {
+              label: "证据快照",
+              value: snapshot?.as_of_date ?? "—",
+              detail: snapshot?.freshness_status === "current" ? "与当前研究水位一致" : "需要核对新鲜度",
+              tone: snapshot?.freshness_status === "current" ? "ready" : "watch",
+            },
+            {
+              label: "受控会话",
+              value: `${sessionCount}/6`,
+              detail: `${staleSessionCount}个会话待更新`,
+              tone: staleSessionCount ? "watch" : sessionCount ? "ready" : "neutral",
+            },
+            {
+              label: "当前模式",
+              value: viewMode === "strict" ? "严谨模式" : "启发模式",
+              detail: effectiveReview ? "必须人工审核" : "日常研究标记",
+              tone: "accent",
+            },
+            {
+              label: "能力边界",
+              value: "不执行交易",
+              detail: "不直连数据库、不运行未验收代码",
+              tone: "manual",
+            },
+          ]}
         />
 
         <section className="ai-readiness-strip">

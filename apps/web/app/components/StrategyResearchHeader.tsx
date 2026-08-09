@@ -310,16 +310,22 @@ export function StrategyResearchHeader({
         </div>
       </div>
 
-      <div className="strategy-freshness-grid" data-state={freshnessState}>
-        <article><span>行情 / 每日指标</span><strong>{freshness?.latest_input_date ?? "—"}</strong><em>{freshness?.price_date === freshness?.metric_date ? "同日对齐" : "输入未对齐"}</em></article>
-        <article><span>因子预处理</span><strong>{freshness?.processed_date ?? "—"}</strong><em>基础因子 {freshness?.factor_date ?? "—"}</em></article>
-        <article><span>冻结模型评分</span><strong>{freshness?.score_date ?? "—"}</strong><em>权重 {freshness?.frozen_weight_fingerprint?.slice(0, 8) ?? "—"}</em></article>
-        <article><span>交易门禁</span><strong>{freshness?.tradeability_date ?? "—"}</strong><em>ST / 涨跌停 / 可交易性</em></article>
-        <article><span>策略与风险</span><strong>{freshness?.strategy_date ?? "—"}</strong><em>风险 {freshness?.risk_date ?? "—"}</em></article>
-        <article className="freshness-verdict"><span>时效结论</span><strong>{freshnessState === "current" ? "当前" : freshnessState === "advancing" ? "推进中" : freshnessState === "lagging" ? "滞后观察" : freshnessState === "stale" ? "已过期" : "输入阻断"}</strong><em>{freshness?.strategy_current ? "可作为最新研究证据" : "禁止宣称当日策略"}</em></article>
-      </div>
+      <details className="strategy-gate-details">
+        <summary>
+          <span>完整门禁与时效详情</span>
+          <strong>{dataEnd}</strong>
+          <em>ST {stReady ? "完整" : "待核验"} · 涨跌停 {limitReady ? "完整" : "待核验"} · 稳定性 {observedDays}/{minimumDays}</em>
+        </summary>
+        <div className="strategy-freshness-grid" data-state={freshnessState}>
+          <article><span>行情 / 每日指标</span><strong>{freshness?.latest_input_date ?? "—"}</strong><em>{freshness?.price_date === freshness?.metric_date ? "同日对齐" : "输入未对齐"}</em></article>
+          <article><span>因子预处理</span><strong>{freshness?.processed_date ?? "—"}</strong><em>基础因子 {freshness?.factor_date ?? "—"}</em></article>
+          <article><span>冻结模型评分</span><strong>{freshness?.score_date ?? "—"}</strong><em>权重 {freshness?.frozen_weight_fingerprint?.slice(0, 8) ?? "—"}</em></article>
+          <article><span>交易门禁</span><strong>{freshness?.tradeability_date ?? "—"}</strong><em>ST / 涨跌停 / 可交易性</em></article>
+          <article><span>策略与风险</span><strong>{freshness?.strategy_date ?? "—"}</strong><em>风险 {freshness?.risk_date ?? "—"}</em></article>
+          <article className="freshness-verdict"><span>时效结论</span><strong>{freshnessState === "current" ? "当前" : freshnessState === "advancing" ? "推进中" : freshnessState === "lagging" ? "滞后观察" : freshnessState === "stale" ? "已过期" : "输入阻断"}</strong><em>{freshness?.strategy_current ? "可作为最新研究证据" : "禁止宣称当日策略"}</em></article>
+        </div>
 
-      <div className="strategy-status-grid">
+        <div className="strategy-status-grid">
         <article data-state={stReady ? "ready" : "blocked"}>
           <span>ST 状态门禁</span>
           <strong>
@@ -375,7 +381,8 @@ export function StrategyResearchHeader({
                 : "不阻断人工实操 · 手动同步"}
           </em>
         </article>
-      </div>
+        </div>
+      </details>
 
       <div className="strategy-tablist" role="tablist" aria-label="策略研究工作区">
         {views.map((view) => (

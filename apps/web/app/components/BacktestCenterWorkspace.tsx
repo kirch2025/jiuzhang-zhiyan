@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "./AppShell";
 import { authFetch } from "./ApplicationAuthGate";
 import { ResearchPageHeader } from "./ResearchPageHeader";
+import { ResearchDecisionBar } from "./ResearchDecisionBar";
 import { TradeabilityWorkspace } from "./TradeabilityWorkspace";
 
 type Horizon = "short" | "medium" | "long";
@@ -653,6 +654,46 @@ export function BacktestCenterWorkspace() {
           <button type="button" className={tab === "profiles" ? "is-active" : ""} onClick={() => setTab("profiles")}>三周期策略</button>
           <button type="button" className={tab === "tradeability" ? "is-active" : ""} onClick={() => setTab("tradeability")}>可交易性门禁</button>
         </nav>
+
+        <ResearchDecisionBar
+          ariaLabel="回测中心决策摘要"
+          code="BACKTEST DECISION PATH"
+          title="同口径撮合、成本与模型复核"
+          description="历史测试成熟截止与最新评分日分开管理；任何模型比较必须使用相同日期、门禁、成本和账户规则。"
+          steps={["输入校验", "历史撮合", "成本绩效", "模型复核"]}
+          items={[
+            {
+              label: "当前工作区",
+              value: tab === "overview" ? "回测总览" : tab === "profiles" ? "三周期策略" : "可交易性门禁",
+              detail: state?.engine_version ?? "等待引擎契约",
+              tone: "accent",
+            },
+            {
+              label: "权威数据截止",
+              value: evidence?.daily_bar_end ?? "—",
+              detail: evidence?.daily_bar_start ? `覆盖 ${evidence.daily_bar_start} 起` : "等待日线证据",
+              tone: evidence?.daily_bar_end ? "ready" : "blocked",
+            },
+            {
+              label: "回测链路",
+              value: state?.input_ready ? "输入已就绪" : "输入被阻断",
+              detail: `${integer(evidence?.generic_backtest_run_count)}次受控运行`,
+              tone: state?.input_ready ? "ready" : "blocked",
+            },
+            {
+              label: "主模型研究",
+              value: modelOperations?.latest_run?.status === "succeeded" ? "证据已生成" : modelOperations?.latest_run?.status === "running" ? "运行中" : modelOperations?.latest_run?.status === "failed" ? "运行失败" : "等待运行",
+              detail: modelOperations?.latest_run?.data_cutoff ? `测试截止 ${modelOperations.latest_run.data_cutoff}` : "LightGBM主排序",
+              tone: modelOperations?.latest_run?.status === "succeeded" ? "ready" : modelOperations?.latest_run?.status === "failed" ? "blocked" : "watch",
+            },
+            {
+              label: "交易执行",
+              value: "全面禁止自动买卖",
+              detail: "回测只生成研究证据",
+              tone: "manual",
+            },
+          ]}
+        />
 
         {tab === "tradeability" ? <TradeabilityWorkspace embedded /> : null}
 

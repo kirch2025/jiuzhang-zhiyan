@@ -9,6 +9,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppShell } from "./AppShell";
 import { ResearchPageHeader } from "./ResearchPageHeader";
+import { ResearchDecisionBar } from "./ResearchDecisionBar";
 
 echarts.use([LineChart, RadarChart, GridComponent, RadarComponent, TooltipComponent, CanvasRenderer]);
 
@@ -383,6 +384,46 @@ export function PortfolioRiskWorkspace() {
           status={message}
           detail={overview?.latest_available_date ? `证据可用至 ${overview.latest_available_date}` : "等待可信组合证据"}
           action={<button className="header-inline-refresh" type="button" onClick={() => void load()} disabled={busy}>{busy ? "核验中" : "刷新证据"}</button>}
+        />
+
+        <ResearchDecisionBar
+          ariaLabel="组合风险决策摘要"
+          code="PORTFOLIO DECISION PATH"
+          title="从持仓账本到可处置风险"
+          description="先核对组合、价格和计算版本，再观察回撤、波动、集中度与暴露；告警只触发人工复核，不自动调仓。"
+          steps={["持仓账本", "风险计量", "告警处置", "血缘审计"]}
+          items={[
+            {
+              label: "组合证据",
+              value: overview?.run_id ? "受控账户已绑定" : "等待受控组合",
+              detail: overview?.model_version ?? "无计算版本",
+              tone: overview?.run_id ? "ready" : "blocked",
+            },
+            {
+              label: "证据可用至",
+              value: overview?.latest_available_date ?? "—",
+              detail: overview?.latest_trade_date ? `组合日 ${overview.latest_trade_date}` : "等待持仓与价格对齐",
+              tone: overview?.latest_available_date ? "ready" : "watch",
+            },
+            {
+              label: "当前回撤",
+              value: percentage(overview?.latest_drawdown),
+              detail: `20日波动 ${percentage(overview?.latest_volatility_20_annualized)}`,
+              tone: overview?.latest_drawdown === null || overview?.latest_drawdown === undefined ? "watch" : "accent",
+            },
+            {
+              label: "风险告警",
+              value: `${overview?.latest_alert_count ?? 0}项`,
+              detail: `${latestAlerts.filter((item) => item.severity === "critical").length}项严重`,
+              tone: latestAlerts.some((item) => item.severity === "critical") ? "blocked" : latestAlerts.length ? "watch" : "ready",
+            },
+            {
+              label: "处置边界",
+              value: "人工复核",
+              detail: "不自动再平衡、不自动下单",
+              tone: "manual",
+            },
+          ]}
         />
 
         <section className="portfolio-risk-boundary" role="status">

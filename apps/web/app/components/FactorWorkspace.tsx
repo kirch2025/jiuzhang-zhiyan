@@ -8,6 +8,7 @@ import {
   FactorRollingIcChart,
 } from "./FactorResearchCharts";
 import { ResearchPageHeader } from "./ResearchPageHeader";
+import { ResearchDecisionBar } from "./ResearchDecisionBar";
 
 const API_BASE = "/api/v1";
 
@@ -420,6 +421,9 @@ export function FactorWorkspace() {
     (item) =>
       item.factor_code === selectedFactor && item.horizon_days === selectedHorizon,
   );
+  const selectedDefinition = definitions.find(
+    (item) => item.factor_code === selectedFactor,
+  );
   const latestEvaluation = evaluationSeries[0];
   const empiricalDirection =
     selectedEvaluation?.mean_rank_ic === null || selectedEvaluation?.mean_rank_ic === undefined
@@ -445,6 +449,46 @@ export function FactorWorkspace() {
               {" · "}{valueText(research?.evaluation_row_count)}条日度评估
             </>
           }
+        />
+
+        <ResearchDecisionBar
+          ariaLabel="因子研究决策摘要"
+          code="FACTOR DECISION PATH"
+          title="从统计证据到可复核因子"
+          description="先确认历史时点、覆盖率和方向稳定性，再决定是否进入组合研究；单因子结果不直接生成买卖结论。"
+          steps={["定义与预处理", "分层与稳定性", "横向比较", "组合与回测"]}
+          items={[
+            {
+              label: "当前研究因子",
+              value: selectedDefinition?.factor_name ?? selectedFactor,
+              detail: `${selectedHorizon}日未来收益标签`,
+              tone: "accent",
+            },
+            {
+              label: "权威研究截止",
+              value: research?.latest_trade_date ?? "—",
+              detail: research?.preprocessing_version ?? "等待预处理",
+              tone: research?.latest_trade_date ? "ready" : "blocked",
+            },
+            {
+              label: "样本覆盖",
+              value: `${valueText(research?.processed_securities)}只`,
+              detail: `${valueText(research?.processed_trade_days)}个交易日`,
+              tone: research?.processed_row_count ? "ready" : "watch",
+            },
+            {
+              label: "RankIC方向",
+              value: empiricalDirection,
+              detail: `均值 ${percentText(selectedEvaluation?.mean_rank_ic ?? null)}`,
+              tone: selectedEvaluation?.mean_rank_ic === null || selectedEvaluation?.mean_rank_ic === undefined ? "watch" : "accent",
+            },
+            {
+              label: "执行边界",
+              value: "研究证据",
+              detail: "不自动入池、不自动交易",
+              tone: "manual",
+            },
+          ]}
         />
 
         <nav className="factor-local-nav" aria-label="因子研究工作区">
