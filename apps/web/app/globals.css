@@ -346,10 +346,13 @@
 .backtest-proposal-grid > article { display: grid; min-width: 0; grid-template-rows: auto auto auto 1fr auto; background: linear-gradient(145deg, #081a2b, #091d30); }
 .backtest-proposal-grid > article.is-turnover_control { border-top: 2px solid #38d4c4; }
 .backtest-proposal-grid > article.is-market_regime_gate { border-top: 2px solid #4f92e8; }
+.backtest-proposal-grid > article.is-governance-summary { border-top: 2px solid #f2b84b; background: linear-gradient(145deg, #091b2a, #0a2030); }
 .backtest-proposal-grid > article > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; padding: 16px 18px 0; }
 .backtest-proposal-grid > article > header div { display: grid; gap: 5px; }
 .backtest-proposal-grid > article > header span { color: #4f92e8; font-size: 9px; font-weight: 800; letter-spacing: .13em; }
 .backtest-proposal-grid > article.is-turnover_control > header span { color: #38d4c4; }
+.backtest-proposal-grid > article.is-governance-summary > header span { color: #f2b84b; }
+.backtest-proposal-grid > article.is-governance-summary > header b { border-color: #247a70; color: #38d4c4; }
 .backtest-proposal-grid > article > header h3 { margin: 0; color: #eef5fc; font-size: 17px; }
 .backtest-proposal-grid > article > header b { flex: 0 0 auto; padding: 4px 8px; border: 1px solid #6c5529; color: #f2b84b; font-size: 10px; }
 .backtest-proposal-hypothesis { min-height: 52px; margin: 12px 18px 14px; color: #8fa5ba; font-size: 11px; line-height: 1.6; }

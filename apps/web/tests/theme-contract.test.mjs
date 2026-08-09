@@ -1213,10 +1213,14 @@ test("builds a governed multi-horizon backtest center without invented performan
   assert.match(workspace, /既有固定基线/);
   assert.match(workspace, /不可冒充三周期绩效/);
   assert.match(workspace, /自动交易关闭/);
+  assert.match(workspace, /提案治理与执行边界/);
+  assert.match(workspace, /proposalGovernance\.automaticExecutionEnabled/);
+  assert.match(workspace, /研究可继续 · 自动交易永久关闭/);
   assert.doesNotMatch(workspace, /年化收益[^\n]*[0-9]+\.?[0-9]*%/);
   assert.doesNotMatch(shell, /回测中心[^\n]+建设中|回测中心[^\n]+专项/);
   assert.match(styles, /\.backtest-command-grid/);
   assert.match(styles, /\.backtest-profile-grid/);
+  assert.match(styles, /\.backtest-proposal-grid > article\.is-governance-summary/);
 });
 
 test("builds portfolio risk as an interactive verified-analysis cockpit", async () => {

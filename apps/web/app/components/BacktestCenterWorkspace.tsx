@@ -634,6 +634,16 @@ export function BacktestCenterWorkspace() {
   const diagnostic = evidence?.latest_diagnostic?.diagnostic;
   const stability = evidence?.latest_stability?.summary;
   const proposals = evidence?.research_proposals ?? [];
+  const proposalGovernance = {
+    approved: proposals.filter((item) => item.lifecycle_status === "approved").length,
+    pending: proposals.filter((item) => item.lifecycle_status === "draft_review").length,
+    retired: proposals.filter((item) => item.lifecycle_status === "retired").length,
+    rejected: proposals.filter((item) => item.lifecycle_status === "rejected").length,
+    approvalRequired: proposals.filter((item) => item.governance.approval_required).length,
+    automaticExecutionEnabled: proposals.filter((item) => item.governance.automatic_execution !== false).length,
+    parameterTuningPerformed: proposals.filter((item) => item.governance.parameter_tuning_performed).length,
+    modelUpgradePerformed: proposals.filter((item) => item.governance.model_upgrade_performed).length,
+  };
   const turnoverComparison = evidence?.latest_turnover_comparison?.summary;
   const turnoverDiagnostic = evidence?.latest_turnover_diagnostic;
 
@@ -963,7 +973,39 @@ export function BacktestCenterWorkspace() {
                 <div>{proposal.acceptance_criteria.map((item) => <p key={item.metric}><span>{proposalMetricLabels[item.metric] ?? item.metric}</span><b>{acceptanceText(item)}</b></p>)}</div>
               </div>
               <footer><span>v{proposal.proposal_version} · {shortFingerprint(proposal.configuration_fingerprint)}</span><strong>{proposal.lifecycle_status === "approved" ? `已创建独立${proposal.proposal_version.replace("-draft", "")}候选版本` : proposal.lifecycle_status === "retired" ? "历史证据保留，禁止继续运行" : "批准后必须创建新策略版本"}</strong></footer>
-            </article>)}</div>
+            </article>)}
+              <article className="is-governance-summary" aria-label="研究提案治理汇总">
+                <header>
+                  <div><span>GOVERNANCE CONTROL</span><h3>提案治理与执行边界</h3></div>
+                  <b>{proposalGovernance.automaticExecutionEnabled === 0 ? "自动执行关闭" : "存在授权异常"}</b>
+                </header>
+                <p className="backtest-proposal-hypothesis">汇总当前提案的审批、版本隔离和执行权限。批准只开放独立候选版本研究，不改变2.0基线，不产生自动订单。</p>
+                <div className="backtest-proposal-rules">
+                  <section>
+                    <header><strong>APPROVAL</strong><span>{proposalGovernance.approvalRequired}/{proposals.length} 需审批</span></header>
+                    <h4>人工审批与版本隔离</h4>
+                    <p>已批准研究 {proposalGovernance.approved} 项 · 待审批 {proposalGovernance.pending} 项；批准后仍必须创建独立策略版本。</p>
+                  </section>
+                  <section>
+                    <header><strong>EXECUTION</strong><span>{proposalGovernance.automaticExecutionEnabled} 项获自动授权</span></header>
+                    <h4>研究开放，交易关闭</h4>
+                    <p>参数调优已执行 {proposalGovernance.parameterTuningPerformed} 项 · 模型升级已执行 {proposalGovernance.modelUpgradePerformed} 项；均以提案证据为准。</p>
+                  </section>
+                </div>
+                <div className="backtest-proposal-acceptance">
+                  <strong>当前提案组合</strong>
+                  <div>
+                    <p><span>已批准研究</span><b>{proposalGovernance.approved} 项</b></p>
+                    <p><span>待人工审批</span><b>{proposalGovernance.pending} 项</b></p>
+                    <p><span>历史结束</span><b>{proposalGovernance.retired} 项</b></p>
+                    <p><span>未采纳</span><b>{proposalGovernance.rejected} 项</b></p>
+                    <p><span>自动执行授权</span><b>{proposalGovernance.automaticExecutionEnabled} 项</b></p>
+                    <p><span>审批覆盖</span><b>{proposalGovernance.approvalRequired}/{proposals.length}</b></p>
+                  </div>
+                </div>
+                <footer><span>GOVERNED PROPOSAL SET · {proposals.length} 项真实提案</span><strong>研究可继续 · 自动交易永久关闭</strong></footer>
+              </article>
+            </div>
             <footer>研究阈值是预注册的比较标准，不代表已经验证有效。模型挑战研究独立开放；自动执行、自动替换基线和实盘授权仍关闭。</footer>
           </section> : null}
 
