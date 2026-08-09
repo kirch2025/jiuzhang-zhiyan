@@ -777,11 +777,12 @@ test("builds the market center as a real-data research terminal", async () => {
   ]);
 
   for (const label of [
-    "市场总览",
-    "证券筛选",
-    "量价走势",
-    "行业活跃",
-    "龙虎榜雷达",
+    "市场态势",
+    "证券发现",
+    "个股诊断",
+    "行业联动",
+    "龙虎榜",
+    "跨资产",
     "横截面成交额",
     "成交额加权涨跌",
     "横截面因子暴露",
@@ -798,7 +799,10 @@ test("builds the market center as a real-data research terminal", async () => {
   assert.match(market, /全市场当日风格/);
   assert.match(market, /因子风格证据暂不可用，不显示推算值/);
   assert.match(styles, /\.market-research-header/);
+  assert.match(styles, /\.market-zone-heading/);
+  assert.match(styles, /\.market-command-grid/);
   assert.match(styles, /\.market-pulse-grid/);
+  assert.match(styles, /\.market-security-lineage/);
   assert.match(styles, /\.market-universe-table/);
   assert.match(styles, /\.market-industry-ranking/);
   assert.match(dragonTiger, /\/market\/dragon-tiger/);

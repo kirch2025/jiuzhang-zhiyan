@@ -269,6 +269,14 @@ export function MarketWorkspace() {
   }, [heatmap]);
 
   const maxIndustryAmount = Math.max(1, ...industryRanking.map((item) => item.amount));
+  const breadthShare = universe.length > 0
+    ? marketPulse.advances / universe.length * 100
+    : undefined;
+  const selectedEvidenceAligned = Boolean(
+    profile
+      && profile.trade_date === profile.factor_trade_date
+      && profile.trade_date === profile.tradeability_trade_date,
+  );
 
   const selectedSelection = selectedStock
     ? {
@@ -292,12 +300,11 @@ export function MarketWorkspace() {
   }
 
   const cards = [
-    ["有效证券", numberText(heatmap?.stock_count, 0), "共同数据日覆盖"],
-    ["行业覆盖", numberText(heatmap?.industry_count, 0), "当前行业快照"],
-    ["横截面成交额", moneyText(marketPulse.amount), "合格日线汇总"],
-    ["流通市值", moneyText(marketPulse.marketValue), "每日指标汇总"],
-    ["上涨 / 下跌", `${marketPulse.advances} / ${marketPulse.declines}`, `平盘 ${marketPulse.flats}`],
-    ["成交额加权涨跌", percentText(marketPulse.weightedMove), "非官方市场指数"],
+    ["数据时钟", heatmap?.trade_date ?? "—", heatmap?.latest_inputs_aligned ? "价格与每日指标已对齐" : "等待共同截止日"],
+    ["研究覆盖", numberText(heatmap?.stock_count, 0), `${numberText(heatmap?.industry_count, 0)} 个行业 · 共同数据日`],
+    ["横截面成交额", moneyText(marketPulse.amount), `非官方市场指数 · 成交额加权涨跌 ${percentText(marketPulse.weightedMove)}`],
+    ["流通市值", moneyText(marketPulse.marketValue), "同日每日指标汇总"],
+    ["市场广度", `${marketPulse.advances} / ${marketPulse.declines}`, breadthShare === undefined ? "等待横截面" : `上涨占比 ${breadthShare.toFixed(1)}% · 平盘 ${marketPulse.flats}`],
   ];
 
   const factorItems = [
@@ -322,7 +329,7 @@ export function MarketWorkspace() {
         <ResearchPageHeader
           code="MARKET INTELLIGENCE TERMINAL"
           title="行情中心"
-          description="市场横截面、证券筛选、量价走势、估值因子与交易门禁的统一可信研究工作台"
+          description="从全市场态势到证券发现、个股诊断和关联证据的统一可信行情研究终端"
           status={message}
           detail={
             <>
@@ -335,40 +342,50 @@ export function MarketWorkspace() {
         />
 
         <nav className="market-research-nav" aria-label="行情中心工作区导航">
-          <a href="#market-pulse"><span>01</span><strong>市场总览</strong></a>
-          <a href="#security-universe"><span>02</span><strong>证券筛选</strong></a>
-          <a href="#security-chart"><span>03</span><strong>量价走势</strong></a>
-          <a href="#industry-activity"><span>04</span><strong>行业活跃</strong></a>
-          <a href="#cross-asset-macro"><span>05</span><strong>跨资产宏观</strong></a>
-          <a href="#dragon-tiger-radar"><span>06</span><strong>龙虎榜雷达</strong></a>
+          <a href="#market-pulse"><span>01 · MARKET</span><strong>市场态势</strong></a>
+          <a href="#security-universe"><span>02 · DISCOVERY</span><strong>证券发现</strong></a>
+          <a href="#security-chart"><span>03 · SECURITY</span><strong>个股诊断</strong></a>
+          <a href="#industry-activity"><span>04 · INDUSTRY</span><strong>行业联动</strong></a>
+          <a href="#dragon-tiger-radar"><span>05 · EVENT</span><strong>龙虎榜</strong></a>
+          <a href="#cross-asset-macro"><span>06 · MACRO</span><strong>跨资产</strong></a>
         </nav>
 
-        <section className="market-pulse-grid" id="market-pulse" aria-label="市场横截面概览">
-          {cards.map(([label, value, detail]) => (
-            <article key={label}>
-              <span>{label}</span>
-              <strong>{value}</strong>
-              <em>{detail}</em>
-            </article>
-          ))}
-        </section>
+        <div className="market-zone-heading" id="market-pulse">
+          <div><span>01 · MARKET SITUATION</span><h2>全市场态势</h2></div>
+          <p>同一交易日汇总价格、估值、成交与风格证据，不把页面派生值冒充官方指数。</p>
+        </div>
+        <section className="market-command-grid" aria-label="全市场态势控制面">
+          <div className="market-pulse-grid" aria-label="市场横截面概览">
+            {cards.map(([label, value, detail]) => (
+              <article key={label}>
+                <span>{label}</span>
+                <strong>{value}</strong>
+                <em>{detail}</em>
+              </article>
+            ))}
+          </div>
 
-        <section className="market-breadth-panel" aria-label="市场涨跌家数结构">
-          <div>
-            <span>MARKET BREADTH</span>
-            <strong>全市场涨跌结构</strong>
-            <em>{heatmap?.trade_date ?? "等待共同数据日"}</em>
-          </div>
-          <div className="market-breadth-track">
-            <i className="advance" style={{ width: `${universe.length ? marketPulse.advances / universe.length * 100 : 0}%` }} />
-            <i className="flat" style={{ width: `${universe.length ? marketPulse.flats / universe.length * 100 : 0}%` }} />
-            <i className="decline" style={{ width: `${universe.length ? marketPulse.declines / universe.length * 100 : 0}%` }} />
-          </div>
-          <div className="market-breadth-labels">
-            <span className="up">上涨 {marketPulse.advances}</span>
-            <span>平盘 {marketPulse.flats}</span>
-            <span className="down">下跌 {marketPulse.declines}</span>
-          </div>
+          <section className="market-breadth-panel" aria-label="市场涨跌家数结构">
+            <div>
+              <span>MARKET BREADTH</span>
+              <strong>全市场涨跌结构</strong>
+              <em>{heatmap?.trade_date ?? "等待共同数据日"}</em>
+            </div>
+            <div className="market-breadth-hero">
+              <strong>{breadthShare === undefined ? "—" : `${breadthShare.toFixed(1)}%`}</strong>
+              <span>上涨证券占比</span>
+            </div>
+            <div className="market-breadth-track">
+              <i className="advance" style={{ width: `${universe.length ? marketPulse.advances / universe.length * 100 : 0}%` }} />
+              <i className="flat" style={{ width: `${universe.length ? marketPulse.flats / universe.length * 100 : 0}%` }} />
+              <i className="decline" style={{ width: `${universe.length ? marketPulse.declines / universe.length * 100 : 0}%` }} />
+            </div>
+            <div className="market-breadth-labels">
+              <span className="up">上涨 {marketPulse.advances}</span>
+              <span>平盘 {marketPulse.flats}</span>
+              <span className="down">下跌 {marketPulse.declines}</span>
+            </div>
+          </section>
         </section>
 
         <section className="market-style-panel" aria-label="全市场因子风格矩阵">
@@ -393,6 +410,10 @@ export function MarketWorkspace() {
           <p>{factorStyle?.boundary ?? "仅在因子与有效日线完成同日对齐后展示。"}</p>
         </section>
 
+        <div className="market-zone-heading market-discovery-heading">
+          <div><span>02 · SECURITY DISCOVERY</span><h2>证券发现与个股诊断</h2></div>
+          <p>{selectedStock ? `当前焦点 ${selectedStock.name} · ${selectedStock.ts_code} · ${selectedStock.industry}` : "先筛选证券，再沿同一截止日查看量价、因子和交易门禁。"}</p>
+        </div>
         <form className="market-research-query" onSubmit={submitFilters}>
           <label className="query-keyword"><span>证券检索</span><input value={keyword} onChange={(event) => { setKeyword(event.target.value); setPage(1); }} placeholder="证券代码、名称或行业" /></label>
           <label><span>交易所</span><select value={exchange} onChange={(event) => { setExchange(event.target.value); setPage(1); }}><option value="">全部交易所</option><option value="SSE">上交所</option><option value="SZSE">深交所</option><option value="BSE">北交所</option></select></label>
@@ -437,6 +458,11 @@ export function MarketWorkspace() {
             <div className="market-security-title">
               <div><span>SELECTED SECURITY</span><h2>{selectedStock?.name ?? "选择证券"}</h2><p>{selectedStock ? `${selectedStock.ts_code} · ${selectedStock.industry}` : "等待证券横截面"}</p></div>
               <em>{selectedLoading ? "读取中" : profile?.market_source ?? "等待来源"}</em>
+            </div>
+            <div className="market-security-lineage" aria-label="当前证券证据状态">
+              <div><span>权威数据日</span><strong>{profile?.trade_date ?? "—"}</strong></div>
+              <div data-state={selectedEvidenceAligned ? "ready" : "warning"}><span>证据对齐</span><strong>{profile ? selectedEvidenceAligned ? "同日完整" : "存在滞后" : "等待证据"}</strong></div>
+              <div data-state={profile?.eligible_for_research ? "ready" : "warning"}><span>研究资格</span><strong>{gateText(profile?.eligible_for_research, "通过", "受限")}</strong></div>
             </div>
             <div className="market-security-quote">
               <div><span>收盘</span><strong>{numberText(profile?.close)}</strong></div>
@@ -498,8 +524,12 @@ export function MarketWorkspace() {
             <p className="market-industry-boundary">行业涨跌为按个股成交额加权的观察值，不替代正式行业指数；点击行业可回填证券筛选条件。</p>
           </article>
         </section>
-        <CrossAssetMacroPanel onOpenSecurity={setDrawerSelection} />
+        <div className="market-zone-heading market-association-heading">
+          <div><span>03 · ASSOCIATED EVIDENCE</span><h2>关联资产与事件证据</h2></div>
+          <p>龙虎榜、券商金股和跨资产宏观只作可追溯研究证据，不自动转化为评级或交易指令。</p>
+        </div>
         <MarketDragonTigerPanel onOpenSecurity={setDrawerSelection} />
+        <CrossAssetMacroPanel onOpenSecurity={setDrawerSelection} />
       </main>
       <SecurityResearchDrawer selection={drawerSelection} onClose={() => setDrawerSelection(undefined)} />
     </AppShell>
