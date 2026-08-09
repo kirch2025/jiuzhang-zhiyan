@@ -721,10 +721,13 @@ test("builds data governance as a real-data command center", async () => {
   for (const section of [
     "DATA GOVERNANCE · AUTHORITATIVE EVIDENCE",
     "当前治理态势",
+    "态势与阻断",
+    "治理态势与多源链路",
     "多源接入与自动切换",
     "权威数据资产覆盖",
     "同步运行与批次验收",
     "批次血缘与验收明细",
+    "质量处置与审计队列",
     "当前范围开放审计队列",
     "问题集中度",
     "历史数据分段回补",
@@ -746,7 +749,7 @@ test("builds data governance as a real-data command center", async () => {
   assert.match(governance, /accepted \/ candidates/);
   assert.match(governance, /normalized_candidate_count/);
   assert.match(governance, /当前失败/);
-  assert.match(governance, /已恢复/);
+  assert.match(governance, /后续成功覆盖/);
   assert.match(governance, /存在局部阻断/);
   assert.match(governance, /out_of_scope_skipped_count/);
   assert.match(governance, /database_size_bytes/);
@@ -760,7 +763,12 @@ test("builds data governance as a real-data command center", async () => {
   assert.match(governance, /范围外审计/);
   assert.match(governance, /默认不强制覆盖/);
   assert.match(governance, /数量不等同于质量评分/);
+  assert.match(governance, /className="dg-command-grid"/);
+  assert.match(governance, /className="dg-zone-heading"/);
+  assert.match(governance, /className="dg-action-summary"/);
   assert.match(styles, /\.dg-command-grid/);
+  assert.match(styles, /\.dg-zone-heading/);
+  assert.match(styles, /\.dg-action-summary/);
   assert.match(styles, /\.dg-lineage/);
   assert.match(styles, /\.dg-batch-bars/);
   assert.match(styles, /\.dg-control-deck/);

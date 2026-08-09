@@ -523,31 +523,60 @@ export function DataGovernanceWorkspace() {
         />
 
         <nav className="dg-local-nav" aria-label="数据治理工作区导航">
-          <a href="#governance-overview">治理总览</a>
-          <a href="#data-assets">数据资产</a>
-          <a href="#sync-operations">同步运行</a>
-          <a href="#quality-control">开放审计</a>
-          <a href="#historical-backfill">历史回补</a>
+          <a href="#governance-overview"><span>01</span><strong>态势与阻断</strong></a>
+          <a href="#sync-operations"><span>02</span><strong>任务与批次</strong></a>
+          <a href="#quality-control"><span>03</span><strong>质量处置</strong></a>
+          <a href="#historical-backfill"><span>04</span><strong>受控回补</strong></a>
+          <a href="#data-assets"><span>05</span><strong>数据资产</strong></a>
         </nav>
 
-        <section className="dg-control-deck" id="governance-overview">
+        <section className="dg-command-grid" aria-label="数据治理一秒态势">
+          <article className={`dg-command-primary ${governanceState.className}`}>
+            <span>当前治理态势</span>
+            <strong>{governanceState.label}</strong>
+            <p>先判断是否存在当前阻断，再进入任务、批次和问题证据。</p>
+          </article>
+          <article>
+            <span>权威数据截止日</span>
+            <strong>{overview?.latest_trade_date ?? "—"}</strong>
+            <p>最近同步 {formatTime(overview?.last_sync_at)}</p>
+          </article>
+          <article className={qualityDispositionSummary.actionRequired ? "needs-attention" : "is-clear"}>
+            <span>局部阻断</span>
+            <strong>{formatNumber(qualityDispositionSummary.actionRequired)}</strong>
+            <p>影响 {formatNumber(overview?.action_required_impacted_security_count)} 只证券</p>
+          </article>
+          <article className={qualityDispositionSummary.reviewRequired ? "needs-review" : "is-clear"}>
+            <span>待复核队列</span>
+            <strong>{formatNumber(qualityDispositionSummary.reviewRequired)}</strong>
+            <p>涉及 {formatNumber(overview?.review_required_impacted_security_count)} 只证券</p>
+          </article>
+          <article className={jobSummary.currentFailed ? "needs-attention" : jobSummary.running ? "is-running" : "is-clear"}>
+            <span>运行任务 / 当前失败</span>
+            <strong>{jobSummary.running} / {jobSummary.currentFailed}</strong>
+            <p>{jobSummary.recoveredFailures ? `历史失败已被后续成功覆盖 ${jobSummary.recoveredFailures} 项` : "按任务类型判断当前最终状态"}</p>
+          </article>
+        </section>
+
+        <div className="dg-zone-heading" id="governance-overview">
+          <div><span>01 · GOVERNANCE POSTURE</span><h2>治理态势与多源链路</h2></div>
+          <p>阻断优先、证据优先；历史失败不冒充当前失败，缓存不冒充实时成功。</p>
+        </div>
+
+        <section className="dg-control-deck">
           <article className="terminal-panel dg-posture-panel">
             <header>
-              <div><span>OPERATING POSTURE</span><h2>当前治理态势</h2></div>
+              <div><span>ACTION BOUNDARY</span><h2>治理判断与处置边界</h2></div>
               <em className={governanceState.className}>{governanceState.label}</em>
             </header>
-            <div className="dg-posture-grid">
-              <div className="is-primary"><span>权威数据截止日</span><strong>{overview?.latest_trade_date ?? "—"}</strong><small>最近同步 {formatTime(overview?.last_sync_at)}</small></div>
+            <div className="dg-action-summary">
               <div><span>最近30批标准化验收率</span><strong>{batchSummary.acceptanceRate === null ? "—" : `${batchSummary.acceptanceRate.toFixed(2)}%`}</strong><small>{formatNumber(batchSummary.accepted)} / {formatNumber(batchSummary.candidates)} 标准化候选</small></div>
-              <div className={qualityDispositionSummary.actionRequired ? "needs-attention" : qualityDispositionSummary.reviewRequired ? "needs-review" : "is-clear"}><span>当前范围开放审计</span><strong>{formatNumber(overview?.open_quality_issues)}</strong><small>局部阻断 {formatNumber(qualityDispositionSummary.actionRequired)} · 待复核 {formatNumber(qualityDispositionSummary.reviewRequired)}</small></div>
-              <div><span>运行任务</span><strong>{jobSummary.running}</strong><small>成功 {jobSummary.succeeded} · 部分 {jobSummary.partial} · 当前失败 {jobSummary.currentFailed}{jobSummary.recoveredFailures ? ` · 已恢复 ${jobSummary.recoveredFailures}` : ""}</small></div>
+              <div><span>当前范围开放审计</span><strong>{formatNumber(overview?.open_quality_issues)}</strong><small>只统计当前研究范围，不把范围外记录混入分母</small></div>
+              <div><span>权威库占用</span><strong>{formatBytes(overview?.database_size_bytes)}</strong><small>容量只描述规模，不代表数据质量</small></div>
+              <div><span>范围外审计留痕</span><strong>{formatNumber(overview?.out_of_scope_quality_issue_count)}</strong><small>保留原始记录、处置理由与审计时间</small></div>
             </div>
             <div className="dg-posture-foot">
-              <span>阻断影响标的 <strong>{formatNumber(overview?.action_required_impacted_security_count)}</strong></span>
-              <span>待复核标的 <strong>{formatNumber(overview?.review_required_impacted_security_count)}</strong></span>
-              <span>范围外审计 <strong>{formatNumber(overview?.out_of_scope_quality_issue_count)}</strong></span>
-              <span>权威库占用 <strong>{formatBytes(overview?.database_size_bytes)}</strong></span>
-              <p>范围外数据不进入一期验收分母，但保留原始记录与处置理由。</p>
+              <p>局部阻断必须修复并重验；待复核允许隔离或降级；范围外数据不进入一期验收分母。</p>
             </div>
           </article>
 
@@ -584,28 +613,9 @@ export function DataGovernanceWorkspace() {
           ))}
         </section>
 
-        <section className="dg-section" id="data-assets">
-          <div className="dg-section-heading">
-            <div><span>DATA ASSET COVERAGE</span><h2>权威数据资产覆盖</h2></div>
-            <p>展示实际入库规模与覆盖范围；数量不等同于质量评分。</p>
-          </div>
-          <div className="dg-asset-grid">
-            {assetGroups.map((group) => (
-              <article className="terminal-panel dg-asset-card" key={group.code}>
-                <header><div><span>{group.code}</span><h3>{group.title}</h3></div><em>{group.status}</em></header>
-                <div>
-                  {group.items.map(([label, value, unit]) => (
-                    <div key={label}><span>{label}</span><strong>{formatNumber(value)}</strong><em>{unit}</em></div>
-                  ))}
-                </div>
-              </article>
-            ))}
-          </div>
-        </section>
-
         <section className="dg-section" id="sync-operations">
           <div className="dg-section-heading">
-            <div><span>SYNC OPERATIONS</span><h2>同步运行与批次验收</h2></div>
+            <div><span>02 · SYNC OPERATIONS</span><h2>同步运行与批次验收</h2></div>
             <p>任务负责调度，批次记录每个数据集的来源、范围和验收结果。</p>
           </div>
           <div className="dg-operations-grid">
@@ -672,8 +682,13 @@ export function DataGovernanceWorkspace() {
           </article>
         </section>
 
-        <section className="dg-quality-backfill-grid">
-          <article className="terminal-panel dg-quality-panel" id="quality-control">
+        <section className="dg-section" id="quality-control">
+          <div className="dg-section-heading">
+            <div><span>03 · QUALITY DISPOSITION</span><h2>质量处置与审计队列</h2></div>
+            <p>从集中度定位问题，从处置队列追溯规则、责任、SLA与修复动作。</p>
+          </div>
+          <div className="dg-quality-backfill-grid">
+          <article className="terminal-panel dg-quality-panel">
             <div className="module-panel-header"><div><span>QUALITY CONTROL</span><h2>当前范围开放审计队列</h2></div><div className="panel-meta">开放 {formatNumber(overview?.open_quality_issues)}</div></div>
             <div className="dg-quality-summary">
               <div><span>ACTION REQUIRED</span><strong>{formatNumber(qualityDispositionSummary.actionRequired)}</strong></div>
@@ -732,7 +747,7 @@ export function DataGovernanceWorkspace() {
           </article>
 
           <form className="terminal-panel dg-backfill-panel" id="historical-backfill" onSubmit={startBackfill}>
-            <div className="module-panel-header"><div><span>CONTROLLED BACKFILL</span><h2>历史数据分段回补</h2></div><div className="panel-meta">可恢复 · 可追溯</div></div>
+            <div className="module-panel-header"><div><span>04 · CONTROLLED BACKFILL</span><h2>历史数据分段回补</h2></div><div className="panel-meta">可恢复 · 可追溯</div></div>
             <p className="dg-form-intro">按受控分段创建后台任务，已完成范围自动跳过。强制覆盖和长时间任务不在页面默认启用。</p>
             <label><span>回补数据集</span><select value={backfillType} onChange={(event) => setBackfillType(event.target.value as BackfillType)}><option value="daily-backfill">历史日线</option><option value="reference-backfill">复权、停复牌与每日指标</option><option value="dividend-backfill">分红送转</option><option value="market-evidence">资金、两融、指数权重与事件证据</option></select></label>
             <div className="dg-form-row">
@@ -744,6 +759,26 @@ export function DataGovernanceWorkspace() {
             <button className="terminal-button" type="submit" disabled={busy}>{busy ? "任务创建中" : "创建受控回补任务"}</button>
             <small>任务创建后可在“同步运行”查看状态、批次及验收计数。</small>
           </form>
+          </div>
+        </section>
+
+        <section className="dg-section" id="data-assets">
+          <div className="dg-section-heading">
+            <div><span>05 · DATA ASSET COVERAGE</span><h2>权威数据资产覆盖</h2></div>
+            <p>资产规模用于确认研究底座边界；数量不等同于质量评分，也不替代完整性验收。</p>
+          </div>
+          <div className="dg-asset-grid">
+            {assetGroups.map((group) => (
+              <article className="terminal-panel dg-asset-card" key={group.code}>
+                <header><div><span>{group.code}</span><h3>{group.title}</h3></div><em>{group.status}</em></header>
+                <div>
+                  {group.items.map(([label, value, unit]) => (
+                    <div key={label}><span>{label}</span><strong>{formatNumber(value)}</strong><em>{unit}</em></div>
+                  ))}
+                </div>
+              </article>
+            ))}
+          </div>
         </section>
       </main>
     </AppShell>

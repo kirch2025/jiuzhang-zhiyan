@@ -14228,27 +14228,46 @@ h1 {
 }
 
 .dg-local-nav {
-  min-height: 42px;
-  margin: 10px 0;
+  min-height: 58px;
+  margin: 12px 0;
   border: 1px solid var(--border);
   background: var(--panel-solid);
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(128px, 1fr));
   align-items: center;
   overflow-x: auto;
 }
 
 .dg-local-nav a {
-  min-width: 116px;
-  min-height: 40px;
-  padding: 0 16px;
+  min-width: 128px;
+  min-height: 56px;
+  padding: 10px 16px;
   border-right: 1px solid var(--border);
   color: var(--muted);
   display: grid;
-  place-items: center;
-  font-size: 9px;
-  font-weight: 720;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 9px;
+  align-items: center;
   text-decoration: none;
   white-space: nowrap;
+}
+
+.dg-local-nav a:last-child {
+  border-right: 0;
+}
+
+.dg-local-nav a span {
+  color: var(--accent);
+  font-family: var(--font-number);
+  font-size: 10px;
+  font-weight: 780;
+  letter-spacing: 0.08em;
+}
+
+.dg-local-nav a strong {
+  color: inherit;
+  font-size: 12px;
+  font-weight: 760;
 }
 
 .dg-local-nav a:hover,
@@ -14265,8 +14284,8 @@ h1 {
 }
 
 .dg-command-grid article {
-  min-height: 110px;
-  padding: 15px 16px;
+  min-height: 126px;
+  padding: 18px;
   border-right: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
   background: var(--panel);
@@ -14281,6 +14300,12 @@ h1 {
 }
 
 .dg-command-grid article.needs-attention {
+  border-top: 2px solid var(--danger);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--danger) 7%, transparent), var(--panel) 58%);
+}
+
+.dg-command-grid article.needs-review,
+.dg-command-grid article.is-running {
   border-top: 2px solid var(--warning);
 }
 
@@ -14290,7 +14315,7 @@ h1 {
 
 .dg-command-grid span {
   color: var(--muted);
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .dg-command-grid strong {
@@ -14303,12 +14328,109 @@ h1 {
 .dg-command-grid p {
   margin: 0;
   color: var(--faint);
-  font-size: 8px;
-  line-height: 1.45;
+  font-size: 10px;
+  line-height: 1.55;
+}
+
+.dg-command-grid article.is-danger strong,
+.dg-command-grid article.needs-attention strong {
+  color: var(--danger);
+}
+
+.dg-command-grid article.is-warning strong,
+.dg-command-grid article.needs-review strong,
+.dg-command-grid article.is-running strong {
+  color: var(--warning);
+}
+
+.dg-command-grid article.is-success strong,
+.dg-command-grid article.is-clear strong {
+  color: var(--cyan);
+}
+
+.dg-zone-heading {
+  min-height: 70px;
+  margin-top: 22px;
+  padding: 0 2px 13px;
+  border-bottom: 1px solid var(--border-strong);
+  display: flex;
+  justify-content: space-between;
+  gap: 22px;
+  align-items: end;
+  scroll-margin-top: 20px;
+}
+
+.dg-zone-heading div {
+  display: grid;
+  gap: 6px;
+}
+
+.dg-zone-heading span {
+  color: var(--cyan);
+  font-family: var(--font-number);
+  font-size: 10px;
+  font-weight: 780;
+  letter-spacing: 0.14em;
+}
+
+.dg-zone-heading h2 {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: 22px;
+}
+
+.dg-zone-heading p {
+  max-width: 600px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+  text-align: right;
+}
+
+.dg-zone-heading + .dg-control-deck {
+  margin-top: 12px;
+}
+
+.dg-action-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.dg-action-summary > div {
+  min-height: 112px;
+  padding: 17px 18px;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  display: grid;
+  align-content: space-between;
+  gap: 9px;
+}
+
+.dg-action-summary > div:nth-child(2n) {
+  border-right: 0;
+}
+
+.dg-action-summary span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.dg-action-summary strong {
+  color: var(--text-strong);
+  font-family: var(--font-number);
+  font-size: clamp(23px, 2vw, 32px);
+  line-height: 1;
+}
+
+.dg-action-summary small {
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 1.5;
 }
 
 .dg-lineage {
-  margin: 10px 0 16px;
+  margin: 12px 0 22px;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   border: 1px solid var(--border);
@@ -14316,8 +14438,8 @@ h1 {
 }
 
 .dg-lineage article {
-  min-height: 76px;
-  padding: 12px;
+  min-height: 92px;
+  padding: 16px;
   border-right: 1px solid var(--border);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -14360,19 +14482,20 @@ h1 {
 .dg-lineage small {
   color: var(--faint);
   font-family: var(--font-number);
-  font-size: 7px;
+  font-size: 9px;
   letter-spacing: 0.12em;
 }
 
 .dg-lineage strong {
   color: var(--text-strong);
-  font-size: 10px;
+  font-size: 13px;
 }
 
 .dg-lineage p {
   margin: 0;
   color: var(--muted);
-  font-size: 8px;
+  font-size: 10px;
+  line-height: 1.5;
 }
 
 .dg-section {
@@ -14393,14 +14516,15 @@ h1 {
 .dg-section-heading h2 {
   margin: 4px 0 0;
   color: var(--text-strong);
-  font-size: 17px;
+  font-size: 22px;
 }
 
 .dg-section-heading p {
   max-width: 520px;
   margin: 0;
   color: var(--faint);
-  font-size: 8px;
+  font-size: 11px;
+  line-height: 1.6;
   text-align: right;
 }
 
@@ -14428,13 +14552,13 @@ h1 {
 .dg-asset-card h3 {
   margin: 5px 0 0;
   color: var(--text-strong);
-  font-size: 11px;
+  font-size: 14px;
 }
 
 .dg-asset-card header em {
   color: var(--faint);
   font-family: var(--font-number);
-  font-size: 8px;
+  font-size: 10px;
   font-style: normal;
   text-align: right;
 }
@@ -14455,18 +14579,18 @@ h1 {
 
 .dg-asset-card > div span {
   color: var(--muted);
-  font-size: 8px;
+  font-size: 10px;
 }
 
 .dg-asset-card > div strong {
   color: var(--text-strong);
   font-family: var(--font-number);
-  font-size: 14px;
+  font-size: 18px;
 }
 
 .dg-asset-card > div em {
   color: var(--faint);
-  font-size: 7px;
+  font-size: 9px;
   font-style: normal;
 }
 
@@ -14522,7 +14646,7 @@ h1 {
 
 .dg-job-list strong {
   color: var(--text-strong);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .dg-job-list div div span,
@@ -14530,7 +14654,7 @@ h1 {
   overflow: hidden;
   color: var(--faint);
   font-family: var(--font-number);
-  font-size: 7px;
+  font-size: 9px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -14539,7 +14663,7 @@ h1 {
 .dg-table-status {
   padding: 3px 6px;
   border: 1px solid var(--border);
-  font-size: 7px;
+  font-size: 9px;
   font-style: normal;
   font-weight: 760;
 }
@@ -14576,13 +14700,13 @@ h1 {
 
 .dg-batch-summary span {
   color: var(--faint);
-  font-size: 7px;
+  font-size: 9px;
 }
 
 .dg-batch-summary strong {
   color: var(--text-strong);
   font-family: var(--font-number);
-  font-size: 15px;
+  font-size: 18px;
 }
 
 .dg-batch-bars {
@@ -14633,7 +14757,7 @@ h1 {
 .dg-batch-bars span {
   overflow: hidden;
   color: var(--faint);
-  font-size: 6px;
+  font-size: 8px;
   text-align: center;
   text-overflow: clip;
   white-space: nowrap;
@@ -14642,7 +14766,7 @@ h1 {
 .dg-boundary {
   margin: 10px 0 0;
   color: var(--faint);
-  font-size: 8px;
+  font-size: 10px;
   line-height: 1.5;
 }
 
@@ -14659,7 +14783,7 @@ h1 {
 }
 
 .dg-quality-backfill-grid {
-  margin-top: 16px;
+  margin-top: 12px;
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(380px, 0.7fr);
   gap: 10px;
@@ -14696,7 +14820,7 @@ h1 {
 .dg-quality-summary span {
   color: var(--faint);
   font-family: var(--font-number);
-  font-size: 7px;
+  font-size: 9px;
 }
 
 .dg-quality-summary strong {
@@ -14709,7 +14833,7 @@ h1 {
   color: var(--muted);
   display: grid;
   align-items: center;
-  font-size: 8px;
+  font-size: 10px;
   line-height: 1.55;
 }
 
@@ -14734,7 +14858,7 @@ h1 {
   padding: 4px 5px;
   border: 1px solid var(--border);
   font-family: var(--font-number);
-  font-size: 7px;
+  font-size: 9px;
   text-align: center;
   text-transform: uppercase;
 }
@@ -14750,14 +14874,14 @@ h1 {
 
 .dg-issue-list strong {
   color: var(--text-strong);
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .dg-issue-list p {
   overflow: hidden;
   margin: 0;
   color: var(--muted);
-  font-size: 8px;
+  font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -14765,7 +14889,7 @@ h1 {
 .dg-issue-list div div > small {
   overflow: hidden;
   color: var(--faint);
-  font-size: 7px;
+  font-size: 9px;
   line-height: 1.45;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -14774,7 +14898,7 @@ h1 {
 .dg-issue-list em {
   color: var(--faint);
   font-family: var(--font-number);
-  font-size: 7px;
+  font-size: 9px;
   font-style: normal;
   white-space: nowrap;
 }
@@ -14785,7 +14909,7 @@ h1 {
   border-left: 2px solid var(--warning);
   background: color-mix(in srgb, var(--warning) 5%, transparent);
   color: var(--muted);
-  font-size: 8px;
+  font-size: 10px;
   line-height: 1.55;
 }
 
@@ -14797,7 +14921,7 @@ h1 {
 
 .dg-backfill-panel label > span {
   color: var(--faint);
-  font-size: 8px;
+  font-size: 10px;
 }
 
 .dg-backfill-panel input,
@@ -14810,7 +14934,7 @@ h1 {
   background: var(--panel-solid);
   color: var(--text-strong);
   font-family: var(--font-number);
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .dg-form-row {
@@ -14828,7 +14952,7 @@ h1 {
 
 .dg-backfill-checks span {
   color: var(--cyan);
-  font-size: 8px;
+  font-size: 10px;
 }
 
 .dg-backfill-panel .terminal-button {
@@ -14840,7 +14964,7 @@ h1 {
   margin-top: 9px;
   color: var(--faint);
   display: block;
-  font-size: 7px;
+  font-size: 9px;
   line-height: 1.5;
 }
 
@@ -14876,6 +15000,15 @@ h1 {
   .dg-lineage article:nth-child(2)::after {
     display: none;
   }
+
+  .dg-zone-heading {
+    align-items: start;
+    flex-direction: column;
+  }
+
+  .dg-zone-heading p {
+    text-align: left;
+  }
 }
 
 @media (max-width: 700px) {
@@ -14895,6 +15028,14 @@ h1 {
   .dg-asset-grid,
   .dg-lineage {
     grid-template-columns: 1fr;
+  }
+
+  .dg-action-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .dg-action-summary > div {
+    border-right: 0;
   }
 
   .dg-command-grid .dg-command-primary {
