@@ -740,6 +740,7 @@
 .screener-command-grid article.is-manual { border-top-color: var(--screener-amber); }
 .screener-command-grid span { color: var(--muted); font: 650 11px/1.2 var(--font-sans); }
 .screener-command-grid strong { overflow: hidden; color: var(--text); font: 800 clamp(18px, 1.6vw, 26px)/1.05 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.screener-command-grid article.is-model strong { overflow: visible; font-family: var(--font-sans); font-size: clamp(17px, 1.35vw, 23px); line-height: 1.15; overflow-wrap: anywhere; text-overflow: clip; white-space: normal; }
 .screener-command-grid article.is-ready strong { color: var(--screener-cyan); }
 .screener-command-grid article.is-warning strong,
 .screener-command-grid article.is-manual strong { color: var(--screener-amber); }

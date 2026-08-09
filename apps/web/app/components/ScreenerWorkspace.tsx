@@ -252,6 +252,13 @@ function signed(value: number, digits = 4): string {
   return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
 }
 
+function modelDisplayName(value: string | undefined): string {
+  if (!value) return "核验中";
+  if (value === "lightgbm_lambdarank") return "LightGBM LambdaRank";
+  if (value === "xgboost_ranker") return "XGBoost Ranker";
+  return value.replaceAll("_", " ");
+}
+
 function downloadMarkdown(filename: string, content: string): void {
   const url = URL.createObjectURL(
     new Blob([`\uFEFF${content}`], { type: "text/markdown;charset=utf-8" }),
@@ -667,9 +674,9 @@ export function ScreenerWorkspace() {
             <strong>{configuration?.as_of_date ?? "—"}</strong>
             <p>{evaluation ? `因子日 ${evaluation.factor_trade_date}` : `快照 ${configuration?.snapshot_id ?? "尚未装载"}`}</p>
           </article>
-          <article className={evaluation?.ranking_mode === "explicit_factor_fallback" ? "is-warning" : "is-ready"}>
+          <article className={`is-model ${evaluation?.ranking_mode === "explicit_factor_fallback" ? "is-warning" : "is-ready"}`}>
             <span>主排序模型</span>
-            <strong>{evaluation?.ranking_model ?? configuration?.primary_model ?? "核验中"}</strong>
+            <strong>{modelDisplayName(evaluation?.ranking_model ?? configuration?.primary_model)}</strong>
             <p>{evaluation ? `覆盖 ${(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}% · ${evaluation.ranking_mode === "lightgbm_primary" ? "主模型接管" : "整批显式降级"}` : "LightGBM主模型，XGBoost与线性因子辅助"}</p>
           </article>
           <article className={weightTotal > 0 ? "is-ready" : "is-warning"}>

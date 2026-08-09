@@ -1046,6 +1046,7 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(workspace, /快照与模型/);
   assert.match(workspace, /模板选择与候选组装/);
   assert.match(workspace, /仅人工决策/);
+  assert.match(workspace, /LightGBM LambdaRank/);
   assert.match(workspace, /候选池进入人工复核，不直接进入订单/);
   assert.match(workspace, /系统不创建、路由或提交券商订单/);
   assert.match(workspace, /因子方向交叉诊断/);
@@ -1067,6 +1068,7 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.doesNotMatch(shell, /智能选股[^\n]+建设中/);
   assert.match(styles, /\.screener-builder-grid/);
   assert.match(styles, /\.screener-command-grid/);
+  assert.match(styles, /\.screener-command-grid article\.is-model strong/);
   assert.match(styles, /\.screener-zone-heading/);
   assert.match(styles, /\.screener-evaluation-workspace/);
   assert.match(styles, /\.screener-manual-boundary/);
