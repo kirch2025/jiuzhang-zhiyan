@@ -142,6 +142,18 @@ def test_challenger_runtime_is_explicit_and_does_not_authorize_trading() -> None
     assert all(runtime_available(code) for code in ALGORITHM_MODULES)
 
 
+def test_lightgbm_primary_policy_keeps_execution_manual() -> None:
+    migration = (
+        migration_directory() / "0077_lightgbm_primary_model_policy.sql"
+    ).read_text("utf-8")
+
+    assert "THEN 'primary'" in migration
+    assert "algorithm_code = 'lightgbm_lambdarank'" in migration
+    assert "selection_ranking_enabled" in migration
+    assert "primary_model_coverage" in migration
+    assert "automatic_execution" in migration
+
+
 def test_short_backtest_position_ledger_is_explicitly_research_only() -> None:
     migration = (
         migration_directory() / "0054_backtest_position_daily_p2.sql"

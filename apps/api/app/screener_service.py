@@ -37,15 +37,20 @@ FACTOR_NAMES = {
 }
 
 RESULT_BOUNDARY = (
-    "结果是绑定研究快照的候选证券排序，不是买入建议、回测收益或可成交订单；"
+    "结果是绑定研究快照的模型候选排序，不是买入建议、回测收益或可成交订单；"
+    "LightGBM仅负责研究排名，XGBoost和线性因子只作辅助证据；"
     "行业来自当前证券主数据分类，下一交易日订单仍须重新执行方向性门禁。"
 )
 
 FINANCIAL_EVIDENCE_BOUNDARY = (
     "财报页只读取研究截止日当时已经公开且已入库的报表版本；"
     "报告期不等于可用日期，缺失值不会按零填充。PE、PB与股息率来自候选因子日的"
-    "每日估值快照，不属于三大财务报表。财报质量标签仅用于风险核验，不改变当前综合排名。"
+    "每日估值快照，不属于三大财务报表。财报质量标签仅用于风险核验，不改变当前模型排名。"
 )
+
+PRIMARY_RANKING_MODEL = "lightgbm_lambdarank"
+AUXILIARY_MODELS = ("xgboost_ranker", "linear_factor")
+RANKING_POLICY_VERSION = "jz-selection-ranking-v2.0"
 
 
 class ScreenerError(RuntimeError):
@@ -110,10 +115,14 @@ class ScreenerService:
                 "行情、每日指标与因子使用同一交易日",
             ],
             "scoring_boundary": (
-                "综合得分使用已完成MAD去极值和Z-Score标准化的暴露；"
+                "LightGBM完整覆盖时负责候选池主排序；综合因子分用于解释与显式降级兜底。"
+                "综合因子分使用已完成MAD去极值和Z-Score标准化的暴露；"
                 "开启市值中性化时读取neutralized列，权重自动归一化；"
                 "历史行业分类契约未完成，当前不宣称行业中性化。"
             ),
+            "primary_model": PRIMARY_RANKING_MODEL,
+            "auxiliary_models": list(AUXILIARY_MODELS),
+            "ranking_policy_version": RANKING_POLICY_VERSION,
         }
 
     def evaluate(self, request: ScreenerEvaluationRequest) -> dict[str, Any]:
@@ -215,17 +224,30 @@ class ScreenerService:
                 ),
             ).fetchall()
 
-            factor_ready = [row for row in rows if self._factor_values(row, request) is not None]
+            factor_ready = [
+                row for row in rows if self._factor_values(row, request) is not None
+            ]
             tradeability_ready = [
                 row for row in factor_ready if self._passes_mandatory_gates(row, request)
             ]
-            filter_ready = [row for row in tradeability_ready if self._passes_filters(row, request)]
-            scored = [self._score_row(row, request, normalized_weights) for row in filter_ready]
-            scored.sort(key=lambda item: (-item["composite_score"], item["ts_code"]))
+            filter_ready = [
+                row for row in tradeability_ready if self._passes_filters(row, request)
+            ]
+            scored = [
+                self._score_row(row, request, normalized_weights)
+                for row in filter_ready
+            ]
+            ranking = self._apply_primary_ranking(connection, factor_date, scored)
             selected = scored[: request.result_limit]
             for rank, item in enumerate(selected, start=1):
                 item["rank"] = rank
-            self._attach_challenger_scores(connection, factor_date, selected)
+            self._attach_model_scores(
+                connection,
+                factor_date,
+                selected,
+                inference_run_id=ranking["inference_run_id"],
+                primary_affects_ranking=ranking["mode"] == "lightgbm_primary",
+            )
 
             attribution = self._attribution(
                 connection,
@@ -255,10 +277,12 @@ class ScreenerService:
                     signal_available_date, preprocessing_version, request,
                     listed_universe_count, factor_complete_count,
                     tradeability_pass_count, filter_pass_count, result_count,
-                    result_digest
+                    result_digest, ranking_model, ranking_policy_version,
+                    ranking_inference_run_id, primary_model_coverage,
+                    ranking_fallback_reason
                 ) values (
                     %s, 'succeeded', %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 """,
                 (
@@ -275,6 +299,11 @@ class ScreenerService:
                     len(filter_ready),
                     len(selected),
                     digest,
+                    ranking["ranking_model"],
+                    RANKING_POLICY_VERSION,
+                    ranking["inference_run_id"],
+                    ranking["coverage_ratio"],
+                    ranking["fallback_reason"],
                 ),
             )
             if selected:
@@ -283,8 +312,9 @@ class ScreenerService:
                         """
                         insert into screener_evaluation_result(
                             run_id, rank, ts_code, composite_score,
+                            primary_model_score, auxiliary_factor_score,
                             factor_values, factor_contributions, evidence
-                        ) values (%s, %s, %s, %s, %s, %s, %s)
+                        ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         [
                             (
@@ -292,6 +322,8 @@ class ScreenerService:
                                 item["rank"],
                                 item["ts_code"],
                                 item["composite_score"],
+                                item["primary_model_score"],
+                                item["auxiliary_factor_score"],
                                 Jsonb(item["factor_values"]),
                                 Jsonb(item["factor_contributions"]),
                                 Jsonb(
@@ -303,7 +335,9 @@ class ScreenerService:
                                             else None
                                         ),
                                         "restriction_reasons": item["restriction_reasons"],
-                                        "challenger_scores": item["challenger_scores"],
+                                        "model_scores": item["challenger_scores"],
+                                        "ranking_model": ranking["ranking_model"],
+                                        "ranking_policy_version": RANKING_POLICY_VERSION,
                                     }
                                 ),
                             )
@@ -321,10 +355,20 @@ class ScreenerService:
             "preprocessing_version": watermark["preprocessing_version"],
             "factor_version": watermark["source_factor_version"],
             "scoring_method": (
-                "MAD去极值 → Z-Score标准化 → "
+                (
+                    "LightGBM全市场分位主排序；"
+                    if ranking["mode"] == "lightgbm_primary"
+                    else "LightGBM覆盖不足，显式降级为因子综合分排序；"
+                )
+                + "MAD去极值 → Z-Score标准化 → "
                 + ("市值中性化暴露" if request.use_size_neutralized else "标准化暴露")
                 + " → 归一化加权合成"
             ),
+            "ranking_model": ranking["ranking_model"],
+            "ranking_policy_version": RANKING_POLICY_VERSION,
+            "ranking_mode": ranking["mode"],
+            "primary_model_coverage": ranking["coverage_ratio"],
+            "ranking_fallback_reason": ranking["fallback_reason"],
             "funnel": funnel,
             "items": selected,
             "venn_factors": venn_factors,
@@ -595,7 +639,11 @@ class ScreenerService:
             item.factor_code: 1.0 if item.orientation == "high" else -1.0
             for item in request.factors
         }
-        contributions = {code: values[code] * weights[code] * orientations[code] for code in values}
+        contributions = {
+            code: values[code] * weights[code] * orientations[code]
+            for code in values
+        }
+        auxiliary_factor_score = sum(contributions.values())
         return {
             "rank": 0,
             "ts_code": row["ts_code"],
@@ -614,7 +662,9 @@ class ScreenerService:
             "pb": row["pb"],
             "dividend_yield_ttm": row["dividend_yield_ttm"],
             "listing_trade_day_number": int(row["listing_trade_day_number"]),
-            "composite_score": sum(contributions.values()),
+            "composite_score": auxiliary_factor_score,
+            "primary_model_score": None,
+            "auxiliary_factor_score": auxiliary_factor_score,
             "factor_values": values,
             "factor_contributions": contributions,
             "challenger_scores": {},
@@ -622,10 +672,89 @@ class ScreenerService:
         }
 
     @staticmethod
-    def _attach_challenger_scores(
+    def _apply_primary_ranking(
         connection: Any,
         factor_date: date,
         items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if not items:
+            return {
+                "mode": "explicit_factor_fallback",
+                "ranking_model": "linear_factor_fallback",
+                "inference_run_id": None,
+                "coverage_ratio": Decimal("0"),
+                "fallback_reason": "过滤后候选全集为空",
+            }
+        inference = connection.execute(
+            """
+            select id
+            from model_research_inference_run
+            where status='succeeded' and factor_trade_date=%s
+            order by completed_at desc nulls last, requested_at desc
+            limit 1
+            """,
+            (factor_date,),
+        ).fetchone()
+        if inference is None:
+            items.sort(key=lambda item: (-item["composite_score"], item["ts_code"]))
+            return {
+                "mode": "explicit_factor_fallback",
+                "ranking_model": "linear_factor_fallback",
+                "inference_run_id": None,
+                "coverage_ratio": Decimal("0"),
+                "fallback_reason": "目标因子日没有成功的LightGBM推理批次",
+            }
+        rows = connection.execute(
+            """
+            select ts_code, universe_percentile
+            from daily_challenger_model_score
+            where inference_run_id=%s and algorithm_code=%s and ts_code=any(%s)
+            """,
+            (
+                inference["id"],
+                PRIMARY_RANKING_MODEL,
+                [item["ts_code"] for item in items],
+            ),
+        ).fetchall()
+        scores = {
+            str(row["ts_code"]): float(row["universe_percentile"])
+            for row in rows
+        }
+        coverage = Decimal(len(scores)) / Decimal(len(items))
+        if len(scores) != len(items):
+            items.sort(key=lambda item: (-item["composite_score"], item["ts_code"]))
+            return {
+                "mode": "explicit_factor_fallback",
+                "ranking_model": "linear_factor_fallback",
+                "inference_run_id": inference["id"],
+                "coverage_ratio": coverage,
+                "fallback_reason": "LightGBM未完整覆盖过滤后候选全集，禁止部分覆盖混排",
+            }
+        for item in items:
+            item["primary_model_score"] = scores[item["ts_code"]]
+        items.sort(
+            key=lambda item: (
+                -item["primary_model_score"],
+                -item["composite_score"],
+                item["ts_code"],
+            )
+        )
+        return {
+            "mode": "lightgbm_primary",
+            "ranking_model": PRIMARY_RANKING_MODEL,
+            "inference_run_id": inference["id"],
+            "coverage_ratio": Decimal("1"),
+            "fallback_reason": None,
+        }
+
+    @staticmethod
+    def _attach_model_scores(
+        connection: Any,
+        factor_date: date,
+        items: list[dict[str, Any]],
+        *,
+        inference_run_id: Any,
+        primary_affects_ranking: bool,
     ) -> None:
         if not items:
             return
@@ -639,6 +768,15 @@ class ScreenerService:
             """,
             (factor_date,),
         ).fetchone()
+        if inference_run_id is not None:
+            inference = connection.execute(
+                """
+                select id, model_run_id, factor_trade_date, signal_available_date
+                from model_research_inference_run
+                where id=%s and status='succeeded'
+                """,
+                (inference_run_id,),
+            ).fetchone()
         if inference is None:
             return
         rows = connection.execute(
@@ -664,7 +802,10 @@ class ScreenerService:
             algorithms = by_security.get(str(item["ts_code"]), {})
             if not algorithms:
                 continue
-            percentiles = [float(value["universe_percentile"]) for value in algorithms.values()]
+            percentiles = [
+                float(value["universe_percentile"])
+                for value in algorithms.values()
+            ]
             if len(percentiles) < 2:
                 consensus = "single_model"
             elif all(value >= 80 for value in percentiles):
@@ -683,7 +824,9 @@ class ScreenerService:
                 "consensus": consensus,
                 "algorithms": algorithms,
                 "research_only": True,
-                "affects_ranking": False,
+                "primary_model": PRIMARY_RANKING_MODEL,
+                "auxiliary_models": list(AUXILIARY_MODELS),
+                "affects_ranking": primary_affects_ranking,
             }
 
     @staticmethod

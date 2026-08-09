@@ -524,6 +524,9 @@ class ModelResearchTrackState(BaseModel):
     algorithm_code: str
     algorithm_name: str
     role: Literal["champion", "challenger"]
+    decision_role: Literal["primary", "auxiliary"]
+    selection_ranking_enabled: bool
+    selection_priority: int
     research_status: Literal["active_baseline", "research_ready", "paused"]
     training_allowed: bool
     backtest_allowed: bool
@@ -4667,6 +4670,9 @@ class ScreenerConfigurationState(BaseModel):
     templates: list[ScreenerTemplateState]
     mandatory_gates: list[str]
     scoring_boundary: str
+    primary_model: str
+    auxiliary_models: list[str]
+    ranking_policy_version: str
 
 
 class ScreenerFunnelStage(BaseModel):
@@ -4691,6 +4697,8 @@ class ScreenerResultItem(BaseModel):
     dividend_yield_ttm: Decimal | None = None
     listing_trade_day_number: int
     composite_score: float
+    primary_model_score: float | None = None
+    auxiliary_factor_score: float = 0.0
     factor_values: dict[str, float]
     factor_contributions: dict[str, float]
     challenger_scores: dict[str, Any] = Field(default_factory=dict)
@@ -4732,6 +4740,11 @@ class ScreenerEvaluationState(BaseModel):
     preprocessing_version: str
     factor_version: str
     scoring_method: str
+    ranking_model: str
+    ranking_policy_version: str
+    ranking_mode: Literal["lightgbm_primary", "explicit_factor_fallback"]
+    primary_model_coverage: Decimal
+    ranking_fallback_reason: str | None = None
     funnel: list[ScreenerFunnelStage]
     items: list[ScreenerResultItem]
     venn_factors: list[ScreenerFactorCode]

@@ -83,6 +83,9 @@ type Readiness = {
     algorithm_code: string;
     algorithm_name: string;
     role: "champion" | "challenger";
+    decision_role: "primary" | "auxiliary";
+    selection_ranking_enabled: boolean;
+    selection_priority: number;
     research_status: "active_baseline" | "research_ready" | "paused";
     training_allowed: boolean;
     backtest_allowed: boolean;
@@ -673,7 +676,7 @@ export function BacktestCenterWorkspace() {
             </div>
             <div className="backtest-model-track-grid">
               {(state?.model_research_tracks ?? []).map((track) => <article key={track.algorithm_code}>
-                <header><span>{track.role === "champion" ? "CHAMPION" : "CHALLENGER"}</span><b>{track.research_status === "active_baseline" ? "当前基线" : track.research_status === "research_ready" ? "研究就绪" : "已暂停"}</b></header>
+                <header><span>{track.decision_role === "primary" ? "PRIMARY" : "AUXILIARY"}</span><b>{track.selection_ranking_enabled ? "主排序模型" : "辅助证据"}</b></header>
                 <strong>{track.algorithm_name}</strong>
                 <p>{track.training_allowed && track.backtest_allowed ? "治理允许训练与回测，不等待60日生产观察" : "当前训练或回测受限"}</p>
                 <em className={track.runtime_available ? "is-ready" : "is-pending"}>{track.runtime_detail}</em>
@@ -684,7 +687,7 @@ export function BacktestCenterWorkspace() {
 
           <section className="backtest-ml-operations">
             <header>
-              <div><span>BOUNDED MODEL RESEARCH</span><h2>挑战模型运行与绩效考核</h2></div>
+              <div><span>GOVERNED MODEL RESEARCH</span><h2>主辅模型运行与绩效考核</h2></div>
               <p>自动仅代表研究自动化；买入、卖出、调仓和下单永久不进入自动链路</p>
             </header>
             <div className="backtest-ml-control-row">
@@ -717,7 +720,7 @@ export function BacktestCenterWorkspace() {
 
             <div className="backtest-ml-inference" data-state={modelOperations?.latest_inference?.status ?? "pending"}>
               <header>
-                <div><span>LATEST DAILY INFERENCE</span><h3>最新因子日挑战模型评分</h3></div>
+                <div><span>LATEST DAILY INFERENCE</span><h3>最新因子日主辅模型评分</h3></div>
                 <b>{modelOperations?.latest_inference?.status === "succeeded" ? "评分已形成" : modelOperations?.latest_inference?.status === "running" ? `推理中 ${modelOperations.latest_inference.progress_percent}%` : modelOperations?.latest_inference?.status === "queued" ? "等待工作进程" : modelOperations?.latest_inference?.status === "failed" ? "推理失败" : "等待首轮推理"}</b>
               </header>
               <div className="backtest-ml-clock-grid">
@@ -733,7 +736,7 @@ export function BacktestCenterWorkspace() {
 
             {modelOperations?.latest_results?.length ? <div className="backtest-ml-results">
               {modelOperations.latest_results.map((result) => <article key={result.algorithm_code} data-verdict={result.verdict ?? "failed"}>
-                <header><div><span>CHALLENGER</span><h3>{result.algorithm_code === "lightgbm_lambdarank" ? "LightGBM LambdaRank" : "XGBoost Ranker"}</h3></div><b>{result.status === "failed" ? "训练失败" : result.verdict === "promising" ? "值得继续" : result.verdict === "mixed" ? "混合证据" : "较弱证据"}</b></header>
+                <header><div><span>{result.algorithm_code === "lightgbm_lambdarank" ? "PRIMARY" : "AUXILIARY"}</span><h3>{result.algorithm_code === "lightgbm_lambdarank" ? "LightGBM LambdaRank" : "XGBoost Ranker"}</h3></div><b>{result.status === "failed" ? "训练失败" : result.verdict === "promising" ? "值得继续" : result.verdict === "mixed" ? "混合证据" : "较弱证据"}</b></header>
                 {result.status === "succeeded" ? <>
                   <div className="backtest-ml-scorecard">
                     <div><span>预测质量</span><strong>{result.performance_scorecard.prediction_quality ?? 0}</strong></div>
@@ -746,7 +749,7 @@ export function BacktestCenterWorkspace() {
                     <p><span>验证 RankIC</span><b>{percent(result.metrics.validation?.mean_rank_ic)}</b><span>测试 RankIC</span><b>{percent(result.metrics.test?.mean_rank_ic)}</b></p>
                     <p><span>验证成本后代理</span><b>{percent(result.metrics.validation?.mean_top20_return_after_cost_proxy)}</b><span>测试成本后代理</span><b>{percent(result.metrics.test?.mean_top20_return_after_cost_proxy)}</b></p>
                   </div>
-                  <footer>不会自动替换 Champion · 不授权交易 · 指纹 {result.artifact_checksum ? shortFingerprint(result.artifact_checksum) : "—"}</footer>
+                  <footer>{result.algorithm_code === "lightgbm_lambdarank" ? "主模型仅负责研究排序" : "辅助模型仅提供交叉核验"} · 不授权交易 · 指纹 {result.artifact_checksum ? shortFingerprint(result.artifact_checksum) : "—"}</footer>
                 </> : <p>{result.error_message ?? "未生成模型证据"}</p>}
               </article>)}
             </div> : null}

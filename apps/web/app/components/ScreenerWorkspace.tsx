@@ -63,6 +63,9 @@ type Configuration = {
   templates: TemplateState[];
   mandatory_gates: string[];
   scoring_boundary: string;
+  primary_model: string;
+  auxiliary_models: string[];
+  ranking_policy_version: string;
 };
 
 type Evaluation = {
@@ -74,6 +77,11 @@ type Evaluation = {
   preprocessing_version: string;
   factor_version: string;
   scoring_method: string;
+  ranking_model: string;
+  ranking_policy_version: string;
+  ranking_mode: "lightgbm_primary" | "explicit_factor_fallback";
+  primary_model_coverage: string;
+  ranking_fallback_reason: string | null;
   funnel: Array<{ stage: string; label: string; count: number; removed_count: number }>;
   items: Array<{
     rank: number;
@@ -89,6 +97,8 @@ type Evaluation = {
     dividend_yield_ttm: string | null;
     listing_trade_day_number: number;
     composite_score: number;
+    primary_model_score: number | null;
+    auxiliary_factor_score: number;
     factor_values: Record<string, number>;
     factor_contributions: Record<string, number>;
     challenger_scores?: {
@@ -102,7 +112,9 @@ type Evaluation = {
         model_version: string;
       }>;
       research_only?: boolean;
-      affects_ranking?: false;
+      primary_model?: string;
+      auxiliary_models?: string[];
+      affects_ranking?: boolean;
     };
   }>;
   venn_factors: FactorCode[];
@@ -389,7 +401,7 @@ export function ScreenerWorkspace() {
       setFinancialQuality(undefined);
       setFinancialMessage("");
       setMessage(
-        `筛选完成 · ${next.profile.selected_count} 只候选 · 结果指纹 ${next.run_id.slice(0, 8)}`,
+        `${next.ranking_mode === "lightgbm_primary" ? "LightGBM主模型排序" : "主模型不可用，已显式降级"} · ${next.profile.selected_count} 只候选 · 结果指纹 ${next.run_id.slice(0, 8)}`,
       );
     } catch (error: unknown) {
       setMessage(errorMessage(error));
@@ -471,14 +483,14 @@ export function ScreenerWorkspace() {
           .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
           .map(([code, value]) => `${definitionByCode.get(code as FactorCode)?.factor_name ?? code} ${signed(value, 2)}`)
           .join("；");
-        const lightgbm = item.challenger_scores?.algorithms?.lightgbm_lambdarank;
         const xgboost = item.challenger_scores?.algorithms?.xgboost_ranker;
         return [
           item.rank,
           item.ts_code,
           item.name,
           item.industry ?? "未分类",
-          signed(item.composite_score),
+          item.primary_model_score === null ? "降级" : `${item.primary_model_score.toFixed(1)}%`,
+          signed(item.auxiliary_factor_score),
           item.close,
           item.pct_change === null ? "—" : `${signed(Number(item.pct_change), 2)}%`,
           `${formatNumber(item.amount_yi)} 亿`,
@@ -488,7 +500,6 @@ export function ScreenerWorkspace() {
           item.listing_trade_day_number,
           exposures,
           contributions,
-          lightgbm ? `${Number(lightgbm.universe_percentile).toFixed(1)}%` : "—",
           xgboost ? `${Number(xgboost.universe_percentile).toFixed(1)}%` : "—",
         ].map(markdownCell).join(" | ");
       });
@@ -503,6 +514,10 @@ export function ScreenerWorkspace() {
         `- 市值中性化：${neutralized ? "已启用" : "未启用"}`,
         `- 过滤条件：${context.filterSummary}`,
         `- 评分边界：${evaluation.result_boundary}`,
+        `- 排序模型：${evaluation.ranking_model}`,
+        `- 排序模式：${evaluation.ranking_mode === "lightgbm_primary" ? "LightGBM主模型" : "线性因子显式降级"}`,
+        `- 主模型覆盖：${(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}%`,
+        ...(evaluation.ranking_fallback_reason ? [`- 降级原因：${evaluation.ranking_fallback_reason}`] : []),
         "",
         "| 因子 | 代码 | 原始权重 | 方向 |",
         "|---|---|---:|---|",
@@ -510,13 +525,14 @@ export function ScreenerWorkspace() {
         "",
         "## 候选证券排名",
         "",
-        "| 排名 | 代码 | 名称 | 行业 | 综合得分 | 收盘价 | 涨跌幅 | 成交额 | 总市值 | PE TTM | 股息率TTM | 上市交易日 | 标准化暴露 | 因子贡献 | LightGBM分位 | XGBoost分位 |",
+        "| 排名 | 代码 | 名称 | 行业 | LightGBM主分位 | 辅助因子分 | 收盘价 | 涨跌幅 | 成交额 | 总市值 | PE TTM | 股息率TTM | 上市交易日 | 标准化暴露 | 因子贡献 | XGBoost辅助分位 |",
         "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|",
         ...candidateRows.map((row) => `| ${row} |`),
         "",
         "## 使用边界",
         "",
-        "- 排名按多因子综合得分取Top N；因子交叉区是诊断视图，不是额外硬门禁。",
+        "- LightGBM完整覆盖时按主模型分位取Top N；线性因子分用于解释和明确标记的降级兜底。",
+        "- XGBoost只作一致性与分歧核验，不单独触发入选或交易。",
         "- 候选排名是研究筛选结果，不是买入建议、收益承诺或交易指令。",
         "",
       ].join("\n");
@@ -619,7 +635,7 @@ export function ScreenerWorkspace() {
         <ResearchPageHeader
           code="ALPHA ASSEMBLY WORKBENCH"
           title="智能选股"
-          description="把受治理因子组装为可解释、可追溯、可下钻的候选证券池"
+          description="以LightGBM主模型排序，结合XGBoost与线性因子辅助核验，形成可追溯候选池"
           status={configuration ? "统一快照与因子契约已装载" : "正在核验研究底座"}
           detail={
             configuration
@@ -643,6 +659,12 @@ export function ScreenerWorkspace() {
             ),
           )}
         </section>
+
+        {evaluation ? <section className={`screener-primary-model-status is-${evaluation.ranking_mode}`}>
+          <div><span>PRIMARY RANKING MODEL</span><strong>{evaluation.ranking_mode === "lightgbm_primary" ? "LightGBM 主模型已启用" : "LightGBM 主模型已降级"}</strong></div>
+          <div><span>覆盖率</span><strong>{(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}%</strong></div>
+          <p>{evaluation.ranking_fallback_reason ?? "XGBoost与线性因子仅提供辅助核验；任何评分都不自动触发买卖。"}</p>
+        </section> : null}
 
         <section className="screener-template-section">
           <div className="screener-section-heading">
@@ -703,8 +725,8 @@ export function ScreenerWorkspace() {
               <strong className={weightTotal === 100 ? "is-balanced" : ""}>原始权重 {weightTotal}%</strong>
             </div>
             <div className="screener-normalization-banner">
-              <strong>MAD 去极值 → Z-Score 标准化</strong>
-              <span>服务器自动归一化权重，禁止原始量纲直接相加</span>
+              <strong>LightGBM 主排序 · XGBoost / 线性因子辅助</strong>
+              <span>MAD 去极值 → Z-Score 标准化 · 用于模型输入、解释和显式降级</span>
             </div>
             <div className="screener-shareholder-boundary">
               <div>
@@ -817,22 +839,22 @@ export function ScreenerWorkspace() {
             </div>
             {resultView === "ranking" ? <>
               <div className="screener-results-table">
-                <div className="is-header"><span>排名 / 证券</span><span>行业</span><span>综合得分</span><span>涨跌幅</span><span>市值 / PE</span><span>挑战模型分位</span></div>
+                <div className="is-header"><span>排名 / 证券</span><span>行业</span><span>LightGBM主分位</span><span>涨跌幅</span><span>市值 / PE</span><span>辅助模型证据</span></div>
                 {evaluation.items.map((item) => (
                   <button key={item.ts_code} onClick={() => setSelection({ ts_code: item.ts_code, name: item.name, industry: item.industry ?? "未分类" })}>
                     <span><b>{String(item.rank).padStart(2, "0")}</b><strong>{item.name}</strong><small>{item.ts_code}</small></span>
                     <span>{item.industry ?? "未分类"}</span>
-                    <span className="score">{item.composite_score >= 0 ? "+" : ""}{item.composite_score.toFixed(4)}</span>
+                    <span className="score">{item.primary_model_score === null ? `降级 ${item.auxiliary_factor_score >= 0 ? "+" : ""}${item.auxiliary_factor_score.toFixed(4)}` : `${item.primary_model_score.toFixed(1)}%`}</span>
                     <span className={Number(item.pct_change) >= 0 ? "is-up" : "is-down"}>{item.pct_change === null ? "—" : `${Number(item.pct_change) >= 0 ? "+" : ""}${formatNumber(item.pct_change)}%`}</span>
                     <span>{formatNumber(item.total_market_value_yi)} 亿<small>PE {formatNumber(item.pe_ttm)}</small></span>
                     <span className="contributions">
-                      {item.challenger_scores?.algorithms?.lightgbm_lambdarank ? <em>LightGBM {Number(item.challenger_scores.algorithms.lightgbm_lambdarank.universe_percentile).toFixed(1)}%</em> : <em>LightGBM —</em>}
+                      <em>因子 {item.auxiliary_factor_score >= 0 ? "+" : ""}{item.auxiliary_factor_score.toFixed(3)}</em>
                       {item.challenger_scores?.algorithms?.xgboost_ranker ? <em>XGBoost {Number(item.challenger_scores.algorithms.xgboost_ranker.universe_percentile).toFixed(1)}%</em> : <em>XGBoost —</em>}
                     </span>
                   </button>
                 ))}
               </div>
-              <footer><span>快照 {evaluation.snapshot_id} · 运行 {evaluation.run_id}</span><strong>{evaluation.result_boundary}</strong></footer>
+              <footer><span>快照 {evaluation.snapshot_id} · {evaluation.ranking_policy_version}</span><strong>{evaluation.ranking_fallback_reason ?? evaluation.result_boundary}</strong></footer>
             </> : <>
               {financialLoading ? <div className="screener-financial-loading">正在读取受控财报证据…</div> : null}
               {financialMessage ? <div className="screener-financial-loading is-error">{financialMessage}</div> : null}

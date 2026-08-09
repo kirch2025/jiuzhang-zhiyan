@@ -412,13 +412,14 @@ class BacktestCenterService:
             ).fetchone()
             model_research_tracks = connection.execute(
                 """
-                select algorithm_code, algorithm_name, role, research_status,
+                select algorithm_code, algorithm_name, role, decision_role,
+                       selection_ranking_enabled, selection_priority,
+                       research_status,
                        training_allowed, backtest_allowed,
                        may_replace_champion, automatic_execution_allowed,
                        required_evidence
                 from model_research_track
-                order by case role when 'champion' then 0 else 1 end,
-                         algorithm_code
+                order by selection_priority, algorithm_code
                 """
             ).fetchall()
             latest_model_comparison = connection.execute(

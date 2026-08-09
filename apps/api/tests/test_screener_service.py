@@ -2,7 +2,23 @@ from datetime import date
 from decimal import Decimal
 
 from app.schemas import ScreenerEvaluationRequest
-from app.screener_service import ScreenerService
+from app.screener_service import PRIMARY_RANKING_MODEL, ScreenerService
+
+
+class FakeRankingConnection:
+    def __init__(self, score_rows: list[dict[str, object]]) -> None:
+        self.score_rows = score_rows
+        self.calls = 0
+
+    def execute(self, _query: str, _params: object) -> "FakeRankingConnection":
+        self.calls += 1
+        return self
+
+    def fetchone(self) -> dict[str, object] | None:
+        return {"id": "inference-1"} if self.calls == 1 else None
+
+    def fetchall(self) -> list[dict[str, object]]:
+        return self.score_rows
 
 
 def request() -> ScreenerEvaluationRequest:
@@ -72,6 +88,47 @@ def test_result_digest_is_stable_and_rank_sensitive() -> None:
     assert first == ScreenerService._result_digest(items)
     items.reverse()
     assert first != ScreenerService._result_digest(items)
+
+
+def test_lightgbm_is_primary_only_with_complete_filtered_universe_coverage() -> None:
+    items = [
+        {"ts_code": "000001.SZ", "composite_score": 1.5},
+        {"ts_code": "600000.SH", "composite_score": 0.2},
+    ]
+    connection = FakeRankingConnection(
+        [
+            {"ts_code": "000001.SZ", "universe_percentile": Decimal("20")},
+            {"ts_code": "600000.SH", "universe_percentile": Decimal("90")},
+        ]
+    )
+
+    result = ScreenerService._apply_primary_ranking(
+        connection, date(2026, 8, 7), items
+    )
+
+    assert result["ranking_model"] == PRIMARY_RANKING_MODEL
+    assert result["mode"] == "lightgbm_primary"
+    assert result["coverage_ratio"] == Decimal("1")
+    assert [item["ts_code"] for item in items] == ["600000.SH", "000001.SZ"]
+
+
+def test_incomplete_lightgbm_coverage_fails_closed_to_explicit_factor_fallback() -> None:
+    items = [
+        {"ts_code": "000001.SZ", "composite_score": 1.5},
+        {"ts_code": "600000.SH", "composite_score": 0.2},
+    ]
+    connection = FakeRankingConnection(
+        [{"ts_code": "600000.SH", "universe_percentile": Decimal("90")}]
+    )
+
+    result = ScreenerService._apply_primary_ranking(
+        connection, date(2026, 8, 7), items
+    )
+
+    assert result["ranking_model"] == "linear_factor_fallback"
+    assert result["mode"] == "explicit_factor_fallback"
+    assert result["coverage_ratio"] == Decimal("0.5")
+    assert [item["ts_code"] for item in items] == ["000001.SZ", "600000.SH"]
 
 
 def test_financial_status_fails_closed_when_report_is_missing() -> None:
