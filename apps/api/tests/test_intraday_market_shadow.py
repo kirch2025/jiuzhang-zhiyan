@@ -2,12 +2,14 @@ from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from app.intraday_market_scheduler import market_session
+import app.intraday_market_scheduler as scheduler_module
+from app.intraday_market_scheduler import IntradayMarketScheduler, market_session
 from app.intraday_market_service import (
     INTRADAY_HISTORY_LIMIT,
     MAX_BATCH_ATTEMPTS,
     MIN_OPERATIONAL_SUCCESS_RATIO,
     build_intraday_market_aggregate,
+    build_intraday_market_payload,
     build_intraday_security_payload,
     parse_tdx_shadow_quote,
 )
@@ -148,8 +150,84 @@ def test_intraday_market_session_has_opening_warmup_and_lunch_freeze() -> None:
     def local(hour: int, minute: int) -> datetime:
         return datetime(2026, 8, 3, hour, minute, tzinfo=SHANGHAI)
 
+    assert market_session(local(8, 59)) == "closed"
     assert market_session(local(9, 34)) == "preopen"
     assert market_session(local(9, 35)) == "open"
     assert market_session(local(11, 30)) == "lunch"
     assert market_session(local(13, 0)) == "open"
     assert market_session(local(15, 0)) == "closed"
+
+
+def test_intraday_scheduler_closes_wall_clock_session_on_non_trade_day(
+    monkeypatch,
+) -> None:
+    class DatabaseContext:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *_args):
+            return None
+
+    class ClosedCalendarRepository:
+        def __init__(self, _connection):
+            pass
+
+        def open_trade_dates(self, _start, _end):
+            return []
+
+    monkeypatch.setattr(scheduler_module, "open_database", lambda _store: DatabaseContext())
+    monkeypatch.setattr(scheduler_module, "apply_migrations", lambda _connection: None)
+    monkeypatch.setattr(scheduler_module, "DataRepository", ClosedCalendarRepository)
+
+    scheduler = IntradayMarketScheduler(lambda: object())
+    scheduler.run_once(datetime(2026, 8, 9, 10, 0, tzinfo=SHANGHAI))
+    state = scheduler.snapshot()
+
+    assert state["market_session"] == "closed"
+    assert state["last_decision"] == "今日不是开放交易日，按闭市口径展示"
+
+
+def test_historical_intraday_market_snapshot_is_stale_in_every_session() -> None:
+    captured = datetime(2026, 8, 7, 14, 22, tzinfo=SHANGHAI)
+    raw = {
+        "latest": {
+            "snapshot_run_id": "run-20260807",
+            "trade_date": date(2026, 8, 7),
+            "authority_date": date(2026, 8, 6),
+            "captured_at": captured,
+            "capture_started_at": captured,
+            "capture_completed_at": captured,
+            "expected_security_count": 5200,
+            "received_security_count": 5200,
+            "valid_security_count": 5200,
+            "coverage_ratio": Decimal("1"),
+            "minimum_industry_coverage": Decimal("1"),
+            "capture_skew_ms": 1000,
+            "duration_ms": 4000,
+            "batch_count": 52,
+            "calculation_status": "partial",
+            "temperature_score": Decimal("46.9"),
+            "temperature_label": "均衡",
+            "score_coverage": Decimal("0.70"),
+            "stock_count": 5200,
+            "advancers": 2559,
+            "decliners": 2479,
+            "flat": 162,
+            "median_pct_change": Decimal("-0.13"),
+            "total_amount": Decimal("2250000000000"),
+            "top10_amount_share": Decimal("0.08"),
+            "amount_hhi": Decimal("19.84"),
+            "downside_ratio": Decimal("0.04"),
+            "components": [],
+        },
+        "quotes": [],
+        "history": [],
+    }
+
+    result = build_intraday_market_payload(
+        raw,
+        {"market_session": "closed"},
+        datetime(2026, 8, 9, 14, 0, tzinfo=SHANGHAI),
+    )
+
+    assert result["status"] == "stale"

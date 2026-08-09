@@ -1036,7 +1036,7 @@ export function MarketOperationsPanel({
                 ? `收盘回退 · ${regime?.trade_date ?? "等待截面"}`
                 : mode === "intraday"
                   ? `盘中 · ${regimeTimestamp ?? "等待快照"}`
-                  : regimeTimestamp ?? "等待截面"}
+                  : `收盘权威 · ${regimeTimestamp ?? "等待截面"}`}
             </em>
           </header>
           <div className="quant-temperature-gauge">

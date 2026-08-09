@@ -133,6 +133,11 @@ function MarketRegimeTrend({
   shadow?: MarketRegimeShadow;
 }) {
   const container = useRef<HTMLDivElement>(null);
+  const activeShadow = Boolean(
+    shadow
+    && shadow.status === "ready"
+    && ["open", "lunch"].includes(shadow.session),
+  );
 
   useEffect(() => {
     if (!container.current || history.length < 2) return;
@@ -158,6 +163,8 @@ function MarketRegimeTrend({
       const latestComparable = Number(latestAuthority?.comparable_score);
       const showShadow = Boolean(
         shadow
+        && shadow.status === "ready"
+        && ["open", "lunch"].includes(shadow.session)
         && shadow.temperatureScore !== null
         && shadow.tradeDate.slice(0, 10) > latestAuthorityDate
         && Number.isFinite(shadowScore)
@@ -312,7 +319,9 @@ function MarketRegimeTrend({
       className="market-regime-trend-chart"
       ref={container}
       role="img"
-      aria-label="最近60个交易日收盘权威市场状态与今日盘中参考趋势"
+      aria-label={activeShadow
+        ? "最近60个交易日收盘权威市场状态与今日盘中参考趋势"
+        : "最近60个交易日收盘权威市场状态趋势"}
     />
   );
 }
@@ -511,9 +520,11 @@ export function MarketRegimeCenter({
       <section className="market-regime-history">
         <div className="market-regime-history-heading">
           <div>
-            <span>60 TRADING DAYS + TODAY REFERENCE</span>
+            <span>{intraday && shadow ? "60 TRADING DAYS + INTRADAY REFERENCE" : "60 TRADING DAYS · AUTHORITY CLOSE"}</span>
             <strong>市场状态权威趋势</strong>
-            <em>蓝色实线为收盘权威 · 青色虚线为今日70%同口径参考 · 黄线为收盘市场广度</em>
+            <em>{intraday && shadow
+              ? "蓝色实线为收盘权威 · 青色虚线为今日70%同口径参考 · 黄线为收盘市场广度"
+              : "蓝色实线为收盘权威 · 黄线为收盘市场广度 · 当前未叠加盘中影子"}</em>
           </div>
         </div>
         <MarketRegimeTrend

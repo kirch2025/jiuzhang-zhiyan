@@ -283,12 +283,13 @@ test("provides encrypted data-source and MiMo credential forms without embedded 
 });
 
 test("keeps the cockpit professional and blocks unverified business values", async () => {
-  const [appShell, dashboard, foundationOverview, quantCommandCenter, charts, workspaces, styles] = await Promise.all([
+  const [appShell, dashboard, foundationOverview, quantCommandCenter, charts, marketRegimeCenter, workspaces, styles] = await Promise.all([
     readFile(appShellUrl, "utf8"),
     readFile(dashboardUrl, "utf8"),
     readFile(foundationOverviewUrl, "utf8"),
     readFile(quantCommandCenterUrl, "utf8"),
     readFile(chartsUrl, "utf8"),
+    readFile(marketRegimeCenterUrl, "utf8"),
     readFile(workspacesUrl, "utf8"),
     readFile(stylesUrl, "utf8"),
   ]);
@@ -325,7 +326,10 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(foundationOverview, /regime=\{displayedRegime \?\? marketRegime\}/);
   assert.match(foundationOverview, /onSelectSecurity=\{setSelectedSecurity\}/);
   assert.match(foundationOverview, /useIntradaySnapshot/);
-  assert.match(foundationOverview, /fallback=\{false\}/);
+  assert.match(foundationOverview, /intradayMarket\?\.status === "ready"/);
+  assert.match(foundationOverview, /capturedAt=\{useIntradaySnapshot \?/);
+  assert.match(foundationOverview, /useIntradaySnapshot && intradayMarket\?\.snapshot/);
+  assert.match(foundationOverview, /fallback=\{Boolean\(/);
   assert.match(foundationOverview, /cockpit-situation-ribbon/);
   assert.match(foundationOverview, /市场一秒态势摘要/);
   assert.match(foundationOverview, /01 · DECISION LAYER/);
@@ -333,6 +337,9 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(foundationOverview, /04 · DATA FOUNDATION/);
   assert.match(quantCommandCenter, /MARKET REGIME · \{mode === "intraday" \? "INTRADAY" : "CLOSE"\}/);
   assert.match(quantCommandCenter, /盘中快照不可用 · 已明确回退收盘权威口径/);
+  assert.match(quantCommandCenter, /收盘权威 · \$\{regimeTimestamp/);
+  assert.match(marketRegimeCenter, /shadow\.status === "ready"/);
+  assert.match(marketRegimeCenter, /\["open", "lunch"\]\.includes\(shadow\.session\)/);
   for (const endpoint of [
     "/models/broker-execution/overview",
     "/models/forward-advancement/overview",

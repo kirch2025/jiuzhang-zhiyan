@@ -803,9 +803,12 @@ def build_intraday_market_payload(
     if captured_at.tzinfo is None:
         captured_at = captured_at.replace(tzinfo=SHANGHAI_TZ)
     age_seconds = max(0.0, (checked_at - captured_at).total_seconds())
-    stale = (
-        scheduler.get("market_session") == "open"
-        and (age_seconds > 180 or latest["trade_date"] != checked_at.date())
+    # A historical snapshot is stale in every market session.  The previous
+    # implementation only applied the trade-date check while the wall clock
+    # looked open, so a Friday snapshot could be reported as ready on a
+    # weekend or holiday whose clock happened to be inside trading hours.
+    stale = latest["trade_date"] != checked_at.date() or (
+        scheduler.get("market_session") == "open" and age_seconds > 180
     )
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)

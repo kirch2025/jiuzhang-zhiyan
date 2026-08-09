@@ -553,7 +553,7 @@ export function FoundationOverview() {
       content: (
         <span className={`market-ticker-source ${indicesUnavailable ? "warning" : ""}`}>
           {marketIndices
-            ? `通达信 · ${marketIndices.snapshot_type === "intraday" ? "盘中动态" : "盘后快照"} · 数据日 ${marketIndices.data_date} · ${marketIndices.received_count}/${marketIndices.requested_count} 指数 · 15秒刷新`
+            ? `通达信 · ${marketIndices.snapshot_type === "intraday" ? "盘中动态" : "盘后快照"} · 数据日 ${marketIndices.data_date} · ${marketIndices.received_count}/${marketIndices.requested_count} 指数 · 15秒检查`
             : indicesUnavailable
               ? "通达信指数行情暂不可用，等待自动重试"
               : "正在获取通达信重要指数行情"}
@@ -606,7 +606,10 @@ export function FoundationOverview() {
     advancement.open_trade_day_count > 0 &&
     advancement.price_limit_ready_days === advancement.open_trade_day_count;
   const intradayAvailable = Boolean(
-    intradayMarket?.snapshot && intradayMarket.heatmap && intradayMarket.regime,
+    intradayMarket?.status === "ready"
+    && intradayMarket.snapshot
+    && intradayMarket.heatmap
+    && intradayMarket.regime,
   );
   const intradayRegime = intradayRegimeView(intradayMarket);
   const useIntradaySnapshot = Boolean(
@@ -697,8 +700,12 @@ export function FoundationOverview() {
       <MarketOperationsPanel
         regime={displayedRegime ?? marketRegime}
         mode={useIntradaySnapshot ? "intraday" : "close"}
-        capturedAt={intradayMarket?.snapshot?.captured_at}
-        fallback={false}
+        capturedAt={useIntradaySnapshot ? intradayMarket?.snapshot?.captured_at : undefined}
+        fallback={Boolean(
+          !useIntradaySnapshot
+          && intradayMarket?.snapshot
+          && ["open", "lunch"].includes(intradayMarket.scheduler.market_session),
+        )}
         onSelectSecurity={setSelectedSecurity}
       />
 
@@ -822,7 +829,7 @@ export function FoundationOverview() {
             regime={displayedRegime}
             authorityRegime={marketRegime}
             shadow={
-              intradayMarket?.snapshot && intradayMarket.regime
+              useIntradaySnapshot && intradayMarket?.snapshot && intradayMarket.regime
                 ? {
                     tradeDate: intradayMarket.snapshot.trade_date,
                     capturedAt: intradayMarket.snapshot.captured_at,
@@ -837,7 +844,7 @@ export function FoundationOverview() {
             onSelectStock={setSelectedSecurity}
             mode={useIntradaySnapshot ? "intraday" : "close"}
             snapshotMeta={
-              intradayMarket?.snapshot
+              useIntradaySnapshot && intradayMarket?.snapshot
                 ? {
                     capturedAt: intradayMarket.snapshot.captured_at,
                     authorityDate: intradayMarket.snapshot.authority_date,

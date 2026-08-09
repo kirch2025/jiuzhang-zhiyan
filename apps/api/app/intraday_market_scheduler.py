@@ -29,6 +29,8 @@ MarketSession = Literal["preopen", "open", "lunch", "closed"]
 
 def market_session(now: datetime) -> MarketSession:
     local_time = now.timetz().replace(tzinfo=None)
+    if local_time < time(9, 0):
+        return "closed"
     if local_time < time(9, 35):
         return "preopen"
     if time(9, 35) <= local_time < time(11, 30):
@@ -129,13 +131,8 @@ class IntradayMarketScheduler:
             market_session=session,
             last_error=None,
         )
-        if session != "open":
-            decisions = {
-                "preopen": "09:35前处于盘中温度预热期",
-                "lunch": "午间休市，冻结最后合格快照",
-                "closed": "非盘中采集时段，保留收盘权威层",
-            }
-            self._update(last_decision=decisions[session])
+        if session == "closed":
+            self._update(last_decision="非盘中采集时段，保留收盘权威层")
             return self._refresh_seconds
         try:
             store = self._store_factory()
@@ -148,7 +145,17 @@ class IntradayMarketScheduler:
                     )
                 )
             if not is_open:
-                self._update(last_decision="今日不是开放交易日，不采集盘中快照")
+                self._update(
+                    market_session="closed",
+                    last_decision="今日不是开放交易日，按闭市口径展示",
+                )
+                return self._refresh_seconds
+            if session != "open":
+                decisions = {
+                    "preopen": "09:35前处于盘中温度预热期",
+                    "lunch": "午间休市，冻结当日最后合格快照",
+                }
+                self._update(last_decision=decisions[session])
                 return self._refresh_seconds
             run_id = IntradayMarketShadowService(store=store).refresh(checked_at)
             completed = datetime.now(SHANGHAI_TZ)
