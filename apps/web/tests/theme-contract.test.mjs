@@ -1043,6 +1043,11 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(workspace, /MAD 去极值 → Z-Score 标准化/);
   assert.match(workspace, /条件过滤漏斗/);
   assert.match(workspace, /多因子合成器/);
+  assert.match(workspace, /快照与模型/);
+  assert.match(workspace, /模板选择与候选组装/);
+  assert.match(workspace, /仅人工决策/);
+  assert.match(workspace, /候选池进入人工复核，不直接进入订单/);
+  assert.match(workspace, /系统不创建、路由或提交券商订单/);
   assert.match(workspace, /因子方向交叉诊断/);
   assert.match(workspace, /候选池画像/);
   assert.match(workspace, /因子贡献预览/);
@@ -1061,6 +1066,11 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.doesNotMatch(workspace, /平安银行|贵州茅台|宁德时代/);
   assert.doesNotMatch(shell, /智能选股[^\n]+建设中/);
   assert.match(styles, /\.screener-builder-grid/);
+  assert.match(styles, /\.screener-command-grid/);
+  assert.match(styles, /\.screener-zone-heading/);
+  assert.match(styles, /\.screener-evaluation-workspace/);
+  assert.match(styles, /\.screener-manual-boundary/);
+  assert.match(styles, /\.screener-results-panel \{ order: 2/);
   assert.match(styles, /\.screener-venn/);
   assert.match(styles, /\.screener-results-table/);
   assert.match(styles, /\.screener-financial-summary/);

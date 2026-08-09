@@ -649,10 +649,45 @@ export function ScreenerWorkspace() {
           }
         />
 
+        <nav className="screener-local-nav" aria-label="智能选股工作区导航">
+          <a href="#selection-snapshot"><span>01</span><strong>快照与模型</strong></a>
+          <a href="#assembly-workbench"><span>02</span><strong>模板与组装</strong></a>
+          <a href="#candidate-results"><span>03</span><strong>候选与财报</strong></a>
+          <a href="#evidence-diagnostics"><span>04</span><strong>证据诊断</strong></a>
+        </nav>
+
+        <section className="screener-command-grid" id="selection-snapshot" aria-label="智能选股一秒状态">
+          <article className="is-primary">
+            <span>当前工作口径</span>
+            <strong>{evaluation ? `${evaluation.items.length} 只候选` : "研究候选池"}</strong>
+            <p>{evaluation ? `运行 ${evaluation.run_id.slice(0, 8)} · 排名已冻结` : "等待执行当前配置，不构成买入清单"}</p>
+          </article>
+          <article>
+            <span>统一研究截止</span>
+            <strong>{configuration?.as_of_date ?? "—"}</strong>
+            <p>{evaluation ? `因子日 ${evaluation.factor_trade_date}` : `快照 ${configuration?.snapshot_id ?? "尚未装载"}`}</p>
+          </article>
+          <article className={evaluation?.ranking_mode === "explicit_factor_fallback" ? "is-warning" : "is-ready"}>
+            <span>主排序模型</span>
+            <strong>{evaluation?.ranking_model ?? configuration?.primary_model ?? "核验中"}</strong>
+            <p>{evaluation ? `覆盖 ${(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}% · ${evaluation.ranking_mode === "lightgbm_primary" ? "主模型接管" : "整批显式降级"}` : "LightGBM主模型，XGBoost与线性因子辅助"}</p>
+          </article>
+          <article className={weightTotal > 0 ? "is-ready" : "is-warning"}>
+            <span>因子组装</span>
+            <strong>{factors.length} 项 / {weightTotal}%</strong>
+            <p>MAD去极值 · Z-Score标准化{neutralized ? " · 市值中性化" : ""}</p>
+          </article>
+          <article className="is-manual">
+            <span>执行边界</span>
+            <strong>仅人工决策</strong>
+            <p>硬门禁 {configuration?.mandatory_gates.length ?? 0} 项 · 自动买卖永久关闭</p>
+          </article>
+        </section>
+
         <section className="screener-flow" aria-label="智能选股工作流">
-          {["01 股票池过滤", "02 多因子合成", "03 结果画像", "04 证据审计"].map(
+          {["01 股票池过滤", "02 模型排序", "03 候选核验", "04 人工决策"].map(
             (step, index) => (
-              <div key={step} className={index < 2 || evaluation ? "is-active" : ""}>
+              <div key={step} className={index < 2 || (evaluation && index === 2) ? "is-active" : evaluation ? "is-next" : ""}>
                 <span>{step.slice(0, 2)}</span>
                 <strong>{step.slice(3)}</strong>
               </div>
@@ -665,6 +700,11 @@ export function ScreenerWorkspace() {
           <div><span>覆盖率</span><strong>{(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}%</strong></div>
           <p>{evaluation.ranking_fallback_reason ?? "XGBoost与线性因子仅提供辅助核验；任何评分都不自动触发买卖。"}</p>
         </section> : null}
+
+        <div className="screener-zone-heading" id="assembly-workbench">
+          <div><span>02 · ALPHA ASSEMBLY</span><h2>模板选择与候选组装</h2></div>
+          <p>先固定股票池与硬门禁，再配置因子方向；主模型只有完整覆盖过滤池时才接管排名。</p>
+        </div>
 
         <section className="screener-template-section">
           <div className="screener-section-heading">
@@ -770,7 +810,7 @@ export function ScreenerWorkspace() {
 
         <section className={`screener-message ${evaluation ? "is-success" : ""}`}><span>{evaluation ? "✓" : "i"}</span><strong>{message}</strong></section>
 
-        {evaluation ? <>
+        {evaluation ? <div className="screener-evaluation-workspace">
           <section className="screener-panel screener-funnel-panel">
             <div className="screener-panel-title"><div><span>SELECTION FUNNEL</span><h2>筛选过程与损耗</h2></div><em>因子日 {evaluation.factor_trade_date} · 最早可用 {evaluation.signal_available_date ?? "—"}</em></div>
             <div className="screener-funnel">
@@ -781,6 +821,11 @@ export function ScreenerWorkspace() {
               ))}
             </div>
           </section>
+
+          <div className="screener-zone-heading screener-diagnostic-heading" id="evidence-diagnostics">
+            <div><span>04 · EVIDENCE DIAGNOSTICS</span><h2>候选池结构与模型证据</h2></div>
+            <p>解释候选为何形成以及风险集中在哪里；诊断指标不替代收益回测和人工判断。</p>
+          </div>
 
           <section className="screener-insight-grid">
             <article className="screener-panel screener-venn-panel">
@@ -819,9 +864,9 @@ export function ScreenerWorkspace() {
             </article>
           </section>
 
-          <section className="screener-panel screener-results-panel">
+          <section className="screener-panel screener-results-panel" id="candidate-results">
             <div className="screener-panel-title screener-results-heading">
-              <div><span>RANKED UNIVERSE</span><h2>{resultView === "ranking" ? "候选证券排名" : "财报与质量核验"}</h2></div>
+              <div><span>03 · RANKED UNIVERSE</span><h2>{resultView === "ranking" ? "候选证券排名" : "财报与质量核验"}</h2></div>
               <div className="screener-result-actions">
                 <div className="screener-result-tabs" role="tablist" aria-label="候选证券结果视图">
                   <button className={resultView === "ranking" ? "is-active" : ""} onClick={() => setResultView("ranking")} role="tab">候选排名</button>
@@ -883,7 +928,18 @@ export function ScreenerWorkspace() {
               </> : null}
             </>}
           </section>
-        </> : <section className="screener-empty-state"><span>ASSEMBLY READY</span><h2>从零件仓库进入组装车间</h2><p>配置真实过滤条件与因子方向后执行筛选；系统会返回筛选损耗、候选画像、交叉集合和证据绑定结果。</p></section>}
+
+          <aside className="screener-manual-boundary" aria-label="候选池人工实操边界">
+            <div><span>HUMAN DECISION ONLY</span><strong>候选池进入人工复核，不直接进入订单</strong></div>
+            <ol>
+              <li><b>01</b><span>打开个股证据</span></li>
+              <li><b>02</b><span>核验财报与质量</span></li>
+              <li><b>03</b><span>盘中检查可交易性</span></li>
+              <li><b>04</b><span>外部券商人工操作</span></li>
+            </ol>
+            <p>系统不创建、路由或提交券商订单；实时行情仅用于价格新鲜度、停牌、涨跌停、T+1、现金与仓位核验。</p>
+          </aside>
+        </div> : <section className="screener-empty-state" id="candidate-results"><span>ASSEMBLY READY</span><h2>从零件仓库进入组装车间</h2><p>配置真实过滤条件与因子方向后执行筛选；系统会返回筛选损耗、候选画像、模型覆盖、财报质量和证据绑定结果。</p></section>}
       </main>
       <SecurityResearchDrawer selection={selection} onClose={() => setSelection(undefined)} />
     </AppShell>
