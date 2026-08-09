@@ -9134,24 +9134,29 @@ h1 {
 .cockpit-index-panel {
   grid-column: span 8;
   min-height: 548px;
+  order: 2;
 }
 
 .cockpit-rank-panel {
   grid-column: span 4;
   min-height: 548px;
+  order: 2;
 }
 
 .cockpit-research-panel {
   grid-column: span 8;
+  order: 4;
 }
 
 .cockpit-data-panel {
   grid-column: span 4;
+  order: 4;
 }
 
 .cockpit-heatmap-panel {
   grid-column: span 12;
   min-height: 684px;
+  order: 1;
 }
 
 .cockpit-panel-header {
@@ -10372,7 +10377,272 @@ h1 {
   line-height: 1.65;
 }
 
+/* Market cockpit V2 · decision-first hierarchy */
+.cockpit-situation-ribbon {
+  margin: 0 0 22px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-solid);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  box-shadow: var(--shadow);
+}
+
+.cockpit-situation-ribbon article {
+  min-width: 0;
+  min-height: 92px;
+  padding: 15px 17px 13px;
+  position: relative;
+  display: grid;
+  align-content: center;
+  gap: 7px;
+}
+
+.cockpit-situation-ribbon article + article {
+  border-left: 1px solid var(--border);
+}
+
+.cockpit-situation-ribbon article::before {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: var(--cyan);
+  content: "";
+}
+
+.cockpit-situation-ribbon article[data-state="warning"]::before,
+.cockpit-situation-ribbon article[data-state="down"]::before {
+  background: var(--warning);
+}
+
+.cockpit-situation-ribbon article[data-state="up"]::before {
+  background: var(--up);
+}
+
+.cockpit-situation-ribbon span,
+.quant-command-summary span {
+  color: var(--faint);
+  font-family: var(--font-number);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .12em;
+}
+
+.cockpit-situation-ribbon strong,
+.quant-command-summary strong {
+  overflow: hidden;
+  color: var(--text-strong);
+  font-family: var(--font-number);
+  font-size: clamp(16px, 1.25vw, 21px);
+  font-weight: 780;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-situation-ribbon em,
+.quant-command-summary em {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  font-style: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-zone-heading {
+  min-height: 54px;
+  margin: 22px 0 10px;
+  padding: 3px 2px 3px 16px;
+  border-left: 3px solid var(--cyan);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 28px;
+}
+
+.cockpit-zone-heading:first-of-type {
+  margin-top: 0;
+}
+
+.cockpit-zone-heading > div {
+  display: grid;
+  gap: 4px;
+}
+
+.cockpit-zone-heading span,
+.market-operations-header span {
+  color: var(--cyan);
+  font-family: var(--font-number);
+  font-size: 10px;
+  font-weight: 820;
+  letter-spacing: .15em;
+}
+
+.cockpit-zone-heading h2,
+.market-operations-header h2 {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: 19px;
+  font-weight: 780;
+  letter-spacing: .01em;
+}
+
+.cockpit-zone-heading p,
+.market-operations-header p {
+  max-width: 720px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.65;
+  text-align: right;
+}
+
+.cockpit-zone-grid-heading {
+  grid-column: span 12;
+  margin: 8px 0 0;
+  order: 0;
+}
+
+.cockpit-governance-heading {
+  margin-top: 10px;
+  order: 3;
+}
+
+.cockpit-assets-heading {
+  margin-top: 24px;
+}
+
+.market-operations-panel {
+  margin: 0 0 24px;
+  border-top: 2px solid color-mix(in srgb, var(--cyan) 72%, var(--border));
+}
+
+.market-operations-header {
+  min-height: 76px;
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.market-operations-header > div {
+  display: grid;
+  gap: 4px;
+}
+
+.market-operations-header p {
+  text-align: left;
+}
+
+.market-operations-header > strong {
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  color: var(--warning);
+  font-size: 10px;
+  font-weight: 780;
+  white-space: nowrap;
+}
+
+.quant-command-summary {
+  border-bottom: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.quant-command-summary article {
+  min-width: 0;
+  min-height: 92px;
+  padding: 14px 18px;
+  display: grid;
+  align-content: center;
+  gap: 6px;
+}
+
+.quant-command-summary article + article {
+  border-left: 1px solid var(--border);
+}
+
+.quant-command-summary article[data-state="attention"] strong {
+  color: var(--warning);
+}
+
+.quant-command-summary article[data-state="clear"] strong {
+  color: var(--cyan);
+}
+
+.quant-command-grid {
+  padding: 12px;
+  grid-template-columns: minmax(440px, 1.45fr) minmax(280px, .72fr) minmax(380px, 1.05fr);
+  gap: 12px;
+}
+
+.quant-command-grid > article,
+.quant-evidence-reserve > article {
+  border: 1px solid var(--border);
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--cyan) 3%, transparent), transparent 42%),
+    color-mix(in srgb, var(--panel-solid) 92%, transparent);
+}
+
+.quant-command-grid > article + article {
+  border-left: 1px solid var(--border);
+}
+
+.quant-evidence-reserve {
+  margin: 0 12px 12px;
+  border-top: 0;
+  gap: 12px;
+}
+
+.quant-evidence-reserve > article + article {
+  border-left: 1px solid var(--border);
+}
+
+.cockpit-primary-grid {
+  gap: 14px;
+}
+
+.cockpit-primary-grid > article {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow);
+}
+
+.cockpit-heatmap-panel {
+  border-top: 2px solid color-mix(in srgb, var(--cyan) 65%, var(--border));
+  background:
+    radial-gradient(circle at 78% 0%, color-mix(in srgb, var(--cyan) 7%, transparent), transparent 32rem),
+    var(--panel);
+}
+
+.cockpit-panel-header h2 {
+  font-size: 18px;
+  font-weight: 780;
+}
+
+.cockpit-overview {
+  margin-bottom: 10px;
+}
+
+.cockpit-overview .overview-card {
+  min-height: 108px;
+  border-top: 2px solid color-mix(in srgb, var(--cyan) 24%, var(--border));
+}
+
 @media (max-width: 1380px) {
+  .cockpit-situation-ribbon {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cockpit-situation-ribbon article:nth-child(3) {
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+
+  .cockpit-situation-ribbon article:nth-child(4) {
+    border-top: 1px solid var(--border);
+  }
+
   .quant-command-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -10442,12 +10712,54 @@ h1 {
 }
 
 @media (max-width: 1120px) {
+  .quant-command-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .quant-command-summary article:nth-child(3) {
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+
+  .quant-command-summary article:nth-child(4) {
+    border-top: 1px solid var(--border);
+  }
+
   .market-regime-kpis {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 760px) {
+  .cockpit-situation-ribbon,
+  .quant-command-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .cockpit-situation-ribbon article + article,
+  .quant-command-summary article + article,
+  .cockpit-situation-ribbon article:nth-child(4) {
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+
+  .cockpit-zone-heading,
+  .market-operations-header {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .cockpit-zone-heading p,
+  .market-operations-header p {
+    text-align: left;
+  }
+
+  .market-operations-header > strong {
+    align-self: stretch;
+    text-align: center;
+  }
+
   .quant-command-grid,
   .quant-evidence-reserve {
     grid-template-columns: 1fr;

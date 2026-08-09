@@ -314,11 +314,18 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   }
 
   assert.match(dashboard, /可信数据模式/);
+  assert.match(dashboard, /人工决策模式 · 自动交易关闭/);
+  assert.match(dashboard, /\["DECISION", "人工决策", "#strategy-risk-status"\]/);
   assert.match(foundationOverview, /series=\{chartSeries\}/);
   assert.match(foundationOverview, /source: "通达信 TDX"/);
   assert.match(foundationOverview, /regime=\{displayedRegime \?\? marketRegime\}/);
   assert.match(foundationOverview, /useIntradaySnapshot/);
   assert.match(foundationOverview, /fallback=\{false\}/);
+  assert.match(foundationOverview, /cockpit-situation-ribbon/);
+  assert.match(foundationOverview, /市场一秒态势摘要/);
+  assert.match(foundationOverview, /01 · DECISION LAYER/);
+  assert.match(foundationOverview, /02 · MARKET PANORAMA/);
+  assert.match(foundationOverview, /04 · DATA FOUNDATION/);
   assert.match(quantCommandCenter, /MARKET REGIME · \{mode === "intraday" \? "INTRADAY" : "CLOSE"\}/);
   assert.match(quantCommandCenter, /盘中快照不可用 · 已明确回退收盘权威口径/);
   for (const endpoint of [
@@ -355,6 +362,9 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(quantCommandCenter, /通达信盘中实时参考/);
   assert.match(quantCommandCenter, /\/settings\?tab=manual/);
   assert.match(quantCommandCenter, /市场驾驶舱策略与风险实况/);
+  assert.match(quantCommandCenter, /market-operations-header/);
+  assert.match(quantCommandCenter, /quant-command-summary/);
+  assert.match(quantCommandCenter, /自动交易永久关闭/);
   assert.match(quantCommandCenter, /\/market\/macro-calendar\/cockpit/);
   assert.match(quantCommandCenter, /今日及未来3个交易日 · 计划日≠数值已发布/);
   assert.match(quantCommandCenter, /macroAttentionLabels/);
@@ -363,6 +373,9 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(quantCommandCenter, /Number\(regime\.top10_amount_share\)\.toFixed\(2\)/);
   assert.doesNotMatch(quantCommandCenter, /includes\("exposure"\)/);
   assert.match(styles, /\.market-operations-panel/);
+  assert.match(styles, /\.cockpit-situation-ribbon/);
+  assert.match(styles, /\.cockpit-zone-heading/);
+  assert.match(styles, /\.quant-command-summary/);
   assert.match(styles, /\.quant-command-grid/);
   assert.match(styles, /\.quant-manual-action-list/);
   assert.match(styles, /\.manual-rating-evidence/);

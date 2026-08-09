@@ -183,6 +183,11 @@ function signedPercent(value: string): string {
   return `${parsed > 0 ? "+" : ""}${parsed.toFixed(2)}%`;
 }
 
+function ratioPercent(value: string | number | undefined): string {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? `${(parsed * 100).toFixed(1)}%` : "—";
+}
+
 function governanceLabel(value: string | undefined): string {
   const labels: Record<string, string> = {
     input_ready: "输入就绪",
@@ -615,6 +620,18 @@ export function FoundationOverview() {
     ? intradayMarket?.heatmap ?? undefined
     : marketHeatmap;
   const displayedRegime = useIntradaySnapshot ? intradayRegime : marketRegime;
+  const situationRegime = displayedRegime ?? marketRegime;
+  const marketBreadthTotal = situationRegime
+    ? situationRegime.advancers + situationRegime.decliners + situationRegime.flat
+    : 0;
+  const advancerShare = marketBreadthTotal > 0 && situationRegime
+    ? situationRegime.advancers / marketBreadthTotal * 100
+    : undefined;
+  const governanceBlockCount = [
+    advancement && !stReady,
+    advancement && !limitReady,
+    stability && stability.hard_integrity_violation_count > 0,
+  ].filter(Boolean).length;
 
   return (
     <>
@@ -641,6 +658,42 @@ export function FoundationOverview() {
         </button>
       </div>
 
+      <section className="cockpit-situation-ribbon" aria-label="市场一秒态势摘要">
+        <article data-state={useIntradaySnapshot ? "live" : "authority"}>
+          <span>DATA CLOCK</span>
+          <strong>{marketIndices?.data_date ?? overview?.latest_trade_date ?? "—"}</strong>
+          <em>{useIntradaySnapshot ? "盘中参考 · 15秒检查" : "收盘权威 · 研究口径"}</em>
+        </article>
+        <article data-state="market">
+          <span>MARKET REGIME</span>
+          <strong>
+            {situationRegime?.temperature_score
+              ? `${Number(situationRegime.temperature_score).toFixed(1)} · ${situationRegime.temperature_label}`
+              : "等待市场截面"}
+          </strong>
+          <em>{situationRegime ? `评分覆盖 ${ratioPercent(situationRegime.score_coverage)}` : "不生成占位判断"}</em>
+        </article>
+        <article data-state={advancerShare !== undefined && advancerShare >= 50 ? "up" : "down"}>
+          <span>MARKET BREADTH</span>
+          <strong>
+            {situationRegime
+              ? `${situationRegime.advancers} 涨 / ${situationRegime.decliners} 跌`
+              : "等待广度证据"}
+          </strong>
+          <em>{advancerShare === undefined ? "—" : `上涨占比 ${advancerShare.toFixed(1)}%`}</em>
+        </article>
+        <article data-state={governanceBlockCount > 0 || overview?.open_quality_issues ? "warning" : "ready"}>
+          <span>GOVERNANCE</span>
+          <strong>{governanceBlockCount > 0 ? `${governanceBlockCount} 项研究阻断` : "关键门禁无阻断"}</strong>
+          <em>{overview ? `当前范围质量问题 ${numberText(overview.open_quality_issues)}` : "正在读取治理证据"}</em>
+        </article>
+      </section>
+
+      <div className="cockpit-zone-heading">
+        <div><span>01 · DECISION LAYER</span><h2>人工决策与风险</h2></div>
+        <p>账户绩效、人工复核、市场温度与风险告警同屏；系统只给证据，不替用户下单。</p>
+      </div>
+
       <MarketOperationsPanel
         regime={displayedRegime ?? marketRegime}
         mode={useIntradaySnapshot ? "intraday" : "close"}
@@ -648,32 +701,11 @@ export function FoundationOverview() {
         fallback={false}
       />
 
-      <section className="overview-strip cockpit-overview" aria-label="可信基础数据状态">
-        {cards.map(([label, value, detail]) => (
-          <article className="overview-card" key={label}>
-            <div className="overview-card-top">
-              <span>{label}</span>
-              <strong
-                className={
-                  label === "当前范围质量问题" && overview?.open_quality_issues
-                    ? "data-warning"
-                    : overview
-                      ? "data-ready"
-                      : "data-waiting"
-                }
-              >
-                {overview ? (label === "当前范围质量问题" ? "待处置" : "已核验") : "读取中"}
-              </strong>
-            </div>
-            <div className="overview-value">{value}</div>
-            <div className="overview-bottom">
-              <span>{detail}</span>
-            </div>
-          </article>
-        ))}
-      </section>
-
       <section className="cockpit-primary-grid">
+        <header className="cockpit-zone-heading cockpit-zone-grid-heading">
+          <div><span>02 · MARKET PANORAMA</span><h2>市场全景与指数联动</h2></div>
+          <p>先看方向与广度，再下钻行业和个股；盘中快照与收盘权威明确标识。</p>
+        </header>
         <article className="terminal-panel cockpit-index-panel" id="market-overview">
           <PanelHeader
             eyebrow="VERIFIED INDEX SERIES"
@@ -826,6 +858,11 @@ export function FoundationOverview() {
           />
         </article>
 
+        <header className="cockpit-zone-heading cockpit-zone-grid-heading cockpit-governance-heading">
+          <div><span>03 · RESEARCH GOVERNANCE</span><h2>研究治理与数据权威</h2></div>
+          <p>门禁失败保留真实阻断；数据缺失保持空白，不用推测值美化状态。</p>
+        </header>
+
         <article className="terminal-panel cockpit-research-panel" id="research-gates">
           <PanelHeader
             eyebrow="RESEARCH CONTROL PLANE"
@@ -970,6 +1007,35 @@ export function FoundationOverview() {
             <p>每个数值必须携带真实来源与截止时间；缺失数据保持空白，不以样例或模型猜测补齐。</p>
           </div>
         </article>
+      </section>
+
+      <div className="cockpit-zone-heading cockpit-assets-heading">
+        <div><span>04 · DATA FOUNDATION</span><h2>可信数据基础</h2></div>
+        <p>基础设施状态下沉展示，为上方每个研究结论提供资产规模、时点与质量依据。</p>
+      </div>
+      <section className="overview-strip cockpit-overview" aria-label="可信基础数据状态">
+        {cards.map(([label, value, detail]) => (
+          <article className="overview-card" key={label}>
+            <div className="overview-card-top">
+              <span>{label}</span>
+              <strong
+                className={
+                  label === "当前范围质量问题" && overview?.open_quality_issues
+                    ? "data-warning"
+                    : overview
+                      ? "data-ready"
+                      : "data-waiting"
+                }
+              >
+                {overview ? (label === "当前范围质量问题" ? "待处置" : "已核验") : "读取中"}
+              </strong>
+            </div>
+            <div className="overview-value">{value}</div>
+            <div className="overview-bottom">
+              <span>{detail}</span>
+            </div>
+          </article>
+        ))}
       </section>
       <SecurityResearchDrawer
         selection={selectedSecurity}

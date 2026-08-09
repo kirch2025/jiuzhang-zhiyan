@@ -773,6 +773,36 @@ export function MarketOperationsPanel({
       data-evidence={unavailable ? "unavailable" : "connected"}
       id="strategy-risk-status"
     >
+      <header className="market-operations-header">
+        <div>
+          <span>MANUAL DECISION DESK</span>
+          <h2>人工决策工作台</h2>
+          <p>把账户、市场状态和待处理风险收敛为同一人工工作流。</p>
+        </div>
+        <strong>自动交易永久关闭</strong>
+      </header>
+      <div className="quant-command-summary" aria-label="人工决策关键摘要">
+        <article>
+          <span>账户总资产</span>
+          <strong>{money(manualAccount?.observable_nav_cny)}</strong>
+          <em>{manualAccount?.account?.lifecycle_status === "active" ? "人工账户运行中" : "等待账户初始化"}</em>
+        </article>
+        <article>
+          <span>可用现金</span>
+          <strong>{money(manualAccount?.account?.cash_balance_cny)}</strong>
+          <em>只登记外部券商真实资金</em>
+        </article>
+        <article data-state={(manualAccount?.action_items.length ?? 0) > 0 ? "attention" : "clear"}>
+          <span>待人工复核</span>
+          <strong>{manualAccount ? `${manualAccount.action_items.length} 项` : "—"}</strong>
+          <em>评级与持仓交集，不形成订单</em>
+        </article>
+        <article data-state={(risk?.latest_alert_count ?? 0) > 0 ? "attention" : "clear"}>
+          <span>当日风险告警</span>
+          <strong>{risk ? `${risk.latest_alert_count} 项` : "—"}</strong>
+          <em>{risk?.latest_trade_date ?? "等待风险证据"}</em>
+        </article>
+      </div>
       <div className="quant-command-grid">
         <article className="quant-strategy-card">
           <header>
