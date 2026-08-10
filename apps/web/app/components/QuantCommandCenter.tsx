@@ -262,6 +262,29 @@ type ManualPrecheck = {
   quant_rating_signal_available_date: string | null;
 };
 
+type ManualFeeQuote = {
+  side: "BUY" | "SELL";
+  share_quantity: number;
+  execution_price: string;
+  gross_amount_cny: string;
+  commission_cny: string;
+  stamp_duty_cny: string;
+  transfer_fee_cny: string;
+  total_fee_cny: string;
+  cash_delta_cny: string;
+  policy_snapshot: {
+    policy_version: string;
+    commission_rate: string;
+    minimum_commission_cny: string;
+    stamp_duty_sell_rate: string;
+    transfer_fee_rate: string;
+  };
+  quote_fingerprint: string;
+  fee_source: "system_standard_estimate";
+  requires_user_confirmation: true;
+  result_boundary: string;
+};
+
 const alertLabels: Record<string, string> = {
   terminal_unresolved: "终端持仓价值待确认",
   beta_60_outside_band: "60日 Beta 超出预设区间",
@@ -450,12 +473,50 @@ export function ManualTradeWorkbench({
   const [precheck, setPrecheck] = useState<ManualPrecheck>();
   const [executedAt, setExecutedAt] = useState(localDateTimeInput());
   const [executionPrice, setExecutionPrice] = useState("");
-  const [commission, setCommission] = useState("0");
-  const [stampDuty, setStampDuty] = useState("0");
-  const [otherFee, setOtherFee] = useState("0");
+  const [feeQuote, setFeeQuote] = useState<ManualFeeQuote>();
+  const [feeBusy, setFeeBusy] = useState(false);
+  const [feeMessage, setFeeMessage] = useState("");
   const [gateExceptionReason, setGateExceptionReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    if (!precheck?.allowed || !executionPrice || Number(executionPrice) <= 0) {
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setFeeBusy(true);
+      setFeeMessage("");
+      try {
+        const response = await authFetch(`${MANUAL_ACCOUNT_API}/fee-quote`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pretrade_check_id: precheck.id,
+            execution_price: executionPrice,
+          }),
+          signal: controller.signal,
+        });
+        const payload: unknown = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(formatApiErrorPayload(payload, "自动费用计算失败"));
+        }
+        setFeeQuote(payload as ManualFeeQuote);
+      } catch (error) {
+        if ((error as Error).name !== "AbortError") {
+          setFeeQuote(undefined);
+          setFeeMessage((error as Error).message);
+        }
+      } finally {
+        if (!controller.signal.aborted) setFeeBusy(false);
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [executionPrice, precheck]);
 
   const runPrecheck = async (event: FormEvent) => {
     event.preventDefault();
@@ -469,6 +530,7 @@ export function ManualTradeWorkbench({
     setBusy(true);
     setMessage("");
     setPrecheck(undefined);
+    setFeeQuote(undefined);
     try {
       const response = await authFetch(`${MANUAL_ACCOUNT_API}/precheck`, {
         method: "POST",
@@ -503,7 +565,7 @@ export function ManualTradeWorkbench({
   };
 
   const recordFill = async () => {
-    if (!precheck?.allowed) return;
+    if (!precheck?.allowed || !feeQuote) return;
     setBusy(true);
     setMessage("");
     try {
@@ -514,9 +576,8 @@ export function ManualTradeWorkbench({
           pretrade_check_id: precheck.id,
           executed_at: new Date(executedAt).toISOString(),
           execution_price: executionPrice,
-          commission_cny: commission,
-          stamp_duty_cny: stampDuty,
-          other_fee_cny: otherFee,
+          fee_quote_fingerprint: feeQuote.quote_fingerprint,
+          fee_quote_confirmed: true,
           gate_exception_reason: gateExceptionReason.trim() || null,
         }),
       });
@@ -533,6 +594,7 @@ export function ManualTradeWorkbench({
           : "券商成交回报已按人工录入方式入账。",
       );
       setPrecheck(undefined);
+      setFeeQuote(undefined);
       setGateExceptionReason("");
       onUpdated();
     } catch (error) {
@@ -603,20 +665,30 @@ export function ManualTradeWorkbench({
         <div aria-label="券商成交回报录入" className="manual-fill-form">
           <header className="manual-fill-heading">
             <strong>录入券商已成交回报</strong>
-            <em>以下字段必须与券商真实成交记录一致</em>
+            <em>成交时间和成交价须与券商记录一致；费用由系统测算并等待确认</em>
           </header>
           <div className="manual-fill-core-grid">
             <label>成交时间<input onChange={(event) => setExecutedAt(event.target.value)} type="datetime-local" value={executedAt} /></label>
-            <label>成交价<input min="0.01" onChange={(event) => setExecutionPrice(event.target.value)} step="0.01" type="number" value={executionPrice} /></label>
+            <label>成交价<input min="0.01" onChange={(event) => {
+              setExecutionPrice(event.target.value);
+              setFeeQuote(undefined);
+              setFeeMessage("");
+            }} step="0.01" type="number" value={executionPrice} /></label>
           </div>
           <div className="manual-fill-section-title">
-            <strong>实际交易费用</strong>
-            <em>以券商成交回报或交割单为准，不使用系统估算值</em>
+            <strong>系统自动费用 · 由你确认</strong>
+            <em>成交价变化后自动重算；后端再次复核，券商交割单仍是最终权威</em>
           </div>
           <div className="manual-fill-fee-grid">
-            <label>佣金<input min="0" onChange={(event) => setCommission(event.target.value)} step="0.01" type="number" value={commission} /></label>
-            <label>印花税<input min="0" onChange={(event) => setStampDuty(event.target.value)} step="0.01" type="number" value={stampDuty} /></label>
-            <label>其他费用<input min="0" onChange={(event) => setOtherFee(event.target.value)} step="0.01" type="number" value={otherFee} /></label>
+            <div><span>佣金</span><strong>{feeBusy ? "计算中" : money(feeQuote?.commission_cny)}</strong><em>万2.5 · 最低5元</em></div>
+            <div><span>印花税</span><strong>{feeBusy ? "计算中" : money(feeQuote?.stamp_duty_cny)}</strong><em>{side === "SELL" ? "卖出万5" : "买入不收"}</em></div>
+            <div><span>A股过户费</span><strong>{feeBusy ? "计算中" : money(feeQuote?.transfer_fee_cny)}</strong><em>买卖双向万0.1</em></div>
+          </div>
+          <div className="manual-fee-summary" data-state={feeMessage ? "error" : feeQuote ? "ready" : "loading"}>
+            <span><em>成交金额</em><strong>{money(feeQuote?.gross_amount_cny)}</strong></span>
+            <span><em>费用合计</em><strong>{money(feeQuote?.total_fee_cny)}</strong></span>
+            <span><em>{side === "BUY" ? "预计现金支出" : "预计现金收入"}</em><strong>{feeQuote ? money(feeQuote.cash_delta_cny.replace("-", "")) : "—"}</strong></span>
+            <p>{feeMessage || feeQuote?.result_boundary || "正在按成交价读取后端费用口径…"}</p>
           </div>
           {precheck.acknowledgement_required && (
             <label className="manual-gate-acknowledgement">
@@ -636,10 +708,10 @@ export function ManualTradeWorkbench({
               <em>门禁5分钟有效；仅登记已成交回报，不会向券商发送订单。</em>
             </div>
             <button
-              disabled={busy || (precheck.acknowledgement_required && !gateExceptionReason.trim())}
+              disabled={busy || feeBusy || !feeQuote || (precheck.acknowledgement_required && !gateExceptionReason.trim())}
               onClick={() => void recordFill()}
               type="button"
-            >确认录入已成交回报</button>
+            >确认费用并录入成交回报</button>
           </footer>
         </div>
       )}

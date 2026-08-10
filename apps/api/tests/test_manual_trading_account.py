@@ -7,10 +7,15 @@ from pydantic import ValidationError
 
 from app.main import app
 from app.manual_trading_service import (
+    A_SHARE_TRANSFER_FEE_RATE,
+    COMMISSION_RATE,
     INITIAL_CAPITAL,
     MAXIMUM_HOLDING_COUNT,
+    MINIMUM_COMMISSION_CNY,
     SINGLE_POSITION_LIMIT,
+    STAMP_DUTY_SELL_RATE,
     TOTAL_POSITION_LIMIT,
+    _manual_fee_quote,
 )
 from app.schemas import (
     ManualAccountInitializeRequest,
@@ -20,6 +25,7 @@ from app.schemas import (
     ManualPositionEventItem,
     ManualPositionEventState,
     ManualResearchActionItem,
+    ManualTradeFeeQuoteRequest,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,10 +50,47 @@ def test_manual_account_routes_are_exposed() -> None:
     assert "/api/v1/trading/manual-account/initialize" in paths
     assert "/api/v1/trading/manual-account/overview" in paths
     assert "/api/v1/trading/manual-account/precheck" in paths
+    assert "/api/v1/trading/manual-account/fee-quote" in paths
     assert "/api/v1/trading/manual-account/fills" in paths
     assert "/api/v1/trading/manual-account/cash-flows" in paths
     assert "/api/v1/trading/manual-account/broker-reconciliation" in paths
     assert "/api/v1/trading/manual-account/reviews" in paths
+
+
+def test_manual_fill_fees_are_decimal_versioned_and_side_aware() -> None:
+    assert COMMISSION_RATE == Decimal("0.00025")
+    assert MINIMUM_COMMISSION_CNY == Decimal("5.00")
+    assert STAMP_DUTY_SELL_RATE == Decimal("0.0005")
+    assert A_SHARE_TRANSFER_FEE_RATE == Decimal("0.00001")
+
+    request = ManualTradeFeeQuoteRequest(
+        pretrade_check_id="69d25cf8-6e8f-45a7-bb77-7eb06b2548c1",
+        execution_price=Decimal("16.05"),
+    )
+    assert request.execution_price == Decimal("16.05")
+
+    buy = _manual_fee_quote(side="BUY", shares=1000, execution_price=request.execution_price)
+    assert buy["gross_amount_cny"] == "16050.00"
+    assert buy["commission_cny"] == "5.00"
+    assert buy["stamp_duty_cny"] == "0.00"
+    assert buy["transfer_fee_cny"] == "0.16"
+    assert buy["total_fee_cny"] == "5.16"
+    assert buy["cash_delta_cny"] == "-16055.16"
+    assert len(buy["quote_fingerprint"]) == 64
+
+    sell = _manual_fee_quote(side="SELL", shares=1000, execution_price=request.execution_price)
+    assert sell["commission_cny"] == "5.00"
+    assert sell["stamp_duty_cny"] == "8.03"
+    assert sell["transfer_fee_cny"] == "0.16"
+    assert sell["total_fee_cny"] == "13.19"
+    assert sell["cash_delta_cny"] == "16036.81"
+
+    migration = (
+        ROOT / "migrations" / "0078_manual_fill_automatic_fee_quote.sql"
+    ).read_text(encoding="utf-8")
+    assert "fee_policy_snapshot jsonb" in migration
+    assert "fee_quote_fingerprint char(64)" in migration
+    assert "system_standard_estimate_confirmed" in migration
 
 
 def test_database_contract_hard_disables_automatic_ordering() -> None:

@@ -3770,13 +3770,34 @@ class ManualPretradeCheckState(BaseModel):
     result_boundary: str
 
 
+class ManualTradeFeeQuoteRequest(BaseModel):
+    pretrade_check_id: UUID
+    execution_price: Decimal = Field(gt=0)
+
+
+class ManualTradeFeeQuoteState(BaseModel):
+    side: Literal["BUY", "SELL"]
+    share_quantity: int
+    execution_price: Decimal
+    gross_amount_cny: Decimal
+    commission_cny: Decimal
+    stamp_duty_cny: Decimal
+    transfer_fee_cny: Decimal
+    total_fee_cny: Decimal
+    cash_delta_cny: Decimal
+    policy_snapshot: dict[str, Any]
+    quote_fingerprint: str
+    fee_source: Literal["system_standard_estimate"]
+    requires_user_confirmation: Literal[True]
+    result_boundary: str
+
+
 class ManualTradeFillRequest(BaseModel):
     pretrade_check_id: UUID
     executed_at: datetime
     execution_price: Decimal = Field(gt=0)
-    commission_cny: Decimal = Field(default=Decimal("0"), ge=0)
-    stamp_duty_cny: Decimal = Field(default=Decimal("0"), ge=0)
-    other_fee_cny: Decimal = Field(default=Decimal("0"), ge=0)
+    fee_quote_fingerprint: str = Field(min_length=64, max_length=64)
+    fee_quote_confirmed: Literal[True]
     broker_reference: str | None = Field(default=None, max_length=128)
     gate_exception_reason: str | None = Field(default=None, max_length=500)
 
@@ -3788,6 +3809,12 @@ class ManualTradeFillState(BaseModel):
     share_quantity: int
     execution_price: Decimal
     gross_amount_cny: Decimal
+    commission_cny: Decimal
+    stamp_duty_cny: Decimal
+    transfer_fee_cny: Decimal
+    total_fee_cny: Decimal
+    fee_source: Literal["system_standard_estimate_confirmed"]
+    fee_policy_version: str
     cash_delta_cny: Decimal
     cash_balance_cny: Decimal
     closed_episode_id: UUID | None = None

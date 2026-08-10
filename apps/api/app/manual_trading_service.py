@@ -26,6 +26,11 @@ BOARD_LOT = 100
 PRECHECK_TTL_SECONDS = 300
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 CENT = Decimal("0.01")
+MANUAL_FEE_POLICY_VERSION = "cn-a-share-manual-v1.0"
+COMMISSION_RATE = Decimal("0.00025")
+MINIMUM_COMMISSION_CNY = Decimal("5.00")
+STAMP_DUTY_SELL_RATE = Decimal("0.0005")
+A_SHARE_TRANSFER_FEE_RATE = Decimal("0.00001")
 
 
 class ManualTradingError(RuntimeError):
@@ -52,6 +57,64 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, list):
         return [_json_safe(item) for item in value]
     return value
+
+
+def _manual_fee_quote(
+    *,
+    side: str,
+    shares: int,
+    execution_price: Decimal,
+) -> dict[str, Any]:
+    if side not in {"BUY", "SELL"}:
+        raise ManualTradingError("成交方向必须为买入或卖出")
+    if shares <= 0 or execution_price <= 0:
+        raise ManualTradingError("成交数量和成交价格必须大于0")
+    gross = _money(execution_price * Decimal(shares))
+    commission = _money(max(gross * COMMISSION_RATE, MINIMUM_COMMISSION_CNY))
+    stamp_duty = (
+        _money(gross * STAMP_DUTY_SELL_RATE)
+        if side == "SELL"
+        else Decimal("0.00")
+    )
+    transfer_fee = _money(gross * A_SHARE_TRANSFER_FEE_RATE)
+    total_fee = _money(commission + stamp_duty + transfer_fee)
+    cash_delta = _money(
+        (-gross - total_fee) if side == "BUY" else (gross - total_fee)
+    )
+    policy_snapshot = {
+        "policy_version": MANUAL_FEE_POLICY_VERSION,
+        "instrument_scope": "cn_a_share_sh_sz",
+        "commission_rate": str(COMMISSION_RATE),
+        "minimum_commission_cny": str(MINIMUM_COMMISSION_CNY),
+        "commission_basis": "account_research_template_pending_broker_reconciliation",
+        "stamp_duty_sell_rate": str(STAMP_DUTY_SELL_RATE),
+        "stamp_duty_basis": "statutory_seller_only_from_2023_08_28",
+        "transfer_fee_rate": str(A_SHARE_TRANSFER_FEE_RATE),
+        "transfer_fee_basis": "chinaclear_a_share_bilateral",
+        "rounding": "cny_cent_half_up",
+    }
+    quote_payload = {
+        "side": side,
+        "share_quantity": shares,
+        "execution_price": str(execution_price),
+        "gross_amount_cny": str(gross),
+        "commission_cny": str(commission),
+        "stamp_duty_cny": str(stamp_duty),
+        "transfer_fee_cny": str(transfer_fee),
+        "total_fee_cny": str(total_fee),
+        "cash_delta_cny": str(cash_delta),
+        "policy_snapshot": policy_snapshot,
+    }
+    return {
+        **quote_payload,
+        "quote_fingerprint": _fingerprint(quote_payload),
+        "fee_source": "system_standard_estimate",
+        "requires_user_confirmation": True,
+        "result_boundary": (
+            "法定税费按现行A股规则计算；佣金按账户研究模板估算，"
+            "最终以券商交割单逐笔对账为准。"
+        ),
+    }
 
 
 class ManualTradingService:
@@ -1127,9 +1190,8 @@ class ManualTradingService:
         pretrade_check_id: UUID,
         executed_at: datetime,
         execution_price: Decimal,
-        commission_cny: Decimal,
-        stamp_duty_cny: Decimal,
-        other_fee_cny: Decimal,
+        fee_quote_fingerprint: str,
+        fee_quote_confirmed: bool,
         broker_reference: str | None,
         gate_exception_reason: str | None,
     ) -> dict[str, Any]:
@@ -1143,8 +1205,8 @@ class ManualTradingService:
             raise ManualTradingError("成交时间不在沪深市场可成交时段内")
         if execution_price <= 0:
             raise ManualTradingError("成交价格必须大于0")
-        if min(commission_cny, stamp_duty_cny, other_fee_cny) < 0:
-            raise ManualTradingError("成交价格和费用不得为负数")
+        if not fee_quote_confirmed:
+            raise ManualTradingError("请先确认系统自动计算的交易费用")
         with open_database(self.store) as connection:
             apply_migrations(connection)
             check = connection.execute(
@@ -1181,10 +1243,20 @@ class ManualTradingService:
             ).fetchone()
             assert account is not None
             shares = int(check["requested_share_quantity"])
-            gross = _money(execution_price * Decimal(shares))
-            fees = _money(commission_cny + stamp_duty_cny + other_fee_cny)
             side = str(check["side"])
-            cash_delta = _money((-gross - fees) if side == "BUY" else (gross - fees))
+            fee_quote = _manual_fee_quote(
+                side=side,
+                shares=shares,
+                execution_price=execution_price,
+            )
+            if fee_quote["quote_fingerprint"] != fee_quote_fingerprint:
+                raise ManualTradingError("费用报价已变化，请重新核对系统自动计算结果")
+            gross = Decimal(fee_quote["gross_amount_cny"])
+            commission_cny = Decimal(fee_quote["commission_cny"])
+            stamp_duty_cny = Decimal(fee_quote["stamp_duty_cny"])
+            other_fee_cny = Decimal(fee_quote["transfer_fee_cny"])
+            fees = Decimal(fee_quote["total_fee_cny"])
+            cash_delta = Decimal(fee_quote["cash_delta_cny"])
             new_cash = _money(Decimal(account["cash_balance_cny"]) + cash_delta)
             if new_cash < 0:
                 raise ManualTradingError("成交回报将导致账户现金为负，禁止录入")
@@ -1196,10 +1268,13 @@ class ManualTradingService:
                     executed_at, share_quantity, execution_price, gross_amount_cny,
                     commission_cny, stamp_duty_cny, other_fee_cny, cash_delta_cny,
                     broker_reference, gate_exception, gate_exception_reason,
+                    fee_calculation_source, fee_policy_snapshot,
+                    fee_quote_fingerprint, fee_confirmed_by, fee_confirmed_at,
                     created_by
                 ) values (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, clock_timestamp(), %s
                 )
                 """,
                 (
@@ -1220,6 +1295,10 @@ class ManualTradingService:
                     broker_reference or None,
                     gate_exception,
                     (gate_exception_reason or "").strip() or None,
+                    "system_standard_estimate_confirmed",
+                    Jsonb(fee_quote["policy_snapshot"]),
+                    fee_quote["quote_fingerprint"],
+                    actor,
                     actor,
                 ),
             )
@@ -1281,14 +1360,45 @@ class ManualTradingService:
                 "share_quantity": shares,
                 "execution_price": execution_price,
                 "gross_amount_cny": gross,
+                "commission_cny": commission_cny,
+                "stamp_duty_cny": stamp_duty_cny,
+                "transfer_fee_cny": other_fee_cny,
+                "total_fee_cny": fees,
+                "fee_source": "system_standard_estimate_confirmed",
+                "fee_policy_version": MANUAL_FEE_POLICY_VERSION,
                 "cash_delta_cny": cash_delta,
                 "cash_balance_cny": new_cash,
                 "closed_episode_id": closed_episode_id,
                 "post_exit_review_id": review_id,
                 "automatic_order": False,
                 "gate_exception": gate_exception,
-                "result_boundary": "这是人工录入的券商成交回报，不是系统订单。",
+                "result_boundary": (
+                    "这是人工确认的券商成交回报；费用由系统按版本化口径估算，"
+                    "最终以券商交割单逐笔对账为准，不是系统订单。"
+                ),
             }
+
+    def fee_quote(
+        self,
+        *,
+        pretrade_check_id: UUID,
+        execution_price: Decimal,
+    ) -> dict[str, Any]:
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            check = connection.execute(
+                "select * from manual_pretrade_check where id=%s",
+                (pretrade_check_id,),
+            ).fetchone()
+            if check is None or check["account_id"] != ACCOUNT_ID:
+                raise ManualTradingError("预交易门禁记录不存在")
+            if not bool(check["allowed"]):
+                raise ManualTradingError("预交易门禁未通过，不能计算成交费用")
+            return _manual_fee_quote(
+                side=str(check["side"]),
+                shares=int(check["requested_share_quantity"]),
+                execution_price=execution_price,
+            )
 
     def _allocate_sale_and_review(
         self,

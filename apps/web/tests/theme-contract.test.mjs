@@ -367,9 +367,14 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(quantCommandCenter, /manual-account-modal/);
   assert.match(quantCommandCenter, /manual-fill-core-grid/);
   assert.match(quantCommandCenter, /manual-fill-fee-grid/);
+  assert.match(quantCommandCenter, /manual-fee-summary/);
   assert.match(quantCommandCenter, /manual-fill-actions/);
-  assert.match(quantCommandCenter, /以券商成交回报或交割单为准/);
+  assert.match(quantCommandCenter, /系统自动费用 · 由你确认/);
+  assert.match(quantCommandCenter, /fee-quote/);
+  assert.match(quantCommandCenter, /fee_quote_fingerprint/);
+  assert.match(quantCommandCenter, /确认费用并录入成交回报/);
   assert.match(styles, /\.manual-fill-fee-grid/);
+  assert.match(styles, /\.manual-fee-summary/);
   assert.match(styles, /grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(quantCommandCenter, /人工实操就绪核检/);
   assert.match(quantCommandCenter, /静态证据就绪/);

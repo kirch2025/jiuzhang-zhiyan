@@ -235,6 +235,8 @@ from .schemas import (
     ManualPostExitReviewListState,
     ManualPretradeCheckRequest,
     ManualPretradeCheckState,
+    ManualTradeFeeQuoteRequest,
+    ManualTradeFeeQuoteState,
     ManualTradeFillListState,
     ManualTradeFillRequest,
     ManualTradeFillState,
@@ -3974,6 +3976,31 @@ def manual_trading_precheck(
 
 
 @app.post(
+    "/api/v1/trading/manual-account/fee-quote",
+    response_model=ManualTradeFeeQuoteState,
+)
+def quote_manual_broker_fill_fees(
+    payload: ManualTradeFeeQuoteRequest,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> ManualTradeFeeQuoteState:
+    try:
+        result = ManualTradingService(store=store).fee_quote(
+            pretrade_check_id=payload.pretrade_check_id,
+            execution_price=payload.execution_price,
+        )
+    except (
+        ManualTradingError,
+        DatabaseUnavailableError,
+        MigrationError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    return ManualTradeFeeQuoteState.model_validate(result)
+
+
+@app.post(
     "/api/v1/trading/manual-account/fills",
     response_model=ManualTradeFillState,
 )
@@ -3989,9 +4016,8 @@ def record_manual_broker_fill(
             pretrade_check_id=payload.pretrade_check_id,
             executed_at=payload.executed_at,
             execution_price=payload.execution_price,
-            commission_cny=payload.commission_cny,
-            stamp_duty_cny=payload.stamp_duty_cny,
-            other_fee_cny=payload.other_fee_cny,
+            fee_quote_fingerprint=payload.fee_quote_fingerprint,
+            fee_quote_confirmed=payload.fee_quote_confirmed,
             broker_reference=payload.broker_reference,
             gate_exception_reason=payload.gate_exception_reason,
         )
