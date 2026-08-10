@@ -600,16 +600,27 @@ export function ManualTradeWorkbench({
         </div>
       )}
       {precheck?.allowed && (
-        <div className="manual-fill-form">
-          <strong>录入券商已成交回报</strong>
-          <label>成交时间<input onChange={(event) => setExecutedAt(event.target.value)} type="datetime-local" value={executedAt} /></label>
-          <label>成交价<input min="0.01" onChange={(event) => setExecutionPrice(event.target.value)} step="0.01" type="number" value={executionPrice} /></label>
-          <label>佣金<input min="0" onChange={(event) => setCommission(event.target.value)} step="0.01" type="number" value={commission} /></label>
-          <label>印花税<input min="0" onChange={(event) => setStampDuty(event.target.value)} step="0.01" type="number" value={stampDuty} /></label>
-          <label>其他费用<input min="0" onChange={(event) => setOtherFee(event.target.value)} step="0.01" type="number" value={otherFee} /></label>
+        <div aria-label="券商成交回报录入" className="manual-fill-form">
+          <header className="manual-fill-heading">
+            <strong>录入券商已成交回报</strong>
+            <em>以下字段必须与券商真实成交记录一致</em>
+          </header>
+          <div className="manual-fill-core-grid">
+            <label>成交时间<input onChange={(event) => setExecutedAt(event.target.value)} type="datetime-local" value={executedAt} /></label>
+            <label>成交价<input min="0.01" onChange={(event) => setExecutionPrice(event.target.value)} step="0.01" type="number" value={executionPrice} /></label>
+          </div>
+          <div className="manual-fill-section-title">
+            <strong>实际交易费用</strong>
+            <em>以券商成交回报或交割单为准，不使用系统估算值</em>
+          </div>
+          <div className="manual-fill-fee-grid">
+            <label>佣金<input min="0" onChange={(event) => setCommission(event.target.value)} step="0.01" type="number" value={commission} /></label>
+            <label>印花税<input min="0" onChange={(event) => setStampDuty(event.target.value)} step="0.01" type="number" value={stampDuty} /></label>
+            <label>其他费用<input min="0" onChange={(event) => setOtherFee(event.target.value)} step="0.01" type="number" value={otherFee} /></label>
+          </div>
           {precheck.acknowledgement_required && (
             <label className="manual-gate-acknowledgement">
-              人工确认理由
+              人工确认理由（必填）
               <input
                 maxLength={500}
                 onChange={(event) => setGateExceptionReason(event.target.value)}
@@ -619,12 +630,17 @@ export function ManualTradeWorkbench({
               />
             </label>
           )}
-          <button
-            disabled={busy || (precheck.acknowledgement_required && !gateExceptionReason.trim())}
-            onClick={() => void recordFill()}
-            type="button"
-          >确认录入已成交回报</button>
-          <em>门禁5分钟有效；本按钮不会向券商发送订单。</em>
+          <footer className="manual-fill-actions">
+            <div>
+              <strong>提交边界</strong>
+              <em>门禁5分钟有效；仅登记已成交回报，不会向券商发送订单。</em>
+            </div>
+            <button
+              disabled={busy || (precheck.acknowledgement_required && !gateExceptionReason.trim())}
+              onClick={() => void recordFill()}
+              type="button"
+            >确认录入已成交回报</button>
+          </footer>
         </div>
       )}
     </details>

@@ -7785,11 +7785,77 @@ h1 {
   color: var(--cyan);
 }
 
-.manual-fill-form > strong,
-.manual-fill-form > em {
+.manual-fill-heading,
+.manual-fill-section-title,
+.manual-fill-core-grid,
+.manual-fill-fee-grid,
+.manual-fill-actions {
   grid-column: 1 / -1;
+}
+
+.manual-fill-heading,
+.manual-fill-section-title {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.manual-fill-heading strong,
+.manual-fill-section-title strong {
   color: var(--text-strong);
   font-size: 9px;
+}
+
+.manual-fill-heading em,
+.manual-fill-section-title em,
+.manual-fill-actions em {
+  color: var(--faint);
+  font-size: 8px;
+  font-style: normal;
+}
+
+.manual-fill-core-grid,
+.manual-fill-fee-grid {
+  display: grid;
+  gap: 7px;
+}
+
+.manual-fill-core-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.manual-fill-fee-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.manual-fill-section-title {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.manual-fill-actions {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(210px, 0.48fr);
+  align-items: end;
+  gap: 12px;
+}
+
+.manual-fill-actions > div {
+  display: grid;
+  gap: 4px;
+}
+
+.manual-fill-actions > div strong {
+  color: var(--muted);
+  font-size: 8px;
+}
+
+.manual-fill-actions button {
+  width: 100%;
 }
 
 .manual-check-reasons {
@@ -8210,6 +8276,11 @@ h1 {
 .manual-account-modal .manual-cash-workbench form {
   padding: 14px 16px;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.manual-account-modal .manual-fill-core-grid,
+.manual-account-modal .manual-fill-fee-grid {
   gap: 12px;
 }
 
@@ -8691,6 +8762,19 @@ h1 {
     grid-template-columns: 1fr;
   }
 
+  .manual-fill-core-grid,
+  .manual-fill-fee-grid,
+  .manual-fill-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .manual-fill-heading,
+  .manual-fill-section-title {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+
   .manual-settings-kpis,
   .manual-settings-tabs {
     grid-template-columns: 1fr;
@@ -8708,12 +8792,6 @@ h1 {
   .manual-settings-kpis article:last-child {
     border-bottom: 0;
   }
-}
-
-.manual-fill-form > em {
-  color: var(--faint);
-  font-size: 8px;
-  font-style: normal;
 }
 
 .quant-strategy-card > footer,
