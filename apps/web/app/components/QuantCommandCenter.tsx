@@ -9,6 +9,10 @@ import {
 } from "react";
 
 import { authFetch } from "./ApplicationAuthGate";
+import {
+  formatApiErrorPayload,
+  normalizeAshareTsCode,
+} from "../lib/apiContract.mjs";
 import type { MarketRegimeState } from "./MarketRegimeCenter";
 import type { MarketTreemapSelection } from "./MarketTreemap";
 
@@ -455,6 +459,13 @@ export function ManualTradeWorkbench({
 
   const runPrecheck = async (event: FormEvent) => {
     event.preventDefault();
+    const normalizedTsCode = normalizeAshareTsCode(tsCode);
+    setTsCode(normalizedTsCode);
+    if (!/^\d{6}\.(SH|SZ)$/.test(normalizedTsCode)) {
+      setPrecheck(undefined);
+      setMessage("证券代码格式不正确，请输入6位沪深A股代码，例如 001289 或 001289.SZ");
+      return;
+    }
     setBusy(true);
     setMessage("");
     setPrecheck(undefined);
@@ -463,15 +474,18 @@ export function ManualTradeWorkbench({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          ts_code: tsCode.trim().toUpperCase(),
+          ts_code: normalizedTsCode,
           side,
           trade_date: localDateInput(),
           share_quantity: Number(shares),
           reference_price: referencePrice,
         }),
       });
-      const result = (await response.json()) as ManualPrecheck & { detail?: string };
-      if (!response.ok) throw new Error(result.detail ?? "预交易门禁执行失败");
+      const payload: unknown = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(formatApiErrorPayload(payload, "预交易门禁执行失败"));
+      }
+      const result = payload as ManualPrecheck;
       setPrecheck(result);
       setExecutionPrice(referencePrice);
       setMessage(
@@ -506,11 +520,13 @@ export function ManualTradeWorkbench({
           gate_exception_reason: gateExceptionReason.trim() || null,
         }),
       });
-      const result = (await response.json()) as {
-        detail?: string;
+      const payload: unknown = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(formatApiErrorPayload(payload, "成交回报录入失败"));
+      }
+      const result = payload as {
         closed_episode_id?: string | null;
       };
-      if (!response.ok) throw new Error(result.detail ?? "成交回报录入失败");
       setMessage(
         result.closed_episode_id
           ? "卖出已入账，持仓闭合并已自动生成卖后复盘。"
@@ -535,8 +551,10 @@ export function ManualTradeWorkbench({
           证券代码
           <input
             aria-label="证券代码"
+            autoComplete="off"
             onChange={(event) => setTsCode(event.target.value)}
-            placeholder="例如 002384.SZ"
+            onBlur={() => setTsCode(normalizeAshareTsCode(tsCode))}
+            placeholder="例如 001289 或 001289.SZ"
             required
             value={tsCode}
           />
@@ -558,7 +576,7 @@ export function ManualTradeWorkbench({
         </label>
         <button disabled={busy} type="submit">执行预交易门禁</button>
       </form>
-      {message && <div className="manual-trade-message" data-state={precheck?.allowed ? "ready" : "warning"}>{message}</div>}
+      {message && <div className="manual-trade-message" data-state={precheck?.allowed ? "ready" : "warning"} role="status">{message}</div>}
       {!!precheck?.hard_block_reasons.length && (
         <ul className="manual-check-reasons" data-state="blocked">
           {precheck.hard_block_reasons.map((reason) => <li key={reason}>{reason}</li>)}
@@ -647,8 +665,11 @@ export function ManualCashFlowWorkbench({
           note: note.trim() || null,
         }),
       });
-      const result = (await response.json()) as { detail?: string; cash_balance_after_cny?: string };
-      if (!response.ok) throw new Error(result.detail ?? "资金流水登记失败");
+      const payload: unknown = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(formatApiErrorPayload(payload, "资金流水登记失败"));
+      }
+      const result = payload as { cash_balance_after_cny?: string };
       setMessage(`${flowType === "DEPOSIT" ? "充值" : "取现"}已登记，可用现金 ${money(result.cash_balance_after_cny)}。`);
       setAmountCny("");
       setReference("");
