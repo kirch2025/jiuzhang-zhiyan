@@ -540,16 +540,16 @@ HARNESS验收必须满足：
 它不另建一套启停逻辑。
 
 ```powershell
-start2026 start
-start2026 stop
-start2026 restart
-start2026 status
-start2026 health
-start2026 files
-start2026 logs 80
-start2026 doctor
-start2026 check
-start2026 open
+.\start2026.cmd start
+.\start2026.cmd stop
+.\start2026.cmd restart
+.\start2026.cmd status
+.\start2026.cmd health
+.\start2026.cmd files
+.\start2026.cmd logs 80
+.\start2026.cmd doctor
+.\start2026.cmd check
+.\start2026.cmd open
 ```
 
 - 双击 `start2026.cmd` 进入中文菜单；菜单停止和重启需要
@@ -563,7 +563,13 @@ start2026 open
 - `check` 执行HARNESS静态质量门禁；`open` 只在Web健康时打开
   `http://localhost:3000`。
 - CMD层会检查PowerShell和控制脚本是否存在，完整传递子进程
-  退出码；交互启动失败时保留窗口，便于阅读错误。
+  退出码；交互启动失败时保留窗口，便于阅读错误；退出前恢复调用者原代码页。
+- CMD层只接受操作和可选日志行数两个参数，拒绝静默吞掉多余参数；支持
+  `up/down/ps/tail/diag` 分别映射到 `start/stop/status/logs/doctor`。
+- `status` 默认输出四个受管服务的一屏摘要和实际健康延迟；原始PID、心跳、
+  最近退出证据与日志文件详情集中在 `files`，避免同一状态重复展示三遍。
+- `start`、`restart` 成功后必须显示总耗时、访问地址、状态检查和日志入口；
+  `stop` 成功后必须复核四个受管服务均已停止。
 
 - 禁止在自动执行器中直接调用不会自行退出的 `npm run dev` 或 `uvicorn`。
 - 服务进程必须脱离调用器的stdin、stdout和stderr；日志直接写入 `var/logs`。

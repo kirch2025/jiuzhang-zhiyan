@@ -67,11 +67,11 @@
 1. 在项目目录双击 **`start2026.cmd`**，或在PowerShell中执行：
 
    ```powershell
-   start2026 start
-   start2026 status
-   start2026 health
-   start2026 doctor
-   start2026 open
+   .\start2026.cmd start
+   .\start2026.cmd status
+   .\start2026.cmd health
+   .\start2026.cmd doctor
+   .\start2026.cmd open
    ```
 
 2. 健康检查通过后打开 **<http://localhost:3000>**。
@@ -445,13 +445,13 @@
 1. 先检查服务：
 
    ```powershell
-   start2026 status
-   start2026 health
-   start2026 logs 80
+   .\start2026.cmd status
+   .\start2026.cmd health
+   .\start2026.cmd logs 80
    ```
 
    如怀疑Python、Node.js、Vinext、加密引导配置或UTF-8环境，执行
-   `start2026 doctor`；需要执行静态工程门禁时执行 `start2026 check`。
+   `.\start2026.cmd doctor`；需要执行静态工程门禁时执行 `.\start2026.cmd check`。
 
 2. 页面无法打开时，确认访问 `http://localhost:3000`，且只有一套受管前后端。
 3. 日期不一致时，到数据治理区分日线、每日指标、因子、行业和策略水位。

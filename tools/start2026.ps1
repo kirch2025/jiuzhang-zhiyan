@@ -43,12 +43,83 @@ function Write-Section {
 }
 
 function Invoke-HarnessTask {
-    param([Parameter(Mandatory = $true)][string]$Task)
+    param(
+        [Parameter(Mandatory = $true)][string]$Task,
+        [switch]$CaptureOutput
+    )
 
-    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $Harness $Task
+    if ($CaptureOutput) {
+        $output = @(& powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $Harness $Task 2>&1)
+    }
+    else {
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $Harness $Task
+    }
     if ($LASTEXITCODE -ne 0) {
+        if ($CaptureOutput -and $output.Count -gt 0) {
+            $output | ForEach-Object { Write-Host ([string]$_) }
+        }
         throw "HARNESS 任务 $Task 执行失败，退出码：$LASTEXITCODE"
     }
+    if ($CaptureOutput) {
+        return $output
+    }
+}
+
+function Get-HarnessServiceStatus {
+    $output = @(Invoke-HarnessTask -Task "dev-status" -CaptureOutput)
+    $payload = ($output | ForEach-Object { [string]$_ }) -join [Environment]::NewLine
+    try {
+        $parsed = $payload | ConvertFrom-Json
+        return @($parsed | ForEach-Object { $_ })
+    }
+    catch {
+        if ($payload) {
+            Write-Host $payload
+        }
+        throw "HARNESS 状态结果无法解析：$($_.Exception.Message)"
+    }
+}
+
+function Get-ServiceDisplayName {
+    param([Parameter(Mandatory = $true)][string]$Service)
+
+    switch ($Service) {
+        "api" { return "后端 API" }
+        "worker" { return "同步 Worker" }
+        "web" { return "前端 Web" }
+        "web-watchdog" { return "Web 有限自愈" }
+        default { return $Service }
+    }
+}
+
+function Show-ServiceSummary {
+    Write-Section "服务运行总览"
+    $statuses = @(Get-HarnessServiceStatus)
+    foreach ($status in $statuses) {
+        $name = Get-ServiceDisplayName -Service ([string]$status.service)
+        $port = if ($null -eq $status.port) { "无端口" } else { "端口 $($status.port)" }
+        if ($status.healthy) {
+            Write-Host ("[正常] {0} · PID {1} · {2}" -f $name, $status.managed_pid, $port) -ForegroundColor Green
+        }
+        elseif ($status.process_alive) {
+            Write-Host ("[异常] {0} · PID {1} · {2} · 进程存在但健康门禁未通过" -f $name, $status.managed_pid, $port) -ForegroundColor Red
+        }
+        else {
+            Write-Host ("[停止] {0} · {1}" -f $name, $port) -ForegroundColor Yellow
+        }
+    }
+
+    return $statuses
+}
+
+function Show-NextSteps {
+    param([int]$ElapsedMilliseconds)
+
+    Write-Host ""
+    Write-Host ("服务已就绪 · 用时 {0:N1} 秒" -f ($ElapsedMilliseconds / 1000)) -ForegroundColor Green
+    Write-Host "访问地址：http://localhost:3000" -ForegroundColor Cyan
+    Write-Host "状态检查：start2026.cmd status" -ForegroundColor DarkGray
+    Write-Host "故障日志：start2026.cmd logs 80" -ForegroundColor DarkGray
 }
 
 function Test-Endpoint {
@@ -86,6 +157,14 @@ function Test-Endpoint {
 function Get-WorkerHealth {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
+        $runFile = Join-Path $RunRoot "worker.json"
+        if (-not (Test-Path -LiteralPath $runFile)) {
+            throw "受管进程未启动"
+        }
+        $metadata = Get-Content -LiteralPath $runFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not (Get-ProcessAlive -ProcessId $metadata.pid)) {
+            throw "受管进程不存在"
+        }
         if (-not (Test-Path -LiteralPath $HeartbeatPath)) {
             throw "心跳文件尚未生成"
         }
@@ -120,6 +199,14 @@ function Get-WorkerHealth {
 function Get-WebWatchdogHealth {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     try {
+        $runFile = Join-Path $RunRoot "web-watchdog.json"
+        if (-not (Test-Path -LiteralPath $runFile)) {
+            throw "受管进程未启动"
+        }
+        $metadata = Get-Content -LiteralPath $runFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not (Get-ProcessAlive -ProcessId $metadata.pid)) {
+            throw "受管进程不存在"
+        }
         if (-not (Test-Path -LiteralPath $WebWatchdogHeartbeatPath)) {
             throw "守护心跳文件尚未生成"
         }
@@ -312,40 +399,47 @@ function Show-Logs {
 }
 
 function Show-Status {
-    Write-Section "HARNESS 服务状态"
-    Invoke-HarnessTask -Task "dev-status"
+    $statuses = @(Show-ServiceSummary)
     $healthy = Show-Health
-    Show-FileStatus
-    if (-not $healthy) {
+    Write-Host ""
+    Write-Host "详细 PID、心跳和日志文件：start2026.cmd files" -ForegroundColor DarkGray
+    Write-Host "最近日志：start2026.cmd logs 80" -ForegroundColor DarkGray
+    if (-not $healthy -or @($statuses | Where-Object { -not $_.healthy }).Count -gt 0) {
         throw "至少一个受管服务不健康"
     }
 }
 
 function Start-Services {
     Write-Section "启动九章智研服务"
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-HarnessTask -Task "dev-start"
     if (-not (Show-Health)) {
         throw "启动后健康检查未全部通过"
     }
-    Write-Host ""
-    Write-Host "访问地址：http://localhost:3000" -ForegroundColor Cyan
+    $watch.Stop()
+    Show-NextSteps -ElapsedMilliseconds ([int]$watch.ElapsedMilliseconds)
 }
 
 function Stop-Services {
     Write-Section "停止九章智研服务"
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-HarnessTask -Task "dev-stop"
-    Show-FileStatus
+    $watch.Stop()
+    [void](Show-ServiceSummary)
+    Write-Host ""
+    Write-Host ("服务已停止 · 用时 {0:N1} 秒" -f ($watch.ElapsedMilliseconds / 1000)) -ForegroundColor Green
 }
 
 function Restart-Services {
     Write-Section "重启九章智研服务"
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-HarnessTask -Task "dev-stop"
     Invoke-HarnessTask -Task "dev-start"
     if (-not (Show-Health)) {
         throw "重启后健康检查未全部通过"
     }
-    Write-Host ""
-    Write-Host "访问地址：http://localhost:3000" -ForegroundColor Cyan
+    $watch.Stop()
+    Show-NextSteps -ElapsedMilliseconds ([int]$watch.ElapsedMilliseconds)
 }
 
 function Show-Doctor {
@@ -420,16 +514,18 @@ function Show-Help {
     Write-Section "start2026 使用说明"
     Write-Host "双击 start2026.cmd 可进入中文菜单。"
     Write-Host "也可以在命令行直接执行："
-    Write-Host "  start2026 start       启动前后端"
-    Write-Host "  start2026 stop        停止前后端"
-    Write-Host "  start2026 restart     重启前后端"
-    Write-Host "  start2026 status      查看完整运行状态"
-    Write-Host "  start2026 health      检查 API、Worker 和 Web 健康状态"
-    Write-Host "  start2026 files       查看三类服务 PID、心跳与日志状态"
-    Write-Host "  start2026 logs 80     每个服务日志显示最后 80 行"
-    Write-Host "  start2026 doctor      只读检查运行环境和必需文件"
-    Write-Host "  start2026 check       执行 lint、类型检查、ruff 和 mypy"
-    Write-Host "  start2026 open        在默认浏览器打开系统"
+    Write-Host "  .\start2026.cmd start       启动 API、Worker、Web 和有限自愈守护"
+    Write-Host "  .\start2026.cmd stop        停止全部受管服务"
+    Write-Host "  .\start2026.cmd restart     重启全部受管服务"
+    Write-Host "  .\start2026.cmd status      查看一屏运行总览与健康延迟"
+    Write-Host "  .\start2026.cmd health      检查四个受管服务的健康状态"
+    Write-Host "  .\start2026.cmd files       查看详细 PID、心跳与日志文件"
+    Write-Host "  .\start2026.cmd logs 80     每个服务日志显示最后 80 行"
+    Write-Host "  .\start2026.cmd doctor      只读检查运行环境和必需文件"
+    Write-Host "  .\start2026.cmd check       执行 lint、类型检查、ruff 和 mypy"
+    Write-Host "  .\start2026.cmd open        在默认浏览器打开系统"
+    Write-Host ""
+    Write-Host "便捷别名：up=start、down=stop、ps=status、tail=logs、diag=doctor。" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "命令模式返回可用的进程退出码；任一受管服务不健康时 health/status 返回失败。" -ForegroundColor DarkGray
 }
