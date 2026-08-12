@@ -14,6 +14,7 @@ from .backtest_center_service import BacktestCenterService
 from .config_store import EncryptedBootstrapStore
 from .database import open_database
 from .migrations import apply_migrations
+from .screener_service import ScreenerService
 
 ACCOUNT_CODE = "manual-20260810"
 ACCOUNT_ID = uuid5(NAMESPACE_URL, f"jiuzhang://manual-account/{ACCOUNT_CODE}")
@@ -127,7 +128,7 @@ class ManualTradingService:
         configuration = {
             "account_purpose": "human_directed_manual_execution_research",
             "account_role": "primary_performance_account",
-            "configuration_version": "manual-account-v1.1-advisory-risk",
+            "configuration_version": "manual-account-v1.2-continuous-observation",
             "initialization_date": "2026-08-08",
             "start_trade_date": str(START_TRADE_DATE),
             "initial_capital_cny": str(INITIAL_CAPITAL),
@@ -146,7 +147,9 @@ class ManualTradingService:
             "pretrade_check_ttl_seconds": PRECHECK_TTL_SECONDS,
             "recommended_observation_windows": ["09:40-10:30", "13:30-14:30"],
             "operating_window_is_hard_gate": False,
-            "review_checkpoints_trade_days": [5, 10, 20],
+            "review_checkpoints_trade_days": [1, 3, 5, 10],
+            "day_20_role": "research_comparison_only",
+            "profitability_required_for_manual_release": False,
             "post_exit_review": "automatic_on_full_exit",
             "benchmark": "internal_equal_weight_plus_security_industry_when_available",
             "evidence_boundary": (
@@ -336,7 +339,22 @@ class ManualTradingService:
                        p.remaining_cost,
                        mark.trade_date as mark_trade_date, mark.close as mark_price,
                        case when mark.close is null then null
-                            else p.shares * mark.close end as market_value
+                            else p.shares * mark.close end as market_value,
+                       case when p.shares=0 then null
+                            else p.remaining_cost/p.shares end as average_cost,
+                       case when mark.close is null then null
+                            else p.shares*mark.close-p.remaining_cost end
+                            as unrealized_pnl,
+                       case when mark.close is null or p.remaining_cost=0 then null
+                            else (p.shares*mark.close-p.remaining_cost)/p.remaining_cost end
+                            as unrealized_return,
+                       coalesce(path.observed_trade_days, 0) as observed_trade_days,
+                       case when path.maximum_high is null or p.remaining_cost=0 then null
+                            else path.maximum_high/(p.remaining_cost/p.shares)-1 end
+                            as maximum_favorable_excursion,
+                       case when path.minimum_low is null or p.remaining_cost=0 then null
+                            else path.minimum_low/(p.remaining_cost/p.shares)-1 end
+                            as maximum_adverse_excursion
                 from open_position p
                 join security_master m on m.ts_code=p.ts_code
                 left join lateral (
@@ -345,6 +363,15 @@ class ManualTradingService:
                     where d.ts_code=p.ts_code and d.quality_status='valid'
                     order by d.trade_date desc limit 1
                 ) mark on true
+                left join lateral (
+                    select count(*)::integer as observed_trade_days,
+                           max(d.high) as maximum_high,
+                           min(d.low) as minimum_low
+                    from daily_bar d
+                    where d.ts_code=p.ts_code
+                      and d.quality_status='valid'
+                      and d.trade_date>=p.acquired_trade_date
+                ) path on true
                 order by p.ts_code
                 """,
                 (ACCOUNT_ID,),
@@ -581,6 +608,19 @@ class ManualTradingService:
                 "position_events": position_events,
                 "position_event_state": position_event_state,
                 "operational_readiness": operational_readiness,
+                "performance_policy": {
+                    "release_stage": "live_observation",
+                    "profitability_required_for_manual_release": False,
+                    "monitoring_mode": "continuous_mark_to_market",
+                    "stage_checkpoints_trade_days": [1, 3, 5, 10],
+                    "day_20_role": "research_comparison_only",
+                    "final_review_trigger": "full_exit",
+                    "automatic_order_allowed": False,
+                    "conclusion": (
+                        "人工实操不等待20日，也不以收益为正作为放行条件；"
+                        "持仓按每个权威交易日持续记录，卖清后形成最终复盘。"
+                    ),
+                },
                 "initial_position_budget_cny": _money(INITIAL_CAPITAL * TOTAL_POSITION_LIMIT),
                 "single_position_budget_cny": _money(INITIAL_CAPITAL * SINGLE_POSITION_LIMIT),
                 **dict(counts),
@@ -894,6 +934,8 @@ class ManualTradingService:
         shares: int,
         reference_price: Decimal,
         quote_snapshot: dict[str, Any],
+        research_template_code: str | None = None,
+        research_observation_run_id: UUID | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(SHANGHAI_TZ)
         hard_blocks: list[str] = []
@@ -929,6 +971,17 @@ class ManualTradingService:
             ).fetchone()
             if security is None:
                 hard_blocks.append("证券主数据不存在")
+            research_signal_snapshot = self._research_signal_snapshot(
+                connection=connection,
+                ts_code=ts_code,
+                trade_date_value=trade_date_value,
+                research_template_code=research_template_code,
+                research_observation_run_id=research_observation_run_id,
+            )
+            if research_signal_snapshot:
+                warnings.append(
+                    "该证券来自行业龙头Top6观察池；研究血缘已冻结，仍需人工决定是否成交"
+                )
             tradeability = connection.execute(
                 """
                 select s.*, r.engine_version
@@ -1060,6 +1113,25 @@ class ManualTradingService:
                 "manual_limit_only": True,
                 "automatic_order_allowed": False,
             }
+            regime_date = (
+                rating_snapshot.get("factor_date") if rating_snapshot else None
+            )
+            if regime_date is None:
+                regime_row = connection.execute(
+                    """
+                    select max(trade_date) as trade_date
+                    from daily_factor_snapshot
+                    where trade_date<%s and quality_status='valid'
+                    """,
+                    (trade_date_value,),
+                ).fetchone()
+                regime_date = regime_row["trade_date"] if regime_row else None
+            market_regime = (
+                ScreenerService._market_regime(connection, regime_date)
+                if regime_date is not None
+                else {"status": "unavailable", "affects_ranking": False}
+            )
+            account_rules["market_regime_snapshot"] = market_regime
             connection.execute(
                 """
                 insert into manual_pretrade_check(
@@ -1067,11 +1139,13 @@ class ManualTradingService:
                     requested_share_quantity, reference_price, allowed, reasons,
                     warnings, hard_block_reasons, acknowledgement_required,
                     account_rule_snapshot, tradeability_snapshot, quote_snapshot,
-                    quant_rating_snapshot,
+                    quant_rating_snapshot, research_template_code,
+                    research_observation_run_id, research_signal_snapshot,
                     expires_at, created_by
                 ) values (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s
                 )
                 """,
                 (
@@ -1091,6 +1165,9 @@ class ManualTradingService:
                     Jsonb(_json_safe(dict(tradeability) if tradeability else {})),
                     Jsonb(_json_safe(quote_snapshot)),
                     Jsonb(_json_safe(rating_snapshot or {})),
+                    research_template_code,
+                    research_observation_run_id,
+                    Jsonb(_json_safe(research_signal_snapshot)),
                     now + timedelta(seconds=PRECHECK_TTL_SECONDS),
                     actor,
                 ),
@@ -1116,8 +1193,67 @@ class ManualTradingService:
                 "quant_rating_signal_available_date": (
                     rating_snapshot["signal_available_date"] if rating_snapshot else None
                 ),
+                "market_regime": market_regime,
+                "research_template_code": research_template_code,
+                "research_observation_run_id": research_observation_run_id,
+                "research_signal_snapshot": research_signal_snapshot,
                 "result_boundary": "门禁结果只用于人工决策，不会创建、路由或提交订单。",
             }
+
+    @staticmethod
+    def _research_signal_snapshot(
+        *,
+        connection: Any,
+        ts_code: str,
+        trade_date_value: date,
+        research_template_code: str | None,
+        research_observation_run_id: UUID | None,
+    ) -> dict[str, Any]:
+        if research_template_code is None and research_observation_run_id is None:
+            return {}
+        if research_template_code != "industry_leader":
+            raise ManualTradingError("当前仅支持行业龙头观察池的人工绩效血缘")
+        if research_observation_run_id is None:
+            raise ManualTradingError("行业龙头人工核验缺少观察批次")
+        row = connection.execute(
+            """
+            select run.id, run.observation_version, run.as_of_date,
+                   run.signal_available_date, run.summary,
+                   result.industry_l1_code, result.industry_l1_name,
+                   result.industry_rank, result.composite_score,
+                   result.scale_percentile, result.profitability_percentile,
+                   result.liquidity_percentile
+            from industry_leader_observation_run run
+            join industry_leader_observation_result result
+              on result.run_id=run.id
+            where run.id=%s and run.status='succeeded'
+              and run.readiness_status='research_only'
+              and run.signal_available_date<=%s
+              and result.ts_code=%s
+              and result.selected_for_observation=true
+            """,
+            (research_observation_run_id, trade_date_value, ts_code),
+        ).fetchone()
+        if row is None:
+            raise ManualTradingError("证券不属于该时点可用的行业龙头Top6观察池")
+        selected_per_industry = int((row.get("summary") or {}).get("selected_per_industry") or 0)
+        if selected_per_industry != 6 or int(row["industry_rank"]) > 6:
+            raise ManualTradingError("观察批次不是已确认的行业Top6口径")
+        return {
+            "template_code": "industry_leader",
+            "observation_run_id": str(row["id"]),
+            "observation_version": row["observation_version"],
+            "as_of_date": row["as_of_date"],
+            "signal_available_date": row["signal_available_date"],
+            "industry_l1_code": row["industry_l1_code"],
+            "industry_l1_name": row["industry_l1_name"],
+            "industry_rank": row["industry_rank"],
+            "composite_score": row["composite_score"],
+            "scale_percentile": row["scale_percentile"],
+            "profitability_percentile": row["profitability_percentile"],
+            "liquidity_percentile": row["liquidity_percentile"],
+            "automatic_order": False,
+        }
 
     @staticmethod
     def _security_rating_snapshot(
@@ -1270,11 +1406,12 @@ class ManualTradingService:
                     broker_reference, gate_exception, gate_exception_reason,
                     fee_calculation_source, fee_policy_snapshot,
                     fee_quote_fingerprint, fee_confirmed_by, fee_confirmed_at,
-                    created_by
+                    research_template_code, research_observation_run_id,
+                    research_signal_snapshot, created_by
                 ) values (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, clock_timestamp(), %s
+                    %s, clock_timestamp(), %s, %s, %s, %s
                 )
                 """,
                 (
@@ -1299,6 +1436,9 @@ class ManualTradingService:
                     Jsonb(fee_quote["policy_snapshot"]),
                     fee_quote["quote_fingerprint"],
                     actor,
+                    check.get("research_template_code"),
+                    check.get("research_observation_run_id"),
+                    Jsonb(_json_safe(check.get("research_signal_snapshot") or {})),
                     actor,
                 ),
             )
@@ -1372,6 +1512,8 @@ class ManualTradingService:
                 "post_exit_review_id": review_id,
                 "automatic_order": False,
                 "gate_exception": gate_exception,
+                "research_template_code": check.get("research_template_code"),
+                "research_observation_run_id": check.get("research_observation_run_id"),
                 "result_boundary": (
                     "这是人工确认的券商成交回报；费用由系统按版本化口径估算，"
                     "最终以券商交割单逐笔对账为准，不是系统订单。"

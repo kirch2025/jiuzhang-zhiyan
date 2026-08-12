@@ -52,6 +52,10 @@ def test_mutating_routes_have_explicit_permission_boundaries() -> None:
     assert required_permission("/api/v1/audit/events", "GET") == "audit.read"
     assert required_permission("/api/v1/system/database", "PUT") == "system.configure"
     assert required_permission("/api/v1/system/automation/daily-sync", "PUT") == "automation.manage"
+    assert (
+        required_permission("/api/v1/system/automation/workflows", "POST")
+        == "automation.manage"
+    )
     assert required_permission("/api/v1/data/sync", "POST") == "data.manage"
     assert required_permission("/api/v1/ai/strategy-analysis", "POST") == "ai.execute"
     assert required_permission("/api/v1/models/forward-advancement", "POST") == "research.execute"

@@ -99,6 +99,60 @@ def test_tushare_security_master_includes_all_listing_statuses_and_deduplicates(
     assert rows[0]["ts_code"] == "000001.SZ"
 
 
+def test_tushare_company_profiles_split_exchanges_and_preserve_source_fields() -> None:
+    requested_exchanges: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = request.read().decode("utf-8")
+        for exchange in ("SSE", "SZSE", "BSE"):
+            if f'"exchange":"{exchange}"' in payload:
+                requested_exchanges.append(exchange)
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "fields": [
+                        "ts_code",
+                        "com_name",
+                        "chairman",
+                        "manager",
+                        "reg_capital",
+                        "setup_date",
+                        "province",
+                        "city",
+                        "website",
+                        "employees",
+                        "main_business",
+                    ],
+                    "items": [[
+                        "002760.SZ",
+                        "凤形股份有限公司",
+                        "周政华",
+                        "周政华",
+                        10798.8706,
+                        "19971229",
+                        "江西",
+                        "南昌市",
+                        "www.fengxing.com",
+                        807,
+                        "耐磨材料的研发、生产、销售和技术服务。",
+                    ]],
+                },
+            },
+        )
+
+    rows = TushareAdapter(
+        "test-token",
+        transport=httpx.MockTransport(handler),
+    ).fetch_company_profiles()
+
+    assert requested_exchanges == ["SSE", "SZSE", "BSE"]
+    assert len(rows) == 1
+    assert rows[0]["setup_date"] == "19971229"
+    assert rows[0]["employees"] == 807
+
+
 def test_tushare_corporate_action_adapters_map_and_filter_dates() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         payload = request.read().decode("utf-8")

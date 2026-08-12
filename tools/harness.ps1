@@ -17,6 +17,7 @@ param(
         "backfill-reference",
         "backfill-dividends",
         "sync-financials",
+        "backfill-financial-history",
         "complete-financials",
         "sync-industry-history",
         "industry-history-status",
@@ -25,6 +26,20 @@ param(
         "research-factors",
         "research-fundamentals",
         "fundamental-status",
+        "research-fundamental-candidates",
+        "fundamental-candidate-status",
+        "refresh-fundamental-candidates",
+        "fundamental-current-status",
+        "research-growth-breakout",
+        "growth-breakout-status",
+        "research-growth-patterns",
+        "growth-pattern-status",
+        "research-growth-conditions",
+        "growth-condition-status",
+        "research-growth-industry-balance",
+        "growth-industry-balance-status",
+        "research-growth-market-regimes",
+        "growth-market-regime-status",
         "linear-model",
         "turnover-control",
         "score-stability",
@@ -43,6 +58,12 @@ param(
         "backtest-short-baseline",
         "backtest-medium-baseline",
         "backtest-model-fair-comparison",
+        "backtest-model-portfolio-attribution",
+        "backtest-port-beta-r1",
+        "backtest-port-beta-diagnostic",
+        "backtest-port-beta-factor-attribution",
+        "backtest-lightgbm-ablation",
+        "backtest-port-beta-soft-adjustment",
         "backtest-model-stability",
         "backtest-model-stability-plan",
         "backtest-diagnose",
@@ -52,6 +73,9 @@ param(
         "backtest-turnover-diagnose",
         "backtest-turnover-exit-candidate",
         "model-research-check",
+        "model-horizon-stability",
+        "research-assets",
+        "industry-leader-observation",
         "research-advance",
         "tradeability",
         "dev-start",
@@ -219,6 +243,12 @@ switch ($Task) {
     "migrate" {
         Invoke-Checked $VenvPython @("-m", "app.sync_cli", "--migrate-only") $ApiRoot
     }
+    "research-assets" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.research_asset_governance_cli", "--limit", "120",
+            "--summary-only"
+        ) $ApiRoot
+    }
     "database-performance" {
         $PerformanceRoot = Join-Path $RepoRoot "var\performance"
         $Output = Join-Path $PerformanceRoot "postgresql-latest.json"
@@ -340,6 +370,16 @@ switch ($Task) {
         }
         Invoke-Checked $VenvPython $Arguments $ApiRoot
     }
+    "backfill-financial-history" {
+        if (-not $StartDate -or -not $EndDate) {
+            throw "backfill-financial-history requires -StartDate and -EndDate."
+        }
+        Invoke-Checked $VenvPython @(
+            "-m", "app.financial_sync_cli",
+            "--history-start-period", $StartDate.ToString("yyyy-MM-dd"),
+            "--history-end-period", $EndDate.ToString("yyyy-MM-dd")
+        ) $ApiRoot
+    }
     "complete-financials" {
         $Arguments = @(
             "-m", "app.financial_sync_cli",
@@ -401,6 +441,88 @@ switch ($Task) {
     "fundamental-status" {
         Invoke-Checked $VenvPython @(
             "-m", "app.fundamental_factor_research_cli", "--latest"
+        ) $ApiRoot
+    }
+    "research-fundamental-candidates" {
+        $Arguments = @("-m", "app.fundamental_factor_candidate_cli")
+        if ($RunId) {
+            $Arguments += @("--source-research-run-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
+    "fundamental-candidate-status" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.fundamental_factor_candidate_cli", "--latest"
+        ) $ApiRoot
+    }
+    "refresh-fundamental-candidates" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.fundamental_factor_current_cli"
+        ) $ApiRoot
+    }
+    "fundamental-current-status" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.fundamental_factor_current_cli", "--latest"
+        ) $ApiRoot
+    }
+    "research-growth-breakout" {
+        if (-not $StartDate -or -not $EndDate) {
+            throw "research-growth-breakout requires -StartDate and -EndDate."
+        }
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_research_cli",
+            "--start-date", $StartDate.ToString("yyyy-MM-dd"),
+            "--end-date", $EndDate.ToString("yyyy-MM-dd")
+        ) $ApiRoot
+    }
+    "growth-breakout-status" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_research_cli", "--latest"
+        ) $ApiRoot
+    }
+    "research-growth-patterns" {
+        if (-not $StartDate -or -not $EndDate) {
+            throw "research-growth-patterns requires -StartDate and -EndDate."
+        }
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_pattern_research_cli",
+            "--start-date", $StartDate.ToString("yyyy-MM-dd"),
+            "--end-date", $EndDate.ToString("yyyy-MM-dd")
+        ) $ApiRoot
+    }
+    "growth-pattern-status" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_pattern_research_cli", "--latest"
+        ) $ApiRoot
+    }
+    "research-growth-conditions" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_condition_research_cli"
+        ) $ApiRoot
+    }
+    "growth-condition-status" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_condition_research_cli", "--latest"
+        ) $ApiRoot
+    }
+    "research-growth-industry-balance" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_industry_balance_cli"
+        ) $ApiRoot
+    }
+    "growth-industry-balance-status" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_industry_balance_cli", "--latest"
+        ) $ApiRoot
+    }
+    "research-growth-market-regimes" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_market_regime_cli"
+        ) $ApiRoot
+    }
+    "growth-market-regime-status" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.growth_breakout_market_regime_cli", "--latest"
         ) $ApiRoot
     }
     "linear-model" {
@@ -522,6 +644,48 @@ switch ($Task) {
         }
         Invoke-Checked $VenvPython $Arguments $ApiRoot
     }
+    "backtest-model-portfolio-attribution" {
+        $Arguments = @("-m", "app.model_portfolio_attribution_cli")
+        if ($RunId) {
+            $Arguments += @("--batch-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
+    "backtest-port-beta-r1" {
+        $Arguments = @("-m", "app.portfolio_beta_candidate_cli")
+        if ($RunId) {
+            $Arguments += @("--batch-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
+    "backtest-port-beta-diagnostic" {
+        $Arguments = @("-m", "app.portfolio_beta_exposure_diagnostic_cli")
+        if ($RunId) {
+            $Arguments += @("--batch-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
+    "backtest-port-beta-factor-attribution" {
+        $Arguments = @("-m", "app.portfolio_beta_factor_attribution_cli")
+        if ($RunId) {
+            $Arguments += @("--diagnostic-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
+    "backtest-lightgbm-ablation" {
+        $Arguments = @("-m", "app.lightgbm_ablation_cli")
+        if ($RunId) {
+            $Arguments += @("--attribution-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
+    "backtest-port-beta-soft-adjustment" {
+        $Arguments = @("-m", "app.portfolio_beta_soft_adjustment_cli")
+        if ($RunId) {
+            $Arguments += @("--ablation-batch-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
     "backtest-model-stability" {
         Invoke-Checked $VenvPython @(
             "-m", "app.model_stability_cli"
@@ -567,6 +731,16 @@ switch ($Task) {
     "model-research-check" {
         Invoke-Checked $VenvPython @(
             "-m", "app.model_research_cli"
+        ) $ApiRoot
+    }
+    "model-horizon-stability" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.model_horizon_stability_cli"
+        ) $ApiRoot
+    }
+    "industry-leader-observation" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.industry_leader_observation_cli"
         ) $ApiRoot
     }
     "research-advance" {

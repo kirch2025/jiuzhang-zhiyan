@@ -69,6 +69,7 @@ from .cross_asset_service import (
     load_cross_asset_overview,
     load_macro_calendar_cockpit,
 )
+from .daily_workflow_service import DailyWorkflowError, DailyWorkflowService
 from .data_repository import DataRepository
 from .data_sources.base import DataSourceError
 from .data_sync import DataSyncError, FoundationSyncService
@@ -79,7 +80,10 @@ from .executable_portfolio_service import (
     ExecutablePortfolioError,
     ExecutablePortfolioService,
 )
-from .factor_diagnostics_service import build_factor_diagnostics
+from .factor_diagnostics_service import (
+    build_candidate_factor_diagnostics,
+    build_factor_diagnostics,
+)
 from .factor_research_service import FactorResearchService
 from .factor_service import FactorCalculationService
 from .forward_advancement_service import (
@@ -92,12 +96,19 @@ from .forward_stability_service import (
     ForwardStabilityService,
 )
 from .fundamental_factor_research_service import FundamentalFactorResearchService
+from .industry_leader_observation_service import (
+    IndustryLeaderObservationError,
+    IndustryLeaderObservationService,
+)
 from .intraday_market_scheduler import intraday_market_scheduler
 from .intraday_market_service import (
+    IntradayMarketError,
     build_intraday_market_payload,
     build_intraday_security_payload,
+    load_intraday_batch_verification,
     load_intraday_market_state,
     load_intraday_security_quote,
+    verify_all_intraday_security_snapshots,
 )
 from .linear_model_service import (
     LinearFactorModelService,
@@ -124,6 +135,10 @@ from .market_technical_breadth_service import (
     MarketTechnicalBreadthService,
 )
 from .migrations import MigrationError, apply_migrations
+from .model_horizon_stability_service import (
+    ModelHorizonStabilityError,
+    ModelHorizonStabilityService,
+)
 from .model_research_service import ModelResearchError, ModelResearchService
 from .portfolio_nav_service import (
     PortfolioNavConfig,
@@ -165,6 +180,8 @@ from .schemas import (
     CrossAssetOverviewState,
     DailyBackfillRequest,
     DailySeriesResponse,
+    DailyWorkflowCreated,
+    DailyWorkflowRequest,
     DatabaseConnectionInput,
     DatabaseConnectionState,
     DataBatchState,
@@ -211,6 +228,8 @@ from .schemas import (
     FoundationSyncRequest,
     FundamentalFactorResearchState,
     HealthResult,
+    IndustryLeaderObservationState,
+    IntradayBatchVerificationState,
     IntradayMarketState,
     IntradaySecuritySnapshot,
     IntradayTimeSeriesReadinessState,
@@ -248,6 +267,7 @@ from .schemas import (
     MarketIndexTickerState,
     MarketRegimeState,
     MarketTechnicalBreadthState,
+    ModelHorizonStabilityState,
     ModelResearchControlUpdate,
     ModelResearchOperationsState,
     ModelResearchRunCreated,
@@ -290,6 +310,7 @@ from .schemas import (
     ScreenerFinancialQualityState,
     SecurityAnalysisRequest,
     SecurityAnalysisState,
+    SecurityChipDistributionState,
     SecurityFinancialState,
     SecurityListResponse,
     SecurityResearchContext,
@@ -337,6 +358,7 @@ from .score_stability_service import (
 )
 from .screener_service import ScreenerError, ScreenerService
 from .security_ai_service import SecurityAiService
+from .security_chip_service import fetch_security_chip_state
 from .security_radar_service import load_security_research_radar
 from .security_technical_service import build_security_technical_position
 from .shareholder_structure_service import (
@@ -403,6 +425,8 @@ market_index_service = MarketIndexService()
 market_heatmap_service = MarketHeatmapService()
 backtest_center_service = BacktestCenterService()
 model_research_service = ModelResearchService()
+model_horizon_stability_service = ModelHorizonStabilityService()
+industry_leader_observation_service = IndustryLeaderObservationService()
 market_regime_service = MarketRegimeService()
 market_technical_breadth_service = MarketTechnicalBreadthService()
 
@@ -723,6 +747,40 @@ def system_task_control(
         ) from exc
 
 
+@app.post(
+    "/api/v1/system/automation/workflows",
+    response_model=DailyWorkflowCreated,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def start_daily_workflow(
+    payload: DailyWorkflowRequest,
+    request: Request,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> DailyWorkflowCreated:
+    try:
+        job_id, job_status, reused = DailyWorkflowService(store).prepare_job(payload)
+    except DailyWorkflowError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    request.state.audit_target_id = str(job_id)
+    request.state.audit_data_cutoff = payload.target_trade_date
+    request.state.audit_detail = {
+        "workflow_type": payload.workflow_type,
+        "target_trade_date": payload.target_trade_date.isoformat(),
+        "trigger": payload.trigger,
+        "force": payload.force,
+        "reused": reused,
+        "automatic_trading_allowed": False,
+    }
+    return DailyWorkflowCreated(
+        job_id=job_id,
+        status=job_status,
+        reused=reused,
+    )
+
+
 @app.get("/ready", response_model=ReadinessResult)
 def readiness(
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
@@ -943,6 +1001,10 @@ def automation_schedule_save(
         request.state.audit_detail = {
             "enabled_before": previous.enabled,
             "enabled_after": result.enabled,
+            "midday_enabled_before": previous.midday_enabled,
+            "midday_enabled_after": result.midday_enabled,
+            "midday_time_before": previous.midday_time,
+            "midday_time_after": result.midday_time,
             "primary_time_before": previous.primary_time,
             "primary_time_after": result.primary_time,
             "retry_time_before": previous.retry_time,
@@ -1311,6 +1373,74 @@ def model_research_run_create(request: Request) -> ModelResearchRunCreated:
 
 
 @app.get(
+    "/api/v1/backtests/model-horizon-stability",
+    response_model=ModelHorizonStabilityState | None,
+)
+def model_horizon_stability_latest() -> ModelHorizonStabilityState | None:
+    try:
+        result = model_horizon_stability_service.latest()
+        return ModelHorizonStabilityState.model_validate(result) if result else None
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="多周期冻结窗口复核证据暂不可用",
+        ) from exc
+
+
+@app.post(
+    "/api/v1/backtests/model-horizon-stability",
+    response_model=ModelHorizonStabilityState,
+)
+def model_horizon_stability_run(request: Request) -> ModelHorizonStabilityState:
+    principal = current_principal(request)
+    try:
+        model_horizon_stability_service.run(requested_by=principal.username)
+        result = model_horizon_stability_service.latest()
+        return ModelHorizonStabilityState.model_validate(result)
+    except ModelHorizonStabilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="多周期冻结窗口复核失败",
+        ) from exc
+
+
+@app.get(
+    "/api/v1/screener/industry-leader-observation",
+    response_model=IndustryLeaderObservationState | None,
+)
+def industry_leader_observation_latest() -> IndustryLeaderObservationState | None:
+    try:
+        result = industry_leader_observation_service.latest()
+        return IndustryLeaderObservationState.model_validate(result) if result else None
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="行业龙头观察证据暂不可用",
+        ) from exc
+
+
+@app.post(
+    "/api/v1/screener/industry-leader-observation",
+    response_model=IndustryLeaderObservationState,
+)
+def industry_leader_observation_run(request: Request) -> IndustryLeaderObservationState:
+    principal = current_principal(request)
+    try:
+        industry_leader_observation_service.run(requested_by=principal.username)
+        result = industry_leader_observation_service.latest()
+        return IndustryLeaderObservationState.model_validate(result)
+    except IndustryLeaderObservationError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="行业龙头观察池计算失败",
+        ) from exc
+
+
+@app.get(
     "/api/v1/market/intraday/state",
     response_model=IntradayMarketState,
 )
@@ -1328,6 +1458,74 @@ def intraday_market_state(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="盘中市场实时参考暂不可用",
+        ) from exc
+
+
+@app.get(
+    "/api/v1/market/intraday/manual-verification",
+    response_model=IntradayBatchVerificationState,
+)
+def intraday_batch_verification_state(
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> IntradayBatchVerificationState:
+    try:
+        return IntradayBatchVerificationState.model_validate(
+            load_intraday_batch_verification(
+                store,
+                intraday_market_scheduler.snapshot(),
+            )
+        )
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="全市场收盘快照核验状态暂不可用",
+        ) from exc
+
+
+@app.post(
+    "/api/v1/market/intraday/manual-verification",
+    response_model=IntradayBatchVerificationState,
+)
+def verify_intraday_market_snapshot_batch(
+    request: Request,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> IntradayBatchVerificationState:
+    actor = current_principal(request)
+    scheduler = intraday_market_scheduler.snapshot()
+    if scheduler.get("market_session") != "closed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="仅收盘后允许执行全市场快照核验",
+        )
+    try:
+        payload = verify_all_intraday_security_snapshots(
+            store,
+            scheduler,
+            verifier_user_id=actor.id,
+            verifier_username=actor.username,
+        )
+        result = IntradayBatchVerificationState.model_validate(payload)
+        request.state.audit_target_id = str(result.snapshot_run_id or "intraday-close")
+        request.state.audit_data_cutoff = result.trade_date
+        request.state.audit_detail = {
+            "eligible_count": result.eligible_count,
+            "passed_count": result.passed_count,
+            "failed_count": result.failed_count,
+            "newly_confirmed_count": result.newly_confirmed_count,
+            "validation_version": result.validation_version,
+            "verification_scope": "all_closed_tdx_snapshots",
+            "promotes_authority_daily": False,
+        }
+        return result
+    except IntradayMarketError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="全市场收盘快照核验暂不可用",
         ) from exc
 
 
@@ -2134,6 +2332,39 @@ def market_security_technical_position(
 
 
 @app.get(
+    "/api/v1/market/securities/{ts_code}/chip-distribution",
+    response_model=SecurityChipDistributionState,
+)
+def market_security_chip_distribution(
+    ts_code: str,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+    end_date: date | None = None,
+) -> SecurityChipDistributionState:
+    try:
+        with open_database(store) as connection:
+            apply_migrations(connection)
+            profile = DataRepository(connection).security_research_profile(ts_code)
+    except (DatabaseUnavailableError, MigrationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="证券主数据不存在",
+        )
+    authority_date = profile.get("trade_date")
+    if authority_date is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="证券尚无有效研究档案截止日",
+        )
+    cutoff = min(end_date, authority_date) if end_date else authority_date
+    return fetch_security_chip_state(store, ts_code, cutoff)
+
+
+@app.get(
     "/api/v1/market/factor-style",
     response_model=MarketFactorStyleState,
 )
@@ -2670,6 +2901,25 @@ def factor_diagnostics(
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="因子定义不存在",
+                )
+            candidate_evidence = repository.factor_candidate_diagnostics(
+                factor_code,
+                point_in_time,
+            )
+            if candidate_evidence is not None:
+                if horizon_days != 20:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="PIT候选当前仅完成20日月末横截面研究",
+                    )
+                return FactorDiagnosticsState.model_validate(
+                    build_candidate_factor_diagnostics(
+                        factor_code=factor_code,
+                        factor_name=definition["factor_name"],
+                        prior_direction=definition["direction"],
+                        as_of=point_in_time,
+                        evidence=candidate_evidence,
+                    )
                 )
             items = repository.factor_evaluation_series(
                 factor_code,
@@ -3962,6 +4212,8 @@ def manual_trading_precheck(
             shares=payload.share_quantity,
             reference_price=payload.reference_price,
             quote_snapshot=quote,
+            research_template_code=payload.research_template_code,
+            research_observation_run_id=payload.research_observation_run_id,
         )
     except (
         ManualTradingError,

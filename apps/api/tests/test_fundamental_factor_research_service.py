@@ -31,7 +31,29 @@ def test_fundamental_candidate_research_is_isolated_from_production_factors() ->
         "revenue_growth_yoy",
         "profit_growth_yoy",
         "cash_conversion_quality",
+        "revenue_growth_acceleration",
+        "profit_growth_acceleration",
+        "earnings_improvement_composite",
+        "cash_conversion_acceleration",
     }
+
+
+def test_earnings_improvement_research_preserves_point_in_time_lineage() -> None:
+    migration = (
+        migration_directory() / "0087_earnings_improvement_factor_research.sql"
+    ).read_text("utf-8")
+    service = (
+        migration_directory().parent
+        / "app"
+        / "fundamental_factor_research_service.py"
+    ).read_text("utf-8")
+
+    assert "prior_report_known_at <= snapshot_date" in migration
+    assert "prior_report_period < report_period" in migration
+    assert "earnings_improvement_composite" in migration
+    assert "financial.report_period<report.report_period" in service
+    assert "financial.known_at<=universe.snapshot_date" in service
+    assert "production_scoring_changed" in service
 
 
 def test_fundamental_readiness_rejects_insufficient_data_coverage() -> None:

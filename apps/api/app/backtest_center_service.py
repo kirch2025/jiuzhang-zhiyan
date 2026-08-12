@@ -9,6 +9,7 @@ from .config_store import EncryptedBootstrapStore
 from .database import open_database
 from .migrations import apply_migrations
 from .model_research_runtime import runtime_available, runtime_detail
+from .research_asset_governance_service import ResearchAssetGovernanceService
 
 ENGINE_VERSION = "jz-daily-backtest-p2.0"
 
@@ -453,6 +454,106 @@ class BacktestCenterService:
                 if latest_model_comparison
                 else []
             )
+            latest_model_portfolio_attribution = (
+                connection.execute(
+                    """
+                    select diagnostic_version, status, evidence_fingerprint,
+                           diagnostic, calculated_at
+                    from backtest_model_portfolio_attribution_snapshot
+                    where batch_id=%s
+                    order by calculated_at desc
+                    limit 1
+                    """,
+                    (latest_model_comparison["id"],),
+                ).fetchone()
+                if latest_model_comparison
+                else None
+            )
+            latest_port_beta_comparison = connection.execute(
+                """
+                select id, comparison_version, assessment,
+                       source_model_comparison_batch_id,
+                       baseline_backtest_run_id, candidate_backtest_run_id,
+                       evaluation_start, evaluation_end, registered_contract,
+                       summary, evidence_fingerprint,
+                       model_parameter_changed, ranking_changed,
+                       automatic_execution_allowed, completed_at
+                from backtest_port_beta_comparison_batch
+                where status='succeeded'
+                order by completed_at desc
+                limit 1
+                """
+            ).fetchone()
+            latest_port_beta_exposure_diagnostic = connection.execute(
+                """
+                select id, diagnostic_version, status,
+                       source_port_beta_batch_id,
+                       source_model_comparison_batch_id,
+                       source_research_model_run_id, source_backtest_run_id,
+                       evaluation_start, evaluation_end, signal_date_count,
+                       diagnostic, evidence_fingerprint,
+                       model_parameter_changed, ranking_changed,
+                       automatic_execution_allowed, completed_at
+                from backtest_port_beta_exposure_diagnostic_snapshot
+                where status='succeeded'
+                order by completed_at desc
+                limit 1
+                """
+            ).fetchone()
+            latest_port_beta_factor_attribution = connection.execute(
+                """
+                select id, attribution_version, status,
+                       source_exposure_diagnostic_id,
+                       source_port_beta_batch_id,
+                       source_research_model_run_id, source_backtest_run_id,
+                       evaluation_start, evaluation_end, signal_date_count,
+                       attribution, evidence_fingerprint,
+                       model_parameter_changed, raw_score_changed,
+                       ranking_changed, portfolio_membership_changed,
+                       automatic_execution_allowed, completed_at
+                from backtest_port_beta_factor_attribution_snapshot
+                where status='succeeded'
+                order by completed_at desc
+                limit 1
+                """
+            ).fetchone()
+            latest_lightgbm_ablation = connection.execute(
+                """
+                select id, protocol_version, status,
+                       source_factor_attribution_id,
+                       source_research_model_run_id,
+                       source_artifact_checksum,
+                       evaluation_start, evaluation_end,
+                       registered_contract, summary,
+                       evidence_fingerprint, candidate_count,
+                       parameter_search_performed,
+                       sealed_test_used_for_selection,
+                       model_promotion_authorized,
+                       production_ranking_changed,
+                       automatic_execution_allowed, completed_at
+                from model_lightgbm_ablation_batch
+                where status='succeeded'
+                order by completed_at desc
+                limit 1
+                """
+            ).fetchone()
+            latest_port_beta_soft_adjustment = connection.execute(
+                """
+                select id, comparison_version, status, assessment,
+                       source_model_comparison_batch_id, source_ablation_batch_id,
+                       source_research_model_run_id, baseline_backtest_run_id,
+                       candidate_backtest_run_id, evaluation_start, evaluation_end,
+                       registered_contract, summary, evidence_fingerprint,
+                       model_parameter_changed, raw_model_score_changed,
+                       raw_model_ranking_changed, portfolio_membership_changed,
+                       parameter_search_performed, automatic_execution_allowed,
+                       completed_at
+                from backtest_port_beta_soft_comparison_batch
+                where status='succeeded'
+                order by completed_at desc
+                limit 1
+                """
+            ).fetchone()
             latest_model_stability = connection.execute(
                 """
                 select id, stability_version, status, assessment,
@@ -491,6 +592,8 @@ class BacktestCenterService:
                 profiles,
                 dict(latest_stability) if latest_stability else None,
             )
+
+        research_assets = ResearchAssetGovernanceService(self.store).overview(limit=80)
 
         evidence_state = dict(evidence or {})
         actual_score_rows = int(evidence_state.get("score_rows") or 0)
@@ -666,6 +769,11 @@ class BacktestCenterService:
                         "items": [
                             dict(item) for item in latest_model_comparison_items
                         ],
+                        "portfolio_attribution": (
+                            dict(latest_model_portfolio_attribution)
+                            if latest_model_portfolio_attribution
+                            else None
+                        ),
                     }
                     if latest_model_comparison
                     else None
@@ -673,6 +781,31 @@ class BacktestCenterService:
                 "latest_model_stability": (
                     dict(latest_model_stability)
                     if latest_model_stability
+                    else None
+                ),
+                "latest_port_beta_comparison": (
+                    dict(latest_port_beta_comparison)
+                    if latest_port_beta_comparison
+                    else None
+                ),
+                "latest_port_beta_exposure_diagnostic": (
+                    dict(latest_port_beta_exposure_diagnostic)
+                    if latest_port_beta_exposure_diagnostic
+                    else None
+                ),
+                "latest_port_beta_factor_attribution": (
+                    dict(latest_port_beta_factor_attribution)
+                    if latest_port_beta_factor_attribution
+                    else None
+                ),
+                "latest_lightgbm_ablation": (
+                    dict(latest_lightgbm_ablation)
+                    if latest_lightgbm_ablation
+                    else None
+                ),
+                "latest_port_beta_soft_adjustment": (
+                    dict(latest_port_beta_soft_adjustment)
+                    if latest_port_beta_soft_adjustment
                     else None
                 ),
                 "latest_diagnostic": dict(latest_diagnostic)
@@ -688,6 +821,7 @@ class BacktestCenterService:
                 "latest_turnover_diagnostic": dict(latest_turnover_diagnostic)
                 if latest_turnover_diagnostic
                 else None,
+                "research_asset_governance": research_assets,
             },
             "next_gate": (
                 "TURN-R1B已解除跌出Top40持仓的退出迟滞，跑赢窗口、回撤和退出审计"

@@ -11,7 +11,9 @@ from .data_repository import DataRepository
 from .data_sources.base import DataSourceError
 from .database import open_database
 from .market_index_service import MarketIndexService
+from .market_regime_service import MarketRegimeError, build_market_regime
 from .market_research_context import (
+    build_quant_research_rating,
     enrich_factor_percentiles,
     index_correlations,
     verified_dividend_events,
@@ -20,9 +22,11 @@ from .migrations import apply_migrations
 from .schemas import (
     SecurityAnalysisState,
     SecurityDeepAnalysisPayload,
+    SecurityQuantitativeRating,
     StrategyAnalysisPayload,
     StrategyEvidenceReference,
 )
+from .security_chip_service import fetch_security_chip_state
 from .security_technical_service import build_security_technical_position
 from .strategy_ai_service import (
     FORBIDDEN_RECOMMENDATION,
@@ -32,8 +36,26 @@ from .strategy_ai_service import (
     _json_safe,
 )
 
-STANDARD_PROMPT_VERSION = "jz-security-analysis-v2.0.0"
-DEEP_PROMPT_VERSION = "jz-security-deep-research-v2.0.0"
+STANDARD_PROMPT_VERSION = "jz-security-analysis-v2.1.0"
+DEEP_PROMPT_VERSION = "jz-security-comprehensive-research-v3.0.0"
+DEEP_MAX_OUTPUT_TOKENS = 7200
+DEEP_REQUEST_TIMEOUT_SECONDS = 180.0
+DEEP_NARRATIVE_CHAR_LIMIT = 3600
+
+_RESEARCH_SENTENCE = re.compile(r"[^。！？!?；;\n]+(?:[。！？!?；;]+|$)")
+
+
+def _strip_forbidden_research_sentences(text: str) -> str:
+    """Remove only actionable sentences while preserving the remaining MiMo research."""
+    clean = str(text or "").strip()
+    if not clean or not FORBIDDEN_RECOMMENDATION.search(clean):
+        return clean
+    retained = [
+        match.group(0).strip()
+        for match in _RESEARCH_SENTENCE.finditer(clean)
+        if not FORBIDDEN_RECOMMENDATION.search(match.group(0))
+    ]
+    return "".join(retained).strip()
 
 _INDEX_SERVICE = MarketIndexService()
 
@@ -43,15 +65,15 @@ SOURCE_NAMES = {
     "capital_and_orderbook": (
         "PostgreSQL · security_moneyflow_daily / security_margin_daily；盘口未归档"
     ),
-    "peer_and_index": (
-        "PostgreSQL · daily_bar / index_constituent_weight + TDX index daily"
-    ),
+    "peer_and_index": ("PostgreSQL · daily_bar / index_constituent_weight + TDX index daily"),
     "factor_portrait": "PostgreSQL · daily_factor_snapshot / daily_factor_processed",
     "tradeability_snapshot": "PostgreSQL · daily_tradeability_snapshot",
-    "technical_position": ("PostgreSQL · daily_factor_snapshot / daily_bar · BOLL(20,2)"),
+    "technical_position": ("PostgreSQL复权日线技术指标 + Tushare盘后筹码模型（可用时）"),
     "events_and_data": (
         "PostgreSQL · dividend_event / disclosure_schedule / share_float / dragon_tiger"
     ),
+    "market_regime": "PostgreSQL · 权威市场截面 / market-temperature-v1.0",
+    "quant_research_rating": "PostgreSQL · 冻结20日量化评级模型与历史验证证据",
 }
 
 
@@ -95,9 +117,7 @@ def _series_summary(bars: list[dict[str, Any]]) -> dict[str, Any]:
         variance = sum(((item - mean) ** 2 for item in returns), Decimal("0")) / Decimal(
             len(returns) - 1
         )
-        volatility = (variance.sqrt() * Decimal("252").sqrt() * 100).quantize(
-            Decimal("0.01")
-        )
+        volatility = (variance.sqrt() * Decimal("252").sqrt() * 100).quantize(Decimal("0.01"))
 
     amounts = [_decimal(row.get("amount")) for row in ordered]
     valid_amounts = [value for value in amounts if value is not None]
@@ -152,6 +172,87 @@ def _direction(value: Decimal | None, threshold: Decimal) -> str:
     return "neutral"
 
 
+def _build_comprehensive_rating(
+    rating: dict[str, Any],
+    coverage: list[dict[str, Any]],
+    conflicts: list[dict[str, Any]],
+    tradeability: dict[str, Any],
+) -> dict[str, Any]:
+    star_by_rating = {
+        "strong_sell": 1,
+        "sell": 2,
+        "neutral": 3,
+        "buy": 4,
+        "strong_buy": 5,
+    }
+    label_by_star = {
+        1: "极度看空 / 风险极高",
+        2: "偏空 / 观望为主",
+        3: "中性 / 震荡整理",
+        4: "偏多 / 人工关注",
+        5: "趋势高度一致 / 重点复核",
+    }
+    completeness_units = sum(
+        Decimal("1")
+        if item.get("status") == "available"
+        else Decimal("0.5")
+        if item.get("status") == "partial"
+        else Decimal("0")
+        for item in coverage
+    )
+    completeness = int(
+        (
+            completeness_units / Decimal(len(coverage)) * Decimal("100")
+            if coverage
+            else Decimal("0")
+        ).quantize(Decimal("1"))
+    )
+    raw_rating = str(rating.get("rating") or "")
+    stars = star_by_rating.get(raw_rating)
+    cap_reasons: list[str] = []
+    if stars is not None and completeness < 70 and stars > 3:
+        stars = 3
+        cap_reasons.append("结构化证据完整度低于70%，评级上限锁定为3星")
+    if stars is not None and conflicts and stars > 4:
+        stars = 4
+        cap_reasons.append("关键量价或技术证据存在冲突，评级上限锁定为4星")
+
+    confidence = str(rating.get("confidence") or "unavailable")
+    if confidence not in {"high", "medium", "low", "unavailable"}:
+        confidence = "unavailable"
+    if stars is not None and completeness < 70:
+        confidence = "low"
+    elif stars is not None and conflicts and confidence == "high":
+        confidence = "medium"
+
+    eligible = tradeability.get("eligible_for_research")
+    tradeability_status = (
+        "research_only" if eligible is True else "blocked" if eligible is False else "unknown"
+    )
+    if tradeability_status == "blocked":
+        cap_reasons.append("可交易性门禁阻断：星级仅保留为研究证据，不得据此执行")
+
+    return {
+        "status": "rated" if stars is not None else "insufficient",
+        "stars": stars,
+        "label": label_by_star[stars] if stars is not None else "证据不足，暂不评级",
+        "base_label": str(rating.get("display_label") or "暂不评级"),
+        "confidence": confidence if stars is not None else "unavailable",
+        "data_completeness_pct": completeness,
+        "tradeability_status": tradeability_status,
+        "effective_date": rating.get("signal_available_date") or rating.get("factor_date"),
+        "cap_reasons": cap_reasons,
+        "methodology": (
+            "以冻结20日量化研究评级为基准；数据完整度低于70%时最高3星，"
+            "关键证据冲突时不得评为5星。MiMo只能解释，不能修改星级。"
+        ),
+        "boundary": (
+            "星级是研究评级，不是收益承诺、自动交易信号或仓位建议；"
+            "盘中行情只用于人工核验，收盘权威数据完成治理后才形成确认口径。"
+        ),
+    }
+
+
 def _build_deep_adjudication(
     datasets: dict[str, Any],
     coverage: list[dict[str, Any]],
@@ -164,6 +265,16 @@ def _build_deep_adjudication(
     technical = datasets["technical_position"]
     events = datasets["events_and_data"]
     tradeability = datasets["tradeability_snapshot"]
+    market_regime = datasets.get("market_regime") or {}
+    quant_rating = datasets.get("quant_research_rating") or {}
+    resonance = technical.get("resonance") or {}
+    resonance_direction = str(resonance.get("direction") or "")
+    technical_direction = {
+        "bullish": "positive",
+        "bearish": "negative",
+        "mixed": "mixed",
+        "neutral": "neutral",
+    }.get(resonance_direction, "unknown")
 
     return_20d = _decimal(price.get("return_20d_pct"))
     price_direction = _direction(return_20d, Decimal("2"))
@@ -196,10 +307,8 @@ def _build_deep_adjudication(
     extreme_factor_count = sum(
         1
         for item in factor_percentiles
-        if (_decimal(item.get("cross_section_percentile")) or Decimal("50"))
-        >= Decimal("80")
-        or (_decimal(item.get("cross_section_percentile")) or Decimal("50"))
-        <= Decimal("20")
+        if (_decimal(item.get("cross_section_percentile")) or Decimal("50")) >= Decimal("80")
+        or (_decimal(item.get("cross_section_percentile")) or Decimal("50")) <= Decimal("20")
     )
     event_count = sum(
         len(events.get(key) or [])
@@ -239,9 +348,7 @@ def _build_deep_adjudication(
             "label": "资金与盘口",
             "direction": capital_direction,
             "state": capital_state,
-            "strength": (
-                "moderate" if net_5d is not None and net_20d is not None else "unknown"
-            ),
+            "strength": ("moderate" if net_5d is not None and net_20d is not None else "unknown"),
             "signals": {
                 "moneyflow_net_5d": capital["moneyflow"].get("net_amount_5d"),
                 "moneyflow_net_20d": capital["moneyflow"].get("net_amount_20d"),
@@ -291,8 +398,9 @@ def _build_deep_adjudication(
         {
             "key": "technical_position",
             "label": "技术位置",
-            "direction": "neutral",
+            "direction": technical_direction,
             "state": (
+                f"{resonance.get('label', '共振证据不足')} · "
                 f"{technical.get('position_state', '未知')} · "
                 f"{technical.get('bandwidth_state', '未知')}"
             ),
@@ -301,6 +409,8 @@ def _build_deep_adjudication(
                 "percent_b": technical.get("percent_b"),
                 "bandwidth_percentile_252": technical.get("bandwidth_percentile_252"),
                 "bandwidth_change_rate_5d": technical.get("bandwidth_change_rate_5d"),
+                "resonance": resonance,
+                "chip_distribution": technical.get("chip_distribution"),
             },
         },
         {
@@ -316,11 +426,7 @@ def _build_deep_adjudication(
         },
     ]
 
-    directional = [
-        item
-        for item in raw_dimensions
-        if item["direction"] in {"positive", "negative"}
-    ]
+    directional = [item for item in raw_dimensions if item["direction"] in {"positive", "negative"}]
     positive_count = sum(item["direction"] == "positive" for item in directional)
     negative_count = sum(item["direction"] == "negative" for item in directional)
     baseline = (
@@ -332,20 +438,30 @@ def _build_deep_adjudication(
     )
     support_count = max(positive_count, negative_count)
     conflicts: list[dict[str, Any]] = []
-    if price_direction in {"positive", "negative"} and capital_direction in {
-        "positive",
-        "negative",
-    } and price_direction != capital_direction:
+    if (
+        price_direction in {"positive", "negative"}
+        and capital_direction
+        in {
+            "positive",
+            "negative",
+        }
+        and price_direction != capital_direction
+    ):
         conflicts.append(
             {
                 "text": "价格趋势与资金净流向方向相反",
                 "evidence_keys": ["price_and_volume", "capital_and_orderbook"],
             }
         )
-    if price_direction in {"positive", "negative"} and peer_direction in {
-        "positive",
-        "negative",
-    } and price_direction != peer_direction:
+    if (
+        price_direction in {"positive", "negative"}
+        and peer_direction
+        in {
+            "positive",
+            "negative",
+        }
+        and price_direction != peer_direction
+    ):
         conflicts.append(
             {
                 "text": "个股价格趋势与相对同行表现方向不一致",
@@ -365,16 +481,19 @@ def _build_deep_adjudication(
             }
         )
 
-    available_count = sum(item["status"] == "available" for item in coverage)
+    available_count = sum(
+        coverage_by_key[item["key"]]["status"] == "available" for item in raw_dimensions
+    )
     mandatory_keys = {
         "price_and_volume",
         "peer_and_index",
         "factor_portrait",
         "technical_position",
     }
-    mandatory_ready = all(
-        coverage_by_key[key]["status"] != "unavailable" for key in mandatory_keys
-    ) and tradeability.get("eligible_for_research") is True
+    mandatory_ready = (
+        all(coverage_by_key[key]["status"] != "unavailable" for key in mandatory_keys)
+        and tradeability.get("eligible_for_research") is True
+    )
     mode_status = "ready" if mandatory_ready and available_count >= 4 else "evidence_diagnostic"
     confidence = (
         "high"
@@ -399,6 +518,13 @@ def _build_deep_adjudication(
         item["availability"] = coverage_by_key[item["key"]]["status"]
         item["data_cutoff"] = coverage_by_key[item["key"]].get("data_cutoff")
 
+    quantitative_rating = _build_comprehensive_rating(
+        quant_rating,
+        coverage,
+        conflicts,
+        tradeability,
+    )
+
     return {
         "mode_status": mode_status,
         "confidence_ceiling": confidence,
@@ -410,6 +536,20 @@ def _build_deep_adjudication(
         ),
         "dimensions": raw_dimensions,
         "objective_conflicts": conflicts,
+        "market_context": {
+            "status": market_regime.get("calculation_status", "unavailable"),
+            "trade_date": market_regime.get("trade_date"),
+            "temperature_score": market_regime.get("temperature_score"),
+            "temperature_label": market_regime.get("temperature_label"),
+            "advancers": market_regime.get("advancers"),
+            "decliners": market_regime.get("decliners"),
+            "flat": market_regime.get("flat"),
+            "median_pct_change": market_regime.get("median_pct_change"),
+            "total_amount": market_regime.get("total_amount"),
+            "policy_evidence_status": "unavailable",
+            "policy_evidence_boundary": "当前证据快照未接入可追溯政策正文，不得推断政策导向。",
+        },
+        "quantitative_rating": quantitative_rating,
         "gate": {
             "mandatory_ready": mandatory_ready,
             "tradeability_eligible": tradeability.get("eligible_for_research"),
@@ -449,6 +589,11 @@ class SecurityAiService(StrategyAiService):
             cutoff = profile.get("trade_date")
             linkage = repository.security_industry_linkage(ts_code)
             percentile_rows = repository.security_factor_percentiles(ts_code)
+            rating_evidence = repository.security_quant_rating_evidence(
+                ts_code,
+                profile.get("factor_trade_date"),
+            )
+            market_regime_rows = repository.market_regime_rows(cutoff) if cutoff else []
             market_evidence = (
                 repository.security_market_evidence(ts_code, cutoff, 30)
                 if cutoff is not None
@@ -463,9 +608,7 @@ class SecurityAiService(StrategyAiService):
                 }
             )
             dividends = (
-                repository.dividend_events(ts_code, cutoff, 12)
-                if cutoff is not None
-                else []
+                repository.dividend_events(ts_code, cutoff, 12) if cutoff is not None else []
             )
             technical = (
                 build_security_technical_position(
@@ -477,6 +620,10 @@ class SecurityAiService(StrategyAiService):
                 else None
             )
 
+        chip_distribution = (
+            fetch_security_chip_state(self.store, ts_code, cutoff) if cutoff is not None else None
+        )
+
         try:
             correlations = index_correlations(bars, _INDEX_SERVICE.snapshot())
             correlation_status = "available"
@@ -485,6 +632,17 @@ class SecurityAiService(StrategyAiService):
             correlations = []
             correlation_status = "unavailable"
             correlation_message = "通达信指数序列当前不可用，未使用替代或缓存数值。"
+
+        try:
+            market_regime_payload = _json_safe(
+                build_market_regime(market_regime_rows).model_dump(mode="json")
+            )
+        except MarketRegimeError:
+            market_regime_payload = {
+                "calculation_status": "unavailable",
+                "trade_date": str(cutoff) if cutoff else None,
+                "unavailable_reason": "研究截止日尚无通过质量门禁的市场截面。",
+            }
 
         safe_profile = _json_safe(profile)
         profile_fields = {
@@ -539,7 +697,13 @@ class SecurityAiService(StrategyAiService):
                 "factor_quality_status",
             )
         }
-        factor_fields["percentiles"] = enrich_factor_percentiles(percentile_rows)
+        factor_percentiles = enrich_factor_percentiles(percentile_rows)
+        factor_fields["percentiles"] = factor_percentiles
+        quant_research_rating = build_quant_research_rating(
+            profile,
+            factor_percentiles,
+            rating_evidence,
+        )
         tradeability_fields = {
             key: safe_profile.get(key)
             for key in (
@@ -590,6 +754,26 @@ class SecurityAiService(StrategyAiService):
             "holder_trades": _json_safe(market_evidence["holder_trades"][:12]),
             "known_at_boundary": "仅纳入研究截止日已知且通过质量门禁的记录。",
         }
+        technical_payload = (
+            _json_safe(technical.model_dump(mode="json")) if technical is not None else None
+        )
+        if technical_payload is not None:
+            technical_payload["indicator_series"] = technical_payload.get("indicator_series", [])[
+                -10:
+            ]
+        chip_payload = (
+            _json_safe(chip_distribution.model_dump(mode="json"))
+            if chip_distribution is not None
+            else {"status": "unavailable"}
+        )
+        if chip_payload.get("status") == "ready":
+            distribution = chip_payload.get("distribution") or []
+            chip_payload["distribution_peaks"] = sorted(
+                distribution,
+                key=lambda item: Decimal(str(item.get("percent") or "0")),
+                reverse=True,
+            )[:10]
+            chip_payload.pop("distribution", None)
         datasets = {
             "security_profile": profile_fields,
             "price_and_volume": _series_summary(bars),
@@ -607,14 +791,20 @@ class SecurityAiService(StrategyAiService):
             "factor_portrait": factor_fields,
             "tradeability_snapshot": tradeability_fields,
             "technical_position": (
-                _json_safe(technical.model_dump(mode="json"))
-                if technical is not None
+                {
+                    **technical_payload,
+                    "chip_distribution": chip_payload,
+                }
+                if technical_payload is not None
                 else {
                     "status": "unavailable",
                     "unavailable_reason": "证券尚无有效研究档案截止日",
+                    "chip_distribution": {"status": "unavailable"},
                 }
             ),
             "events_and_data": events,
+            "market_regime": market_regime_payload,
+            "quant_research_rating": _json_safe(quant_research_rating),
         }
         cutoff = safe_profile.get("trade_date")
         event_count = sum(
@@ -631,9 +821,12 @@ class SecurityAiService(StrategyAiService):
             )
         )
         capital_sources = int(bool(safe_moneyflow)) + int(bool(safe_margin))
-        peer_sources = int(bool(linkage)) + int(bool(correlations)) + int(
-            bool(market_evidence["index_weights"])
+        peer_sources = (
+            int(bool(linkage))
+            + int(bool(correlations))
+            + int(bool(market_evidence["index_weights"]))
         )
+        chip_ready = bool(chip_distribution is not None and chip_distribution.status == "ready")
         coverage: list[dict[str, Any]] = [
             {
                 "key": "price_and_volume",
@@ -692,7 +885,10 @@ class SecurityAiService(StrategyAiService):
                     else "unavailable"
                 ),
                 "data_cutoff": str(cutoff) if cutoff else None,
-                "detail": "BOLL(20,2)、%B、带宽及历史分位",
+                "detail": (
+                    "MA、BOLL、MACD、KDJ、RSI、五维共振；"
+                    f"筹码模型{'可用' if chip_ready else '不可用'}"
+                ),
             },
             {
                 "key": "events_and_data",
@@ -700,6 +896,25 @@ class SecurityAiService(StrategyAiService):
                 "status": "available" if event_count else "partial",
                 "data_cutoff": str(cutoff) if cutoff else None,
                 "detail": f"已验收事件记录{event_count}条；无记录不等于无事件",
+            },
+            {
+                "key": "market_regime",
+                "label": "市场大势",
+                "status": (
+                    "available"
+                    if market_regime_payload.get("calculation_status") == "ready"
+                    else "partial"
+                    if market_regime_payload.get("calculation_status") == "partial"
+                    else "unavailable"
+                ),
+                "data_cutoff": str(market_regime_payload.get("trade_date") or cutoff)
+                if cutoff
+                else None,
+                "detail": (
+                    f"市场温度{market_regime_payload.get('temperature_score') or '—'}，"
+                    f"上涨{market_regime_payload.get('advancers') or '—'} / "
+                    f"下跌{market_regime_payload.get('decliners') or '—'}；政策正文未接入"
+                ),
             },
         ]
         coverage_by_key = {item["key"]: item for item in coverage}
@@ -713,27 +928,27 @@ class SecurityAiService(StrategyAiService):
             for key, source in SOURCE_NAMES.items()
         ]
         deep_adjudication = (
-            _build_deep_adjudication(datasets, coverage)
-            if analysis_mode == "deep"
-            else None
+            _build_deep_adjudication(datasets, coverage) if analysis_mode == "deep" else None
         )
-        safe_evidence = _json_safe({
-            "ts_code": ts_code,
-            "analysis_mode": analysis_mode,
-            "data_cutoff": cutoff,
-            "datasets": datasets,
-            "references": references,
-            "evidence_coverage": coverage,
-            "deep_adjudication": deep_adjudication,
-            "guardrails": [
-                "不得生成买卖、加减仓、目标价或收益承诺",
-                "不得把因子暴露解释为确定性预测",
-                "当前行业字段不是历史时点行业分类",
-                "事实、假设、风险和研究建议必须分开",
-                "每项判断必须引用当前证据键",
-                "不得输出或保存模型内部思维链，只输出可审计的研究摘要",
-            ],
-        })
+        safe_evidence = _json_safe(
+            {
+                "ts_code": ts_code,
+                "analysis_mode": analysis_mode,
+                "data_cutoff": cutoff,
+                "datasets": datasets,
+                "references": references,
+                "evidence_coverage": coverage,
+                "deep_adjudication": deep_adjudication,
+                "guardrails": [
+                    "不得生成买卖、加减仓、目标价或收益承诺",
+                    "不得把因子暴露解释为确定性预测",
+                    "当前行业字段不是历史时点行业分类",
+                    "事实、假设、风险和研究建议必须分开",
+                    "每项判断必须引用当前证据键",
+                    "不得输出或保存模型内部思维链，只输出可审计的研究摘要",
+                ],
+            }
+        )
         if not isinstance(safe_evidence, dict):
             raise StrategyAiError("个股研究证据快照序列化失败")
         return safe_evidence
@@ -817,11 +1032,7 @@ class SecurityAiService(StrategyAiService):
                     evidence_hash,
                     json.dumps(evidence, ensure_ascii=False),
                     config["model"],
-                    (
-                        DEEP_PROMPT_VERSION
-                        if analysis_mode == "deep"
-                        else STANDARD_PROMPT_VERSION
-                    ),
+                    (DEEP_PROMPT_VERSION if analysis_mode == "deep" else STANDARD_PROMPT_VERSION),
                     analysis_mode,
                 ),
             )
@@ -863,7 +1074,10 @@ class SecurityAiService(StrategyAiService):
         payload: dict[str, Any] = {
             "model": config["model"],
             "temperature": 0.2,
-            "max_tokens": 2400 if analysis_mode == "deep" else 1600,
+            # Deep research carries six dimensions, three scenarios, three report
+            # sections and the server-locked rating envelope. Reserve enough room
+            # for one complete JSON object even when the narrative reaches 3600 chars.
+            "max_tokens": DEEP_MAX_OUTPUT_TOKENS if analysis_mode == "deep" else 1600,
             "messages": [
                 {"role": "system", "content": self._system_prompt(analysis_mode)},
                 {
@@ -880,26 +1094,84 @@ class SecurityAiService(StrategyAiService):
             "Content-Type": "application/json",
         }
         endpoint = f"{str(config['base_url']).rstrip('/')}/chat/completions"
-        with httpx.Client(
-            transport=self.transport,
-            timeout=httpx.Timeout(80.0 if analysis_mode == "deep" else 50.0, connect=10.0),
-        ) as client:
-            response = client.post(endpoint, headers=headers, json=payload)
-            if response.status_code == 400:
-                payload.pop("response_format")
-                response = client.post(endpoint, headers=headers, json=payload)
-            response.raise_for_status()
-            body = response.json()
-        try:
-            content = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise StrategyAiError("MiMo响应缺少有效正文") from exc
-        if not isinstance(content, str):
-            raise StrategyAiError("MiMo响应正文格式无效")
-        if analysis_mode == "deep":
-            return self._parse_deep_analysis(content, evidence)
-        analysis = self._parse_analysis(content, set(evidence["datasets"]))
-        return self._bounded_analysis(analysis, analysis_mode)
+        attempt_count = 2 if analysis_mode == "deep" else 1
+        last_contract_error: StrategyAiError | None = None
+        for attempt in range(attempt_count):
+            attempt_payload = dict(payload)
+            attempt_payload["messages"] = [dict(item) for item in payload["messages"]]
+            if attempt:
+                attempt_payload["temperature"] = 0.1
+                attempt_payload["messages"].append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一版未通过结构化契约验收。请重新生成单个完整JSON对象，"
+                            "不要使用Markdown代码块，不得省略必填字段；严格保留六维、"
+                            "三情景和三段report_sections，全文不得超过3600个汉字。"
+                        ),
+                    }
+                )
+            try:
+                with httpx.Client(
+                    transport=self.transport,
+                    timeout=httpx.Timeout(
+                        DEEP_REQUEST_TIMEOUT_SECONDS if analysis_mode == "deep" else 50.0,
+                        connect=10.0,
+                    ),
+                ) as client:
+                    response = client.post(endpoint, headers=headers, json=attempt_payload)
+                    if response.status_code == 400:
+                        attempt_payload.pop("response_format", None)
+                        response = client.post(endpoint, headers=headers, json=attempt_payload)
+                    response.raise_for_status()
+                    body = response.json()
+            except httpx.TimeoutException as exc:
+                timeout_seconds = (
+                    int(DEEP_REQUEST_TIMEOUT_SECONDS) if analysis_mode == "deep" else 50
+                )
+                raise StrategyAiError(
+                    f"MiMo综合研判超过{timeout_seconds}秒未返回，未保存不完整文档"
+                ) from exc
+            except httpx.RequestError as exc:
+                raise StrategyAiError(f"MiMo接口网络调用失败：{exc}") from exc
+            except ValueError as exc:
+                last_contract_error = StrategyAiError("MiMo响应不是有效JSON")
+                if attempt + 1 < attempt_count:
+                    continue
+                raise last_contract_error from exc
+
+            try:
+                content = body["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                last_contract_error = StrategyAiError("MiMo响应缺少有效正文")
+                if attempt + 1 < attempt_count:
+                    continue
+                raise last_contract_error from exc
+            if not isinstance(content, str):
+                last_contract_error = StrategyAiError("MiMo响应正文格式无效")
+                if attempt + 1 < attempt_count:
+                    continue
+                raise last_contract_error
+            finish_reason = body.get("choices", [{}])[0].get("finish_reason")
+            if analysis_mode == "deep" and finish_reason == "length":
+                last_contract_error = StrategyAiError(
+                    "MiMo综合研判响应被长度上限截断，未保存残缺文档"
+                )
+                if attempt + 1 < attempt_count:
+                    continue
+                raise last_contract_error
+            if analysis_mode == "deep":
+                try:
+                    return self._parse_deep_analysis(content, evidence)
+                except StrategyAiError as exc:
+                    last_contract_error = exc
+                    if attempt + 1 < attempt_count:
+                        continue
+                    raise
+            analysis = self._parse_analysis(content, set(evidence["datasets"]))
+            return self._bounded_analysis(analysis, analysis_mode)
+
+        raise last_contract_error or StrategyAiError("MiMo综合研判未形成有效结果")
 
     @staticmethod
     def _parse_deep_analysis(
@@ -911,15 +1183,17 @@ class SecurityAiService(StrategyAiService):
             clean = re.sub(r"^```(?:json)?\s*", "", clean)
             clean = re.sub(r"\s*```$", "", clean)
         try:
-            analysis = SecurityDeepAnalysisPayload.model_validate_json(clean)
-        except ValueError as exc:
+            raw_payload = json.loads(clean)
+            if not isinstance(raw_payload, dict):
+                raise ValueError("deep analysis must be a JSON object")
+            raw_payload = SecurityAiService._normalize_deep_payload(raw_payload, evidence)
+            analysis = SecurityDeepAnalysisPayload.model_validate(raw_payload)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise StrategyAiError("MiMo未返回符合深度综合研判契约的结构化结果") from exc
 
         allowed_keys = set(evidence["datasets"])
         adjudication = evidence.get("deep_adjudication") or {}
-        adjudicated_dimensions = {
-            item["key"]: item for item in adjudication.get("dimensions", [])
-        }
+        adjudicated_dimensions = {item["key"]: item for item in adjudication.get("dimensions", [])}
         expected_keys = {
             "price_and_volume",
             "capital_and_orderbook",
@@ -931,6 +1205,26 @@ class SecurityAiService(StrategyAiService):
         returned_keys = {item.key for item in analysis.dimensions}
         if returned_keys != expected_keys:
             raise StrategyAiError("MiMo深度综合研判未完整覆盖六维证据")
+
+        expected_section_keys = {"core_evidence", "market_context", "deep_reasoning"}
+        returned_section_keys = {item.key for item in analysis.report_sections}
+        if returned_section_keys != expected_section_keys:
+            raise StrategyAiError("MiMo综合研判未完整覆盖三段解释与五星评级前置结构")
+        for section in analysis.report_sections:
+            section.evidence_keys = list(
+                dict.fromkeys(key for key in section.evidence_keys if key in allowed_keys)
+            )
+            if not section.evidence_keys:
+                raise StrategyAiError("MiMo综合研判段落缺少可审计证据")
+            if section.key == "market_context" and "market_regime" not in section.evidence_keys:
+                raise StrategyAiError("MiMo市场大势研判未引用权威市场状态")
+            section.summary = (
+                _strip_forbidden_research_sentences(section.summary)
+                or (
+                    "该段返回内容触及研究边界，越界语句已删除；"
+                    "请以关联结构化证据与服务端量化评级为准。"
+                )
+            )[:520]
 
         for dimension in analysis.dimensions:
             source = adjudicated_dimensions.get(dimension.key, {})
@@ -950,7 +1244,10 @@ class SecurityAiService(StrategyAiService):
                 if dimension.key in {"capital_and_orderbook", "events_and_data"}
                 else "current"
             )
-            dimension.summary = dimension.summary[:180]
+            dimension.summary = (
+                _strip_forbidden_research_sentences(dimension.summary)
+                or "该维度返回内容触及研究边界，越界语句已删除。"
+            )[:180]
             dimension.evidence_keys = [dimension.key]
 
         insight_fields = ("logic_chain", "conflicts", "risks", "next_checks", "limitations")
@@ -977,25 +1274,277 @@ class SecurityAiService(StrategyAiService):
             )
             if len(scenario.evidence_keys) < 2:
                 raise StrategyAiError("MiMo情景推演缺少跨维度证据")
-            scenario.trigger = scenario.trigger[:160]
-            scenario.confirmation = scenario.confirmation[:160]
-            scenario.invalidation = scenario.invalidation[:160]
-            if any(
-                FORBIDDEN_RECOMMENDATION.search(text)
-                for text in (scenario.trigger, scenario.confirmation, scenario.invalidation)
-            ):
-                raise StrategyAiError("MiMo情景推演越过研究边界")
+            scenario.trigger = (
+                _strip_forbidden_research_sentences(scenario.trigger)
+                or "该情景触发条件未形成可审计表述，需人工复核关联证据。"
+            )[:160]
+            scenario.confirmation = (
+                _strip_forbidden_research_sentences(scenario.confirmation)
+                or "该情景确认条件未形成可审计表述，需人工复核关联证据。"
+            )[:160]
+            scenario.invalidation = (
+                _strip_forbidden_research_sentences(scenario.invalidation)
+                or "该情景失效条件未形成可审计表述，需人工复核关联证据。"
+            )[:160]
 
         confidence_ceiling = adjudication.get("confidence_ceiling", "low")
         confidence_rank = {"low": 0, "medium": 1, "high": 2}
         if confidence_rank[analysis.confidence] > confidence_rank.get(confidence_ceiling, 0):
             analysis.confidence = confidence_ceiling
-        analysis.consensus_label = str(adjudication.get("consensus_label") or "方向证据不足")[:80]
-        analysis.summary = analysis.summary[:160]
-        analysis.overall_state = analysis.overall_state[:60]
-        analysis.key_conflict = analysis.key_conflict[:180]
-        analysis.invalidation_condition = analysis.invalidation_condition[:180]
+        analysis.consensus_label = (
+            _strip_forbidden_research_sentences(
+                str(adjudication.get("consensus_label") or "方向证据不足")
+            )
+            or "方向证据不足"
+        )[:80]
+        analysis.summary = (
+            _strip_forbidden_research_sentences(analysis.summary)
+            or "模型返回部分内容触及研究边界，越界语句已删除；请以结构化证据与服务端评级为准。"
+        )[:160]
+        analysis.overall_state = (
+            _strip_forbidden_research_sentences(analysis.overall_state)
+            or "研究边界内状态待复核"
+        )[:60]
+        analysis.key_conflict = (
+            _strip_forbidden_research_sentences(analysis.key_conflict)
+            or "关键冲突需结合关联证据人工复核。"
+        )[:180]
+        analysis.invalidation_condition = (
+            _strip_forbidden_research_sentences(analysis.invalidation_condition)
+            or "失效条件需结合关联证据人工复核。"
+        )[:180]
+        analysis.quantitative_rating = SecurityQuantitativeRating.model_validate(
+            adjudication.get("quantitative_rating")
+            or {
+                "status": "insufficient",
+                "stars": None,
+                "label": "证据不足，暂不评级",
+                "base_label": "暂不评级",
+                "confidence": "unavailable",
+                "data_completeness_pct": 0,
+                "tradeability_status": "unknown",
+                "cap_reasons": ["冻结量化评级证据未形成"],
+                "methodology": "五星评级只能由服务端冻结量化证据产生。",
+                "boundary": "MiMo不能生成或修改评级。",
+            }
+        )
         return SecurityAiService._bound_deep_analysis(analysis)
+
+    @staticmethod
+    def _normalize_deep_payload(
+        raw_payload: dict[str, Any],
+        evidence: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Repair harmless MiMo JSON shape drift without inventing research facts."""
+        normalized = dict(raw_payload)
+        allowed_keys = set(evidence.get("datasets") or {})
+        adjudication = evidence.get("deep_adjudication") or {}
+        adjudicated_dimensions = {
+            str(item.get("key")): item
+            for item in adjudication.get("dimensions", [])
+            if isinstance(item, dict) and item.get("key")
+        }
+
+        for field, limit in (
+            ("summary", 300),
+            ("overall_state", 80),
+            ("consensus_label", 80),
+            ("key_conflict", 240),
+            ("invalidation_condition", 240),
+        ):
+            value = normalized.get(field)
+            if isinstance(value, str):
+                normalized[field] = value[:limit]
+
+        raw_dimensions = normalized.get("dimensions")
+        if isinstance(raw_dimensions, list):
+            repaired_dimensions: list[dict[str, Any]] = []
+            for item in raw_dimensions:
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("key") or "")
+                source = adjudicated_dimensions.get(key, {})
+                availability = source.get("availability")
+                freshness = (
+                    "unavailable"
+                    if availability == "unavailable"
+                    else "lagged"
+                    if key in {"capital_and_orderbook", "events_and_data"}
+                    else "current"
+                )
+                summary = str(item.get("summary") or "").strip()
+                repaired_dimensions.append(
+                    {
+                        **item,
+                        "label": str(source.get("label") or item.get("label") or key)[:40],
+                        "state": str(source.get("state") or item.get("state") or "证据不足")[:80],
+                        "strength": source.get("strength") or item.get("strength") or "unknown",
+                        "role": source.get("role") or item.get("role") or "unknown",
+                        "freshness": freshness,
+                        "summary": summary[:240],
+                        "evidence_keys": [key] if key in allowed_keys else [],
+                    }
+                )
+            normalized["dimensions"] = repaired_dimensions
+
+        def evidence_keys_from(text: str, supplied: Any) -> list[str]:
+            keys: list[str] = []
+            if isinstance(supplied, list):
+                keys.extend(str(key) for key in supplied if str(key) in allowed_keys)
+            keys.extend(key for key in sorted(allowed_keys) if key in text)
+            return list(dict.fromkeys(keys))[:12]
+
+        for field in ("logic_chain", "conflicts", "risks", "next_checks", "limitations"):
+            raw_items = normalized.get(field)
+            if not isinstance(raw_items, list):
+                continue
+            repaired_items: list[dict[str, Any]] = []
+            for item in raw_items:
+                if isinstance(item, str):
+                    text = item.strip()
+                    supplied_keys: Any = None
+                elif isinstance(item, dict):
+                    text = str(item.get("text") or "").strip()
+                    supplied_keys = item.get("evidence_keys")
+                else:
+                    continue
+                keys = evidence_keys_from(text, supplied_keys)
+                if text and keys:
+                    repaired_items.append({"text": text[:1000], "evidence_keys": keys})
+            normalized[field] = repaired_items
+
+        raw_scenarios = normalized.get("scenarios")
+        if isinstance(raw_scenarios, list):
+            for item in raw_scenarios:
+                if not isinstance(item, dict):
+                    continue
+                scenario_text = " ".join(
+                    str(item.get(field) or "")
+                    for field in ("trigger", "confirmation", "invalidation")
+                )
+                item["evidence_keys"] = evidence_keys_from(
+                    scenario_text,
+                    item.get("evidence_keys"),
+                )[:6]
+
+        section_specs = {
+            "core_evidence": (
+                "基础数据与图形归纳",
+                ["price_and_volume", "technical_position"],
+            ),
+            "market_context": (
+                "当下市场大势结合",
+                ["market_regime", "peer_and_index"],
+            ),
+            "deep_reasoning": (
+                "深度研判与逻辑推演",
+                ["price_and_volume", "capital_and_orderbook"],
+            ),
+        }
+        raw_sections = normalized.get("report_sections")
+        sections_by_key: dict[str, Any] = {}
+        if isinstance(raw_sections, dict):
+            sections_by_key = raw_sections
+        elif isinstance(raw_sections, list):
+            sections_by_key = {
+                str(item.get("key")): item
+                for item in raw_sections
+                if isinstance(item, dict) and item.get("key")
+            }
+        normalized_dimensions = {
+            str(item.get("key")): item
+            for item in normalized.get("dimensions", [])
+            if isinstance(item, dict) and item.get("key")
+        }
+        normalized_logic = [
+            str(item.get("text") or "")
+            for item in normalized.get("logic_chain", [])
+            if isinstance(item, dict) and item.get("text")
+        ]
+        market_context = adjudication.get("market_context") or {}
+
+        def joined_summary(parts: list[Any], limit: int = 600) -> str:
+            text = "；".join(
+                str(part).strip().rstrip("。；")
+                for part in parts
+                if part is not None and str(part).strip()
+            )
+            return f"{text}。"[:limit] if text else ""
+
+        core_fallback = joined_summary(
+            [
+                normalized_dimensions.get("price_and_volume", {}).get("summary"),
+                normalized_dimensions.get("technical_position", {}).get("summary"),
+            ]
+        )
+        market_facts: list[str] = []
+        if market_context.get("status") != "unavailable":
+            if market_context.get("trade_date"):
+                market_facts.append(f"市场状态日{market_context['trade_date']}")
+            if market_context.get("temperature_score") is not None:
+                market_facts.append(
+                    "市场温度"
+                    f"{market_context['temperature_score']}"
+                    f"（{market_context.get('temperature_label') or '未标注'}）"
+                )
+            if market_context.get("advancers") is not None:
+                market_facts.append(
+                    f"{market_context['advancers']}涨、"
+                    f"{market_context.get('decliners')}跌、"
+                    f"{market_context.get('flat')}平"
+                )
+            if market_context.get("median_pct_change") is not None:
+                market_facts.append(
+                    f"全市场涨跌幅中位数{market_context['median_pct_change']}%"
+                )
+        else:
+            market_facts.append("权威市场状态证据不可用")
+        market_fallback = joined_summary(
+            [
+                *market_facts,
+                normalized_dimensions.get("peer_and_index", {}).get("summary"),
+                market_context.get("policy_evidence_boundary"),
+            ]
+        )
+        reasoning_fallback = joined_summary(
+            [
+                normalized.get("key_conflict"),
+                *normalized_logic[:2],
+                normalized.get("invalidation_condition"),
+            ]
+        )
+        fallback_by_key = {
+            "core_evidence": core_fallback,
+            "market_context": market_fallback,
+            "deep_reasoning": reasoning_fallback,
+        }
+        repaired_sections: list[dict[str, Any]] = []
+        for key, (title, evidence_keys) in section_specs.items():
+            item = sections_by_key.get(key)
+            if isinstance(item, str):
+                summary = item.strip()
+            elif isinstance(item, dict):
+                summary = str(item.get("summary") or "").strip()
+            else:
+                summary = ""
+            if not summary:
+                summary = fallback_by_key[key]
+            if summary:
+                repaired_sections.append(
+                    {
+                        "key": key,
+                        "title": title,
+                        "summary": summary[:600],
+                        "evidence_keys": [
+                            evidence_key
+                            for evidence_key in evidence_keys
+                            if evidence_key in allowed_keys
+                        ],
+                    }
+                )
+        normalized["report_sections"] = repaired_sections
+        normalized["quantitative_rating"] = adjudication.get("quantitative_rating")
+        return normalized
 
     @staticmethod
     def _bound_deep_analysis(
@@ -1007,6 +1556,7 @@ class SecurityAiService(StrategyAiService):
             analysis.consensus_label,
             analysis.key_conflict,
             analysis.invalidation_condition,
+            *(item.summary for item in analysis.report_sections),
             *(item.summary for item in analysis.dimensions),
             *(item.text for item in analysis.logic_chain),
             *(item.text for item in analysis.conflicts),
@@ -1017,16 +1567,43 @@ class SecurityAiService(StrategyAiService):
             *(item.text for item in analysis.next_checks),
             *(item.text for item in analysis.limitations),
         ]
-        if sum(len(text) for text in texts) <= 1600:
+        if sum(len(text) for text in texts) <= DEEP_NARRATIVE_CHAR_LIMIT:
             return analysis
-        overflow = sum(len(text) for text in texts) - 1600
-        shrinkable = [item for item in texts if len(item) > 60]
-        while overflow > 0 and shrinkable:
-            longest = max(shrinkable, key=len)
-            longest_index = texts.index(longest)
-            texts[longest_index] = longest[:-1]
-            overflow -= 1
-            shrinkable = [item for item in texts if len(item) > 60]
+        overflow = sum(len(text) for text in texts) - DEEP_NARRATIVE_CHAR_LIMIT
+        protected_count = 5 + len(analysis.report_sections)
+
+        def condensed(text: str, target: int) -> str:
+            if len(text) <= target:
+                return text
+            sentence_ends = [
+                index + 1
+                for index, character in enumerate(text[:target])
+                if character in "。！？"
+            ]
+            complete = [end for end in sentence_ends if end >= min(24, target)]
+            if complete:
+                return text[: complete[-1]]
+            return text[: max(1, target - 1)].rstrip("，、；：: ") + "…"
+
+        while overflow > 0:
+            candidates = [
+                index
+                for index in range(protected_count, len(texts))
+                if len(texts[index]) > 32
+            ]
+            if not candidates:
+                candidates = [index for index, text in enumerate(texts) if len(text) > 32]
+            if not candidates:
+                break
+            longest_index = max(candidates, key=lambda index: len(texts[index]))
+            current = texts[longest_index]
+            target = max(32, len(current) - min(overflow, max(8, len(current) - 32)))
+            next_text = condensed(current, target)
+            reduced = len(current) - len(next_text)
+            if reduced <= 0:
+                break
+            texts[longest_index] = next_text
+            overflow -= reduced
 
         cursor = 0
         analysis.summary, cursor = texts[cursor], cursor + 1
@@ -1034,6 +1611,8 @@ class SecurityAiService(StrategyAiService):
         analysis.consensus_label, cursor = texts[cursor], cursor + 1
         analysis.key_conflict, cursor = texts[cursor], cursor + 1
         analysis.invalidation_condition, cursor = texts[cursor], cursor + 1
+        for section in analysis.report_sections:
+            section.summary, cursor = texts[cursor], cursor + 1
         for dimension in analysis.dimensions:
             dimension.summary, cursor = texts[cursor], cursor + 1
         for field in ("logic_chain", "conflicts"):
@@ -1057,21 +1636,19 @@ class SecurityAiService(StrategyAiService):
     ) -> StrategyAnalysisPayload:
         fields = ("facts", "anomalies", "hypotheses", "risks", "recommendations", "limitations")
         counts = (5, 4, 3, 5, 5, 4) if analysis_mode == "deep" else (4, 3, 3, 4, 4, 3)
-        analysis.summary = analysis.summary[:180 if analysis_mode == "deep" else 260]
+        analysis.summary = analysis.summary[: 180 if analysis_mode == "deep" else 260]
         for field, count in zip(fields, counts, strict=True):
             items = []
             for item in getattr(analysis, field)[:count]:
                 if FORBIDDEN_RECOMMENDATION.search(item.text):
                     continue
-                item.text = item.text[:180 if analysis_mode == "deep" else 130]
+                item.text = item.text[: 180 if analysis_mode == "deep" else 130]
                 items.append(item)
             setattr(analysis, field, items)
 
         hard_limit = 1800 if analysis_mode == "deep" else 1000
         texts = [analysis.summary] + [
-            item.text
-            for field in fields
-            for item in getattr(analysis, field)
+            item.text for field in fields for item in getattr(analysis, field)
         ]
         while sum(len(text) for text in texts) > hard_limit:
             longest_index = max(range(len(texts)), key=lambda index: len(texts[index]))
@@ -1092,29 +1669,45 @@ class SecurityAiService(StrategyAiService):
     ) -> str:
         common = (
             "你是九章智研的受控个股量化研究解释器。"
-            "你只能依据输入的PostgreSQL与通达信冻结证据，"
+            "你只能依据输入中来自PostgreSQL、通达信或Tushare且标明来源、"
+            "截止日和可用状态的结构化冻结证据，"
             "不得补充新闻、财务事实、行情或其他未提供的数据。"
             "因子暴露只是历史横截面研究变量，不代表确定性预测。"
-            "布林带和%B只描述历史价格位置与波动状态，不代表估值、反转或突破方向。"
+            "MA、BOLL、MACD、KDJ和RSI只能解释为趋势、动量、位置与波动证据，"
+            "不得把单一交叉、高低位或共振直接扩写为买卖结论。"
+            "筹码分布是Tushare三角分布模型估算，不是账户级真实持仓。"
+            "任何关键判断必须复述对应实际数值和数据截止日；字段为空时必须明确无法判断。"
             "每个条目必须在evidence_keys中引用输入datasets的键。"
             "不得给出买卖、加减仓、目标价、收益承诺或交易指令。"
             "不得输出内部思维链，只输出可审计的研究摘要。"
         )
         if analysis_mode == "deep":
             return common + (
-                "这是深度综合研判模式，不得按六个栏目逐项复述原始事实。"
+                "这是唯一的个股综合研判模式，不得按六个栏目逐项复述原始事实。"
                 "必须优先读取deep_adjudication，解释跨维度的印证、矛盾、条件与失效边界。"
+                "report_sections必须恰好包含core_evidence、market_context、deep_reasoning三段。"
+                "core_evidence只归纳最关键量价、MA/BOLL、MACD、KDJ、RSI和可用筹码证据；"
+                "market_context必须引用market_regime，说明市场情绪、涨跌家数和行业相对表现。"
+                "若policy_evidence_status为unavailable，必须明确未接入可追溯政策正文，不得推断政策导向。"
+                "deep_reasoning要用通俗语言说明资金心理、核心矛盾和偏强/中性/偏弱演变条件。"
+                "五星quantitative_rating由服务端规则锁定，模型不得输出、推测、修改或覆盖星级。"
+                "前三段正文、逻辑链和情景中禁止出现买入、卖出、加仓、减仓、目标价、下单等词，"
+                "即使是否定说明也不得出现；只能使用偏强、偏弱、中性、风险和人工复核等研究语言。"
                 "logic_chain和conflicts中的每条内容必须引用至少两个不同证据键。"
                 "输出严格JSON，字段为mode、summary、overall_state、confidence、"
                 "consensus_label、key_conflict、invalidation_condition、dimensions、"
-                "logic_chain、conflicts、scenarios、risks、next_checks、limitations。"
+                "logic_chain、conflicts、scenarios、risks、next_checks、limitations、report_sections。"
                 "mode固定为deep；dimensions必须恰好覆盖六个证据维度，每项包含key、label、"
                 "state、strength、role、freshness、summary、evidence_keys。"
+                "freshness只能使用current、lagged、unavailable；"
+                "logic_chain、conflicts、risks、next_checks、limitations必须是对象数组，"
+                "每项只含text和evidence_keys，不得输出为字符串数组；"
+                "report_sections必须是对象数组，不得输出为键值映射。"
                 "scenarios必须恰好包含偏强情景、中性情景、偏弱情景，每项包含name、trigger、"
                 "confirmation、invalidation、evidence_keys，且至少引用两个证据键。"
                 "因子与技术位置只能作为条件性证据，不能单独形成方向预测。"
                 "若mode_status为evidence_diagnostic，必须将confidence设为low并明确证据不足。"
-                "全文控制在900至1400个汉字附近，避免重复数字和泛泛表述。"
+                "全文控制在1800至3600个汉字附近，最多3600字，避免重复数字和泛泛表述。"
             )
         return common + (
             "这是标准解读模式。事实、异常、研究假设、风险和后续研究建议必须分开。"

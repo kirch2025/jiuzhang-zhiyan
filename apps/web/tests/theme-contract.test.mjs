@@ -152,16 +152,35 @@ const automationSettingsUrl = new URL(
 const stylesUrl = new URL("../app/globals.css", import.meta.url);
 
 test("supports dark, light and system display modes", async () => {
-  const [appShell, settings, layout] = await Promise.all([
+  const [appShell, settings, layout, styles] = await Promise.all([
     readFile(appShellUrl, "utf8"),
     readFile(settingsUrl, "utf8"),
     readFile(layoutUrl, "utf8"),
+    readFile(stylesUrl, "utf8"),
   ]);
 
   assert.match(appShell, /type ThemeMode = "dark" \| "light" \| "system"/);
   assert.match(appShell, /jiuzhang-display-mode/);
   assert.match(appShell, /prefers-color-scheme: dark/);
+  assert.match(appShell, /DATA \/ RESEARCH/);
+  assert.match(appShell, /researchSnapshot\.dates\.price_date/);
+  assert.match(appShell, /compactDate\(researchSnapshot\.as_of_date\)/);
   assert.match(settings, /data-testid=\{`theme-\$\{option\.value\}`\}/);
+  assert.match(settings, /theme-preview-rail/);
+  assert.match(settings, /display-preview-content/);
+  assert.match(styles, /\.theme-preview\.light/);
+  assert.match(styles, /\.theme-preview\.system/);
+  assert.match(styles, /\[data-theme="light"\] \.cross-asset-panel/);
+  assert.match(styles, /\[data-theme="light"\] \.cross-asset-header/);
+  assert.match(styles, /\[data-theme="light"\] \.broker-board/);
+  assert.match(styles, /\[data-theme="light"\] \.backtest-center-workspace/);
+  assert.match(styles, /\[data-theme="light"\] \.backtest-proposal-zone/);
+  assert.match(styles, /\[data-theme="light"\] \.backtest-ml-operations/);
+  assert.match(styles, /\[data-theme="light"\] \.cockpit-dashboard \.market-operations-panel/);
+  assert.match(styles, /\[data-theme="light"\] \.cockpit-dashboard \.quant-strategy-card/);
+  assert.match(styles, /\[data-theme="light"\] \.cockpit-dashboard \.quant-regime-card/);
+  assert.match(styles, /\[data-theme="light"\] \.cockpit-dashboard \.quant-risk-card/);
+  assert.doesNotMatch(styles, /#0d1c18 0 48%, #f4f6f3 48%/);
   assert.match(layout, /document\.documentElement\.dataset\.theme/);
   assert.doesNotMatch(layout, /codex-preview/);
 });
@@ -202,9 +221,22 @@ test("provides a collapsible sidebar and categorized settings page", async () =>
   assert.match(appShell, /brand-mark-glyph/);
   assert.match(appShell, /aria-label="Quant Intelligence"/);
   assert.match(appShell, /<span aria-hidden="true">九<\/span>/);
+  for (const group of ["市场与数据", "研究与策略", "组合与智能"]) {
+    assert.match(appShell, new RegExp(group));
+  }
+  assert.match(appShell, /function SidebarNavIcon/);
+  assert.match(appShell, /aria-current=\{active === item\.label \? "page" : undefined\}/);
+  assert.match(appShell, /<details className=\{`system-health system-health-\$\{systemHealthTone\}`\}>/);
+  assert.match(appShell, /className="mobile-nav-button"/);
+  assert.match(appShell, /className=\{`sidebar-backdrop \$\{mobileMenuOpen \? "visible" : ""\}`\}/);
   assert.match(styles, /\.brand-copy\s*\{[^}]*width:\s*120px/s);
   assert.match(styles, /\.brand-name\s*\{[^}]*justify-content:\s*space-between/s);
   assert.match(styles, /\.brand-subtitle\s*\{[^}]*text-align-last:\s*justify/s);
+  assert.match(styles, /JZ Global Sidebar Navigation V3/);
+  assert.match(styles, /\.nav-group-label/);
+  assert.match(styles, /\.nav-item\.active::before/);
+  assert.match(styles, /\.system-health-panel/);
+  assert.match(styles, /@media \(max-width: 760px\)/);
   for (const label of ["配置总览", "外观显示", "数据库", "数据源", "任务调度", "AI模型", "实操账户", "报告通知", "安全审计"]) {
     assert.match(settings, new RegExp(label));
   }
@@ -217,9 +249,16 @@ test("provides a collapsible sidebar and categorized settings page", async () =>
   assert.match(manualAccountSettings, /充值和取现只登记外部券商账户的真实资金变化/);
   assert.match(manualAccountSettings, /自动下单、杠杆与融券永久关闭/);
   assert.match(settings, /CONFIGURATION READINESS/);
+  assert.match(settings, /CONFIGURATION MAP/);
+  assert.match(settings, /settings-context-bar/);
+  assert.match(settings, /aria-controls={`settings-panel-\${tab\.id}`}/);
+  assert.match(settings, /window\.history\.replaceState/);
   assert.match(settings, /状态不可用/);
   assert.match(settings, /当前仅展示规划结构，不提供无效表单、假状态或不可追溯的保存操作/);
   assert.match(styles, /\.settings-readiness-grid/);
+  assert.match(styles, /container:\s*settings-workspace\s*\/\s*inline-size/);
+  assert.match(styles, /@container settings-workspace/);
+  assert.match(styles, /\.settings-sidebar-summary/);
   assert.match(styles, /\.database-settings-grid/);
   assert.match(styles, /\.manual-settings-tabs/);
   assert.match(styles, /\.manual-account-modal/);
@@ -331,6 +370,10 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(foundationOverview, /useIntradaySnapshot && intradayMarket\?\.snapshot/);
   assert.match(foundationOverview, /fallback=\{Boolean\(/);
   assert.match(foundationOverview, /cockpit-situation-ribbon/);
+  assert.match(foundationOverview, /核验全部快照/);
+  assert.match(foundationOverview, /INTRADAY_VERIFICATION_API/);
+  assert.match(foundationOverview, /逐只检查交易日、来源、OHLC关系、价格范围及成交量额/);
+  assert.match(styles, /\.batch-verification-button/);
   assert.match(foundationOverview, /市场一秒态势摘要/);
   assert.match(foundationOverview, /01 · DECISION LAYER/);
   assert.match(foundationOverview, /02 · MARKET PANORAMA/);
@@ -980,14 +1023,38 @@ test("opens a real-evidence security drawer from treemap stocks", async () => {
   assert.match(drawer, /成交额/);
   assert.match(drawer, /intraday-snapshot/);
   assert.match(drawer, /权威日线截至/);
-  assert.match(drawer, /盘中实时参考/);
+  assert.match(drawer, /quotePhaseLabel/);
   assert.match(drawer, /盘中未收盘/);
+  assert.match(drawer, /收盘快照/);
+  assert.match(drawer, /ordered\.at\(-1\)\?\.provisional && activeSession/);
+  assert.match(drawer, /行情状态/);
+  assert.match(drawer, /全量核验已通过/);
+  assert.match(styles, /\.security-snapshot-verification-state/);
   assert.match(drawer, /昨收/);
   assert.match(drawer, /VWAP/);
   assert.match(drawer, /分钟K采集契约尚未启用/);
+  assert.match(drawer, /MA均线/);
+  assert.match(drawer, /BOLL/);
+  assert.match(drawer, /MACD/);
+  assert.match(drawer, /KDJ/);
+  assert.match(drawer, /RSI\(14\)/);
+  assert.match(drawer, /FIVE-DIMENSION RESONANCE/);
+  assert.match(drawer, /chip-distribution/);
+  assert.match(drawer, /筹码成本分布/);
+  assert.match(drawer, /收起筹码/);
+  assert.match(drawer, /展开筹码/);
+  assert.match(drawer, /aria-controls="security-chip-distribution-panel"/);
+  assert.match(drawer, /模型估算筹码成本分布/);
+  assert.match(drawer, /chipDistribution\?\.status === "ready"/);
+  assert.match(drawer, /chipDistribution\.distribution\.length > 0/);
   assert.match(styles, /\.security-market-clocks/);
   assert.match(styles, /\.security-intraday-strip/);
   assert.match(styles, /\.security-period-switch/);
+  assert.match(styles, /\.security-indicator-toolbar/);
+  assert.match(styles, /\.security-resonance-panel/);
+  assert.match(styles, /\.security-chip-panel/);
+  assert.match(styles, /\.security-chip-visibility-control/);
+  assert.match(styles, /data-chip-ready="true"/);
   assert.match(drawer, /research-profile/);
   assert.match(drawer, /end_date=/);
   assert.match(drawer, /security-analysis/);
@@ -1040,14 +1107,23 @@ test("opens a real-evidence security drawer from treemap stocks", async () => {
   assert.match(drawer, /ST状态/);
   assert.match(drawer, /涨跌停状态/);
   assert.match(drawer, /不产生交易指令/);
-  assert.match(drawer, /深度综合研判/);
+  assert.match(drawer, /生成综合研判/);
+  assert.match(drawer, /MiMo综合研判预计进度/);
+  assert.match(drawer, /预计进度/);
+  assert.doesNotMatch(drawer, /生成标准解读|更新标准解读/);
   assert.match(drawer, /analysis_mode/);
-  assert.match(drawer, /六维证据覆盖/);
-  assert.match(drawer, /约900～1400字/);
+  assert.match(drawer, /综合证据覆盖/);
+  assert.match(drawer, /最多约3600字/);
+  assert.match(drawer, /基础数据与图形归纳|EVIDENCE SYNTHESIS/);
+  assert.match(drawer, /当下市场大势结合|MARKET CONTEXT/);
+  assert.match(drawer, /深度研判与逻辑推演|LOGIC & SCENARIOS/);
+  assert.match(drawer, /五星综合评定/);
+  assert.match(drawer, /星级由冻结量化证据锁定/);
   assert.match(drawer, /核心逻辑链/);
   assert.match(drawer, /三情景条件矩阵/);
   assert.match(styles, /\.security-ai-coverage/);
   assert.match(styles, /\.security-ai-action-buttons/);
+  assert.match(styles, /\.security-ai-progress/);
   assert.match(styles, /\.security-financial-summary/);
   assert.match(styles, /\.security-financial-trend-chart/);
   assert.match(styles, /\.security-shareholder-trend-chart/);
@@ -1061,6 +1137,8 @@ test("opens a real-evidence security drawer from treemap stocks", async () => {
   assert.doesNotMatch(styles, /\.security-financial-table\s*\{[^}]*overflow-x:\s*auto/s);
   assert.match(styles, /\.security-deep-dimensions/);
   assert.match(styles, /\.security-deep-scenarios/);
+  assert.match(styles, /\.security-comprehensive-report/);
+  assert.match(styles, /\.security-rating-verdict/);
   assert.match(styles, /\.security-research-drawer/);
   assert.doesNotMatch(drawer, /Authorization|Bearer\s|api_key\s*:/);
   assert.doesNotMatch(drawer, /平安银行|贵州茅台|宁德时代/);
@@ -1080,6 +1158,21 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(workspace, /多因子合成器/);
   assert.match(workspace, /快照与模型/);
   assert.match(workspace, /模板选择与候选组装/);
+  assert.match(workspace, /研究未放行/);
+  assert.match(workspace, /templateView/);
+  assert.match(workspace, /按研究状态筛选模板/);
+  assert.match(workspace, /template\.holding_period/);
+  assert.match(workspace, /template\.core_evidence/);
+  assert.match(workspace, /template\.gate_summary/);
+  assert.match(workspace, /模板约束研究范围，LightGBM继续负责池内主排序/);
+  assert.doesNotMatch(workspace, /"数据未就绪"/);
+  assert.match(workspace, /template\.boundary/);
+  assert.match(workspace, /activeTemplateBlocked/);
+  assert.match(workspace, /研究未放行，不能生成候选池/);
+  assert.match(workspace, /evaluationDisabled/);
+  assert.match(workspace, /activeTemplateCode === "industry_leader"/);
+  assert.match(workspace, /activeTemplateCode !== "industry_leader"/);
+  assert.match(workspace, /行业龙头观察池尚未生成/);
   assert.match(workspace, /仅人工决策/);
   assert.match(workspace, /LightGBM LambdaRank/);
   assert.match(workspace, /候选池进入人工复核，不直接进入订单/);
@@ -1092,6 +1185,17 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(workspace, /财报与质量/);
   assert.match(workspace, /导出候选排名/);
   assert.match(workspace, /导出财报核验/);
+  assert.match(workspace, /20日龙虎榜/);
+  assert.match(workspace, /股东户数变化/);
+  assert.match(workspace, /shareholderCountText/);
+  assert.match(workspace, /shareholderCountTitle/);
+  assert.match(workspace, /该证据不等同机构增减持/);
+  assert.match(workspace, /currentBrokerRecommendationLabel/);
+  assert.match(workspace, /return count > 0 \? `\$\{count\}家` : "未上榜"/);
+  assert.match(workspace, /dragonTigerText/);
+  assert.match(workspace, /brokerRecommendationText/);
+  assert.match(workspace, /broker_recommendation_brokers \?\? \[\]/);
+  assert.match(workspace, /不改变LightGBM排序或候选池/);
   assert.match(workspace, /九章智研候选证券排名/);
   assert.match(workspace, /九章智研财报与质量核验/);
   assert.match(workspace, /三项同向暴露/);
@@ -1115,6 +1219,9 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(styles, /\.screener-financial-summary/);
   assert.match(styles, /\.screener-export-button/);
   assert.match(styles, /\.screener-intersection-summary/);
+  assert.match(styles, /\.screener-template-filters/);
+  assert.match(styles, /\.screener-template-meta/);
+  assert.match(styles, /\.screener-template-card\.is-selected/);
 });
 
 test("builds tradeability as an evidence-grounded active-defense workspace", async () => {
@@ -1174,11 +1281,33 @@ test("keeps five core research workspaces on one decision-first visual contract"
   assert.match(styles, /@media \(max-width: 760px\)[\s\S]*\.research-decision-bar\s*\{\s*margin:\s*14px 0/);
   assert.match(styles, /--font-display:\s*var\(--font-ui\)/);
   assert.match(styles, /--font-mono:\s*var\(--font-number\)/);
-  assert.match(styles, /--type-section-title:\s*20px/);
+  assert.match(styles, /--type-section-title:\s*22px/);
   assert.match(styles, /Institutional workspace typography contract/);
   assert.match(strategy, /strategy-laboratory-workspace/);
   assert.match(styles, /\.strategy-gate-details/);
   assert.match(styles, /\.top-actions \.snapshot-chip\s*\{\s*display:\s*none/);
+});
+
+test("renders PIT candidates from monthly evidence without fake daily diagnostics", async () => {
+  const [factor, styles] = await Promise.all([
+    readFile(factorWorkspaceUrl, "utf8"),
+    readFile(stylesUrl, "utf8"),
+  ]);
+
+  assert.match(factor, /diagnostic_mode: "daily_factor" \| "pit_candidate"/);
+  assert.match(factor, /PIT候选当前仅完成20日月末横截面研究/);
+  assert.match(factor, /有效月末观察/);
+  assert.match(factor, /月末候选与成本回测/);
+  assert.match(factor, /时点、血缘与成本核验/);
+  assert.match(factor, /diagnosticsRequestSerial/);
+  assert.match(factor, /evaluationRequestSerial/);
+  assert.match(factor, /diagnosticsMatchesSelection/);
+  assert.match(factor, /正在读取研究证据/);
+  assert.match(factor, /生产排序/);
+  assert.match(factor, /自动交易/);
+  assert.match(styles, /\.factor-candidate-grid/);
+  assert.match(styles, /\.factor-candidate-metrics/);
+  assert.match(styles, /\.factor-horizon-switch button:disabled/);
 });
 
 test("applies one institutional typography contract to every primary workspace", async () => {
@@ -1254,11 +1383,18 @@ test("builds portfolio risk as an interactive verified-analysis cockpit", async 
   assert.match(workspace, /打开计算版本/);
   assert.match(workspace, /参数快照只用于复现和审计/);
   assert.match(workspace, /内部全市场等权代理不是官方指数/);
+  assert.match(workspace, /三账户隔离/);
+  assert.match(workspace, /自动仿真账户/);
+  assert.match(workspace, /自动模拟成交/);
+  assert.match(workspace, /券商订单发送/);
+  assert.match(workspace, /永久关闭/);
   assert.doesNotMatch(workspace, /一键再平衡|模拟风险值|示例组合/);
   assert.doesNotMatch(shell, /组合与风险[^\n]+建设中/);
   assert.match(styles, /\.portfolio-command-grid/);
   assert.match(styles, /\.portfolio-risk-radar/);
   assert.match(styles, /\.portfolio-lineage-flow/);
+  assert.match(styles, /\.portfolio-account-stack/);
+  assert.match(styles, /\.portfolio-policy-list/);
 });
 
 test("builds Jiuzhang AI as a controlled evidence-grounded research terminal", async () => {
@@ -1313,6 +1449,53 @@ test("keeps menu, page heading and browser title names identical", async () => {
     assert.match(workspace, new RegExp(`title="${name}"`));
     assert.match(page, new RegExp(`title: "${name}"`));
   }
+});
+
+test("applies the JZ Research UI V3 hierarchy across workspaces and login", async () => {
+  const [
+    styles,
+    header,
+    dashboard,
+    market,
+    governance,
+    screener,
+    factor,
+    strategyNavigation,
+    backtest,
+    portfolio,
+    ai,
+    login,
+  ] = await Promise.all([
+    readFile(stylesUrl, "utf8"),
+    readFile(researchPageHeaderUrl, "utf8"),
+    readFile(dashboardUrl, "utf8"),
+    readFile(marketWorkspaceUrl, "utf8"),
+    readFile(governanceWorkspaceUrl, "utf8"),
+    readFile(screenerWorkspaceUrl, "utf8"),
+    readFile(factorWorkspaceUrl, "utf8"),
+    readFile(strategyResearchHeaderUrl, "utf8"),
+    readFile(backtestCenterWorkspaceUrl, "utf8"),
+    readFile(portfolioRiskWorkspaceUrl, "utf8"),
+    readFile(jiuzhangAiWorkspaceUrl, "utf8"),
+    readFile(loginPageUrl, "utf8"),
+  ]);
+
+  assert.match(header, /data-ui-standard="jz-research-v3"/);
+  for (const workspace of [dashboard, market, governance, screener, factor, strategyNavigation, backtest]) {
+    assert.match(workspace, /workspace-local-nav/);
+  }
+  assert.match(portfolio, /portfolio-local-nav workspace-local-nav/);
+  assert.match(portfolio, /总览与状态/);
+  assert.match(portfolio, /证据血缘/);
+  assert.match(ai, /ai-local-nav workspace-local-nav/);
+  assert.match(ai, /研究会话/);
+  assert.match(ai, /能力边界/);
+  assert.match(login, /data-ui-standard="jz-research-v3"/);
+  assert.match(login, /自动交易关闭/);
+  assert.match(styles, /JZ Research UI Standard V3/);
+  assert.match(styles, /container:\s*research-workspace\s*\/\s*inline-size/);
+  assert.match(styles, /@container research-workspace \(max-width: 760px\)/);
+  assert.match(styles, /@media \(prefers-reduced-motion: reduce\)/);
 });
 
 test("requires governed login and exposes administrator security controls", async () => {

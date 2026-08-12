@@ -107,6 +107,53 @@ def normalize_security(row: dict[str, Any]) -> NormalizedResult:
     )
 
 
+def normalize_company_profile(
+    row: dict[str, Any],
+    *,
+    observed_on: date,
+) -> NormalizedResult:
+    issues: list[QualityIssue] = []
+    ts_code = str(row.get("ts_code") or "").strip()
+    company_name = str(row.get("com_name") or "").strip()
+    if not TS_CODE_PATTERN.fullmatch(ts_code):
+        issues.append(QualityIssue("INVALID_TS_CODE", "error", {"ts_code": ts_code}))
+    if not company_name:
+        issues.append(
+            QualityIssue("REQUIRED_FIELD_MISSING", "error", {"field": "com_name"})
+        )
+    registered_capital = _decimal(row.get("reg_capital"), "reg_capital", issues)
+    employees: int | None = None
+    if row.get("employees") not in (None, ""):
+        employee_number = _decimal(row.get("employees"), "employees", issues)
+        if employee_number is not None and employee_number >= 0:
+            employees = int(employee_number)
+        else:
+            issues.append(
+                QualityIssue("INVALID_COMPANY_EMPLOYEE_COUNT", "error", {})
+            )
+    if registered_capital is not None and registered_capital < 0:
+        issues.append(QualityIssue("INVALID_REGISTERED_CAPITAL", "error", {}))
+    if any(issue.severity == "error" for issue in issues):
+        return NormalizedResult(None, issues)
+    return NormalizedResult(
+        {
+            "ts_code": ts_code,
+            "observed_on": observed_on,
+            "company_name": company_name,
+            "legal_representative": str(row.get("chairman") or "").strip() or None,
+            "general_manager": str(row.get("manager") or "").strip() or None,
+            "registered_capital_wan": registered_capital,
+            "setup_date": _date(row.get("setup_date"), "setup_date", issues),
+            "province": str(row.get("province") or "").strip() or None,
+            "city": str(row.get("city") or "").strip() or None,
+            "website": str(row.get("website") or "").strip() or None,
+            "employees": employees,
+            "main_business": str(row.get("main_business") or "").strip() or None,
+        },
+        issues,
+    )
+
+
 def _metric_strings(
     row: dict[str, Any],
     fields: tuple[str, ...],

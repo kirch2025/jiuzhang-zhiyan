@@ -212,6 +212,19 @@ def test_manual_position_events_are_point_in_time_and_holding_scoped() -> None:
     assert "v.known_at<=p.as_of" in service
 
 
+def test_manual_performance_is_continuous_and_not_profit_gated() -> None:
+    service = (ROOT / "app" / "manual_trading_service.py").read_text(encoding="utf-8")
+    assert '"profitability_required_for_manual_release": False' in service
+    assert '"review_checkpoints_trade_days": [1, 3, 5, 10]' in service
+    assert '"day_20_role": "research_comparison_only"' in service
+    assert '"monitoring_mode": "continuous_mark_to_market"' in service
+    assert "maximum_favorable_excursion" in service
+    assert "maximum_adverse_excursion" in service
+    assert "observed_trade_days" in service
+    assert 'account_rules["market_regime_snapshot"] = market_regime' in service
+    assert '"automatic_order_allowed": False' in service
+
+
 def test_broker_reconciliation_is_normalized_append_only_evidence() -> None:
     request = ManualBrokerStatementLineRequest(
         broker_reference="broker-fill-001",

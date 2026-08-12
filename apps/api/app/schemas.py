@@ -181,6 +181,33 @@ class TaskControlManualAction(BaseModel):
     availability_boundary: str
 
 
+class TaskControlWorkflowItem(BaseModel):
+    code: Literal["midday_snapshot", "post_close_closeout"]
+    name: str
+    description: str
+    target_date: date | None = None
+    status: Literal[
+        "ready",
+        "queued",
+        "running",
+        "waiting_source",
+        "succeeded",
+        "partial",
+        "failed",
+        "unavailable",
+    ]
+    progress_percent: int = Field(default=0, ge=0, le=100)
+    stage: str
+    message: str
+    enabled: bool = False
+    job_id: UUID | None = None
+    trigger_type: str | None = None
+    next_action_at: datetime | None = None
+    updated_at: datetime | None = None
+    checkpoints: list[dict[str, Any]] = Field(default_factory=list)
+    availability_boundary: str
+
+
 class TaskControlState(BaseModel):
     generated_at: datetime
     timezone: Literal["Asia/Shanghai"] = "Asia/Shanghai"
@@ -191,6 +218,7 @@ class TaskControlState(BaseModel):
     catalog: list[TaskControlCatalogItem] = Field(default_factory=list)
     refresh_policies: list[TaskControlRefreshPolicyItem] = Field(default_factory=list)
     recent_runs: list[TaskControlRunItem] = Field(default_factory=list)
+    daily_workflows: list[TaskControlWorkflowItem] = Field(default_factory=list)
     manual_actions: list[TaskControlManualAction] = Field(default_factory=list)
     phase2_readiness: TaskControlReadiness
     evidence_boundary: str
@@ -265,12 +293,14 @@ class AiModelState(BaseModel):
 class AutomationScheduleInput(BaseModel):
     enabled: bool = True
     timezone: Literal["Asia/Shanghai"] = "Asia/Shanghai"
+    midday_enabled: bool = True
+    midday_time: str = "11:35"
     primary_time: str = "17:30"
     retry_time: str = "19:00"
     max_attempts: int = Field(default=2, ge=1, le=2)
     advance_research: bool = True
 
-    @field_validator("primary_time", "retry_time")
+    @field_validator("midday_time", "primary_time", "retry_time")
     @classmethod
     def validate_schedule_time(cls, value: str) -> str:
         clean = value.strip()
@@ -282,8 +312,11 @@ class AutomationScheduleInput(BaseModel):
 
     @model_validator(mode="after")
     def validate_retry_order(self) -> "AutomationScheduleInput":
+        midday = datetime.strptime(self.midday_time, "%H:%M").time()
         primary = datetime.strptime(self.primary_time, "%H:%M").time()
         retry = datetime.strptime(self.retry_time, "%H:%M").time()
+        if not time(11, 30) <= midday < time(13, 0):
+            raise ValueError("午间快照时间必须位于11:30至13:00之间")
         if retry <= primary:
             raise ValueError("重试时间必须晚于首次执行时间")
         return self
@@ -299,6 +332,11 @@ class AutomationScheduleState(AutomationScheduleInput):
     last_target_trade_date: date | None = None
     next_check_at: datetime | None = None
     last_error: str | None = None
+    midday_last_decision: str = "午间快照调度尚未启动"
+    midday_last_job_id: UUID | None = None
+    midday_last_target_trade_date: date | None = None
+    midday_next_check_at: datetime | None = None
+    midday_last_error: str | None = None
     evidence_last_decision: str = "龙虎榜盘后调度尚未启动"
     evidence_last_job_id: UUID | None = None
     evidence_last_target_trade_date: date | None = None
@@ -348,6 +386,20 @@ def recent_month_start() -> date:
     return date.today() - timedelta(days=31)
 
 
+FoundationDataset = Literal[
+    "security_master",
+    "security_company_profile_snapshot",
+    "trade_calendar_sse",
+    "trade_calendar_szse",
+    "daily_bar",
+    "daily_basic",
+    "adjustment_factor",
+    "trading_halt",
+    "price_limit",
+    "st_status",
+]
+
+
 class FoundationSyncRequest(BaseModel):
     calendar_start: date = Field(default_factory=current_year_start)
     calendar_end: date = Field(default_factory=future_calendar_end)
@@ -355,6 +407,7 @@ class FoundationSyncRequest(BaseModel):
     advance_research: bool = True
     trigger: Literal["manual", "automatic"] = "manual"
     schedule_attempt: int | None = Field(default=None, ge=1, le=2)
+    retry_datasets: list[FoundationDataset] | None = None
 
     @model_validator(mode="after")
     def validate_dates(self) -> "FoundationSyncRequest":
@@ -366,6 +419,12 @@ class FoundationSyncRequest(BaseModel):
             raise ValueError("自动同步必须记录调度尝试序号")
         if self.trigger == "manual" and self.schedule_attempt is not None:
             raise ValueError("手动同步不得携带调度尝试序号")
+        if self.retry_datasets is not None and not self.retry_datasets:
+            raise ValueError("断点补齐数据集不能为空")
+        if self.retry_datasets is not None and len(set(self.retry_datasets)) != len(
+            self.retry_datasets
+        ):
+            raise ValueError("断点补齐数据集不得重复")
         return self
 
 
@@ -384,6 +443,36 @@ class SyncJobState(BaseModel):
     requested_at: datetime
     started_at: datetime | None = None
     completed_at: datetime | None = None
+
+
+class DailyWorkflowRequest(BaseModel):
+    workflow_type: Literal["midday_snapshot", "post_close_closeout"]
+    target_trade_date: date = Field(default_factory=current_date)
+    trigger: Literal["manual", "automatic"] = "manual"
+    schedule_attempt: int | None = Field(default=None, ge=1, le=2)
+    advance_research: bool = True
+    force: bool = False
+
+    @model_validator(mode="after")
+    def validate_workflow(self) -> "DailyWorkflowRequest":
+        if self.target_trade_date > current_date():
+            raise ValueError("工作流目标交易日不能晚于当前日期")
+        if self.trigger == "automatic" and self.schedule_attempt is None:
+            raise ValueError("自动工作流必须记录调度尝试序号")
+        if self.trigger == "manual" and self.schedule_attempt is not None:
+            raise ValueError("手动工作流不得携带调度尝试序号")
+        if self.workflow_type == "midday_snapshot" and self.schedule_attempt not in {
+            None,
+            1,
+        }:
+            raise ValueError("午间快照自动任务仅允许一次尝试")
+        return self
+
+
+class DailyWorkflowCreated(BaseModel):
+    job_id: UUID
+    status: Literal["queued", "running", "succeeded", "partial", "failed"]
+    reused: bool = False
 
 
 class DataOverviewState(BaseModel):
@@ -543,16 +632,18 @@ class ModelResearchControlUpdate(BaseModel):
 
 class ModelResearchControlState(BaseModel):
     trigger_mode: Literal["manual", "automatic"] = "manual"
+    schedule_frequency: Literal["weekly", "monthly"] = "monthly"
     weekly_day: int = Field(default=5, ge=0, le=6)
     scheduled_time: time = time(9, 30)
     algorithms: list[str] = Field(default_factory=list)
-    max_rows: int = Field(default=240000, ge=20000, le=300000)
-    max_trade_days: int = Field(default=420, ge=220, le=500)
-    per_day_cap: int = Field(default=570, ge=100, le=1000)
-    hard_timeout_seconds: int = Field(default=900, ge=120, le=1800)
+    max_rows: int = Field(default=420000, ge=20000, le=500000)
+    max_trade_days: int = Field(default=1400, ge=220, le=1500)
+    per_day_cap: int = Field(default=300, ge=100, le=1000)
+    hard_timeout_seconds: int = Field(default=3600, ge=120, le=3600)
     daily_inference_enabled: bool = True
     daily_inference_time: time = time(18, 10)
     automatic_execution_allowed: bool = False
+    quarterly_manual_review_required: bool = True
     updated_at: datetime | None = None
 
 
@@ -643,6 +734,47 @@ class ModelResearchOperationsState(BaseModel):
     latest_inference: ModelResearchInferenceState | None = None
     latest_score_summaries: list[ModelResearchScoreSummary] = Field(default_factory=list)
     boundary: str
+
+
+class ModelHorizonStabilityState(BaseModel):
+    id: UUID
+    source_model_run_id: UUID
+    stability_version: str
+    status: Literal["running", "succeeded", "failed"]
+    window_trade_days: int
+    window_count: int
+    summary: dict[str, Any] = Field(default_factory=dict)
+    evidence_fingerprint: str | None = None
+    error_message: str | None = None
+    requested_by: str
+    started_at: datetime
+    completed_at: datetime | None = None
+    automatic_execution_allowed: bool = False
+    model_promotion_authorized: bool = False
+    windows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class IndustryLeaderObservationState(BaseModel):
+    id: UUID
+    observation_version: str
+    as_of_date: date
+    signal_available_date: date
+    status: Literal["running", "succeeded", "failed"]
+    universe_count: int
+    scored_count: int
+    industry_count: int
+    coverage_ratio: Decimal
+    readiness_status: Literal["not_ready", "research_only"]
+    summary: dict[str, Any] = Field(default_factory=dict)
+    evidence_fingerprint: str | None = None
+    error_message: str | None = None
+    requested_by: str
+    started_at: datetime
+    completed_at: datetime | None = None
+    automatic_execution_allowed: bool = False
+    ranking_affected: bool = False
+    leaders: list[dict[str, Any]] = Field(default_factory=list)
+    manual_performance: dict[str, Any] = Field(default_factory=dict)
 
 
 class ModelResearchRunCreated(BaseModel):
@@ -786,6 +918,26 @@ class IntradaySecuritySnapshot(BaseModel):
     duration_ms: int | None = None
     age_seconds: int | None = None
     refresh_seconds: int
+    evidence_boundary: str
+    manual_verification_status: Literal["not_applicable", "pending", "confirmed"]
+    manual_verified_at: datetime | None = None
+    manual_verified_by: str | None = None
+
+
+class IntradayBatchVerificationState(BaseModel):
+    status: Literal["unavailable", "pending", "partial", "confirmed"]
+    session: Literal["preopen", "open", "lunch", "closed"]
+    trade_date: date | None = None
+    snapshot_run_id: UUID | None = None
+    captured_at: datetime | None = None
+    eligible_count: int = 0
+    passed_count: int = 0
+    failed_count: int = 0
+    confirmed_count: int = 0
+    newly_confirmed_count: int = 0
+    verified_at: datetime | None = None
+    verified_by: str | None = None
+    validation_version: str = "intraday-close-batch-v1.0"
     evidence_boundary: str
 
 
@@ -1215,6 +1367,21 @@ class SecurityResearchProfile(BaseModel):
     market: str | None = None
     exchange: str
     list_status: str
+    list_date: date | None = None
+    area: str | None = None
+    company_name: str | None = None
+    legal_representative: str | None = None
+    general_manager: str | None = None
+    registered_capital_wan: Decimal | None = None
+    setup_date: date | None = None
+    company_province: str | None = None
+    company_city: str | None = None
+    website: str | None = None
+    employees: int | None = None
+    main_business: str | None = None
+    company_observed_on: date | None = None
+    company_source: str | None = None
+    company_quality_status: str | None = None
     trade_date: date | None = None
     close: Decimal | None = None
     pct_change: Decimal | None = None
@@ -1871,6 +2038,49 @@ class SecurityBollingerHistoryPoint(BaseModel):
     bandwidth: Decimal
 
 
+class SecurityTechnicalIndicatorPoint(BaseModel):
+    trade_date: date
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    amount: Decimal
+    ma5: Decimal | None = None
+    ma10: Decimal | None = None
+    ma20: Decimal | None = None
+    ma60: Decimal | None = None
+    boll_upper: Decimal | None = None
+    boll_middle: Decimal | None = None
+    boll_lower: Decimal | None = None
+    macd_dif: Decimal | None = None
+    macd_dea: Decimal | None = None
+    macd_histogram: Decimal | None = None
+    kdj_k: Decimal | None = None
+    kdj_d: Decimal | None = None
+    kdj_j: Decimal | None = None
+    rsi14: Decimal | None = None
+
+
+class SecurityTechnicalResonanceItem(BaseModel):
+    code: Literal["trend", "momentum", "short_position", "volatility", "volume_price"]
+    label: str
+    direction: Literal["bullish", "bearish", "neutral", "unknown"]
+    state: str
+    evidence: str
+
+
+class SecurityTechnicalResonanceState(BaseModel):
+    status: Literal["aligned", "conflicted", "neutral", "insufficient"]
+    direction: Literal["bullish", "bearish", "mixed", "neutral", "unknown"]
+    label: str
+    bullish_count: int = 0
+    bearish_count: int = 0
+    neutral_count: int = 0
+    items: list[SecurityTechnicalResonanceItem] = Field(default_factory=list)
+    methodology: str
+    evidence_boundary: str
+
+
 class SecurityTechnicalPositionState(BaseModel):
     status: Literal["ready", "unavailable"]
     ts_code: str
@@ -1902,6 +2112,41 @@ class SecurityTechnicalPositionState(BaseModel):
     liquidity_evidence_ready: bool
     squeeze_highlight_eligible: bool
     history: list[SecurityBollingerHistoryPoint]
+    indicator_suite_version: Literal["security-technical-suite-v1.0.0"] = (
+        "security-technical-suite-v1.0.0"
+    )
+    indicator_series: list[SecurityTechnicalIndicatorPoint] = Field(default_factory=list)
+    resonance: SecurityTechnicalResonanceState | None = None
+    unavailable_reason: str | None = None
+    evidence_boundary: str
+
+
+class SecurityChipDistributionPoint(BaseModel):
+    price: Decimal
+    percent: Decimal
+
+
+class SecurityChipDistributionState(BaseModel):
+    status: Literal["ready", "unavailable"]
+    ts_code: str
+    requested_cutoff: date
+    trade_date: date | None = None
+    source: Literal["tushare"] = "tushare"
+    availability_scope: Literal["post_close"] = "post_close"
+    model_estimate: Literal[True] = True
+    algorithm_version: Literal["tushare-triangular-distribution"] = (
+        "tushare-triangular-distribution"
+    )
+    historical_low: Decimal | None = None
+    historical_high: Decimal | None = None
+    cost_5pct: Decimal | None = None
+    cost_15pct: Decimal | None = None
+    cost_50pct: Decimal | None = None
+    cost_85pct: Decimal | None = None
+    cost_95pct: Decimal | None = None
+    weighted_average: Decimal | None = None
+    winner_rate: Decimal | None = None
+    distribution: list[SecurityChipDistributionPoint] = Field(default_factory=list)
     unavailable_reason: str | None = None
     evidence_boundary: str
 
@@ -2386,13 +2631,42 @@ class FactorIcDistributionBin(BaseModel):
     share: float
 
 
+class FactorCandidateEvidenceState(BaseModel):
+    research_frequency: Literal["monthly"]
+    lifecycle_status: str
+    candidate_version: str
+    preprocessing_version: str
+    backtest_version: str | None = None
+    standardized_snapshot_count: int
+    observation_periods: int
+    gross_compound_return: Decimal | None = None
+    net_compound_return: Decimal | None = None
+    maximum_drawdown: Decimal | None = None
+    average_turnover: Decimal | None = None
+    total_transaction_cost_cny: Decimal | None = None
+    positive_net_period_ratio: Decimal | None = None
+    point_in_time_violation_count: int
+    lineage_gap_count: int
+    evidence_status: Literal["not_ready", "evidence_ready"]
+    reasons: list[str]
+    production_weight: Decimal
+    production_ranking_enabled: bool
+    automatic_execution_allowed: bool
+
+
 class FactorDiagnosticsState(BaseModel):
     factor_code: str
     factor_name: str
     prior_direction: Literal["positive", "negative", "research"]
     horizon_days: Literal[5, 10, 20]
     as_of: date
-    calculation_version: Literal["factor-diagnostics-v1.0"]
+    calculation_version: Literal[
+        "factor-diagnostics-v1.0",
+        "pit-candidate-diagnostics-v1.0",
+    ]
+    diagnostic_mode: Literal["daily_factor", "pit_candidate"] = "daily_factor"
+    observation_unit: Literal["trading_day", "month_end"] = "trading_day"
+    supported_horizons: list[Literal[5, 10, 20]]
     factor_trade_date_start: date | None = None
     factor_trade_date_end: date | None = None
     evaluation_available_date_end: date | None = None
@@ -2403,6 +2677,7 @@ class FactorDiagnosticsState(BaseModel):
     yearly: list[FactorPeriodDiagnosticItem]
     quarterly: list[FactorPeriodDiagnosticItem]
     ic_distribution: list[FactorIcDistributionBin]
+    candidate_evidence: FactorCandidateEvidenceState | None = None
     evidence_boundary: str
 
 
@@ -3606,6 +3881,12 @@ class ManualPositionState(BaseModel):
     mark_trade_date: date | None = None
     mark_price: Decimal | None = None
     market_value: Decimal | None = None
+    average_cost: Decimal | None = None
+    unrealized_pnl: Decimal | None = None
+    unrealized_return: Decimal | None = None
+    observed_trade_days: int = 0
+    maximum_favorable_excursion: Decimal | None = None
+    maximum_adverse_excursion: Decimal | None = None
 
 
 class ManualResearchActionItem(BaseModel):
@@ -3728,6 +4009,7 @@ class ManualAccountOverviewState(BaseModel):
     position_events: list[ManualPositionEventItem] = Field(default_factory=list)
     position_event_state: ManualPositionEventState | None = None
     operational_readiness: ManualOperationalReadiness | None = None
+    performance_policy: dict[str, Any] = Field(default_factory=dict)
     result_boundary: str = "仅记录人工在外部券商完成的成交；系统不会创建、路由或提交订单。"
 
 
@@ -3751,6 +4033,8 @@ class ManualPretradeCheckRequest(BaseModel):
     trade_date: date
     share_quantity: int = Field(gt=0)
     reference_price: Decimal = Field(gt=0)
+    research_template_code: str | None = Field(default=None, max_length=64)
+    research_observation_run_id: UUID | None = None
 
 
 class ManualPretradeCheckState(BaseModel):
@@ -3767,6 +4051,10 @@ class ManualPretradeCheckState(BaseModel):
     quant_rating_label: str | None = None
     quant_rating_score: Decimal | None = None
     quant_rating_signal_available_date: date | None = None
+    market_regime: dict[str, Any] = Field(default_factory=dict)
+    research_template_code: str | None = None
+    research_observation_run_id: UUID | None = None
+    research_signal_snapshot: dict[str, Any] = Field(default_factory=dict)
     result_boundary: str
 
 
@@ -3820,6 +4108,8 @@ class ManualTradeFillState(BaseModel):
     closed_episode_id: UUID | None = None
     post_exit_review_id: UUID | None = None
     gate_exception: bool = False
+    research_template_code: str | None = None
+    research_observation_run_id: UUID | None = None
     automatic_order: Literal[False]
     result_boundary: str
 
@@ -4353,6 +4643,27 @@ class SecurityDeepScenario(BaseModel):
     evidence_keys: list[str] = Field(min_length=1, max_length=6)
 
 
+class SecurityResearchReportSection(BaseModel):
+    key: Literal["core_evidence", "market_context", "deep_reasoning"]
+    title: str = Field(min_length=1, max_length=40)
+    summary: str = Field(min_length=1, max_length=600)
+    evidence_keys: list[str] = Field(min_length=1, max_length=6)
+
+
+class SecurityQuantitativeRating(BaseModel):
+    status: Literal["rated", "insufficient"]
+    stars: int | None = Field(default=None, ge=1, le=5)
+    label: str = Field(min_length=1, max_length=40)
+    base_label: str = Field(min_length=1, max_length=40)
+    confidence: Literal["high", "medium", "low", "unavailable"]
+    data_completeness_pct: int = Field(ge=0, le=100)
+    tradeability_status: Literal["research_only", "blocked", "unknown"]
+    effective_date: str | None = None
+    cap_reasons: list[str] = Field(default_factory=list, max_length=5)
+    methodology: str = Field(min_length=1, max_length=500)
+    boundary: str = Field(min_length=1, max_length=500)
+
+
 class SecurityDeepAnalysisPayload(BaseModel):
     mode: Literal["deep"] = "deep"
     summary: str = Field(min_length=1, max_length=300)
@@ -4368,6 +4679,8 @@ class SecurityDeepAnalysisPayload(BaseModel):
     risks: list[StrategyAnalysisInsight] = Field(default_factory=list, max_length=5)
     next_checks: list[StrategyAnalysisInsight] = Field(default_factory=list, max_length=5)
     limitations: list[StrategyAnalysisInsight] = Field(default_factory=list, max_length=5)
+    report_sections: list[SecurityResearchReportSection] = Field(min_length=3, max_length=3)
+    quantitative_rating: SecurityQuantitativeRating | None = None
 
 
 class SecurityAnalysisState(BaseModel):
@@ -4684,6 +4997,14 @@ class ScreenerFilters(BaseModel):
 
 class ScreenerEvaluationRequest(BaseModel):
     as_of_date: date | None = None
+    template_code: Literal[
+        "reversal_low_vol",
+        "small_low_vol",
+        "low_vol_dividend_watch",
+        "growth_breakout",
+        "trend_momentum",
+        "earnings_improvement",
+    ] | None = None
     use_size_neutralized: bool = True
     factors: list[ScreenerFactorWeight] = Field(min_length=1, max_length=5)
     filters: ScreenerFilters = Field(default_factory=ScreenerFilters)
@@ -4713,7 +5034,16 @@ class ScreenerTemplateState(BaseModel):
     template_code: str
     name: str
     description: str
+    style: Literal["offensive", "balanced", "defensive", "core"]
+    holding_period: str
+    core_evidence: list[str]
+    gate_summary: str
     availability: Literal["available", "research_only", "blocked"]
+    operational_stage: Literal[
+        "manual_ready", "live_observation", "evidence_accumulated"
+    ]
+    release_sequence: int = Field(default=99, ge=1, le=99)
+    release_plan: Literal["released", "next", "queued", "final"] = "queued"
     factors: list[ScreenerFactorWeight]
     filters: ScreenerFilters
     boundary: str
@@ -4760,6 +5090,24 @@ class ScreenerResultItem(BaseModel):
     factor_values: dict[str, float]
     factor_contributions: dict[str, float]
     challenger_scores: dict[str, Any] = Field(default_factory=dict)
+    dragon_tiger_status: Literal["listed", "not_listed", "uncovered"] = "uncovered"
+    dragon_tiger_days_20: int | None = None
+    dragon_tiger_latest_date: date | None = None
+    broker_recommendation_status: Literal[
+        "recommended", "not_recommended", "uncovered"
+    ] = "uncovered"
+    broker_recommendation_month: date | None = None
+    broker_recommendation_count: int | None = None
+    broker_recommendation_brokers: list[str] = Field(default_factory=list)
+    shareholder_count_status: Literal[
+        "available", "insufficient", "uncovered"
+    ] = "uncovered"
+    shareholder_count_latest: int | None = None
+    shareholder_count_previous: int | None = None
+    shareholder_count_change_ratio: Decimal | None = None
+    shareholder_count_announcement_date: date | None = None
+    shareholder_count_report_period: date | None = None
+    observation_signals: list[str] = Field(default_factory=list)
     restriction_reasons: list[str]
 
 
@@ -4803,6 +5151,12 @@ class ScreenerEvaluationState(BaseModel):
     ranking_mode: Literal["lightgbm_primary", "explicit_factor_fallback"]
     primary_model_coverage: Decimal
     ranking_fallback_reason: str | None = None
+    template_code: str | None = None
+    operational_stage: Literal[
+        "manual_ready", "live_observation", "evidence_accumulated"
+    ]
+    market_regime: dict[str, Any] = Field(default_factory=dict)
+    live_observation_policy: dict[str, Any] = Field(default_factory=dict)
     funnel: list[ScreenerFunnelStage]
     items: list[ScreenerResultItem]
     venn_factors: list[ScreenerFactorCode]

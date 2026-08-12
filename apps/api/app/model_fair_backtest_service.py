@@ -8,6 +8,10 @@ from .backtest_center_service import BacktestCenterService
 from .config_store import EncryptedBootstrapStore
 from .database import open_database
 from .migrations import apply_migrations
+from .model_portfolio_attribution_service import (
+    ModelPortfolioAttributionError,
+    ModelPortfolioAttributionService,
+)
 from .short_backtest_service import (
     COMMISSION_RATE,
     MAX_PARTICIPATION,
@@ -135,7 +139,21 @@ class ModelFairBacktestService:
                     (Jsonb(summary), results[0]["tradeability_run_id"], batch_id),
                 )
                 connection.commit()
-            return {"batch_id": str(batch_id), "status": "succeeded", **summary}
+            try:
+                attribution = ModelPortfolioAttributionService(self.store).diagnose(
+                    batch_id
+                )
+                attribution_error = None
+            except ModelPortfolioAttributionError as exc:
+                attribution = None
+                attribution_error = str(exc)
+            return {
+                "batch_id": str(batch_id),
+                "status": "succeeded",
+                **summary,
+                "portfolio_attribution": attribution,
+                "portfolio_attribution_error": attribution_error,
+            }
         except Exception as exc:
             self._mark_failed(batch_id, str(exc))
             raise

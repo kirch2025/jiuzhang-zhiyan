@@ -89,6 +89,7 @@ class ShortBacktestService:
         strategy_version_id: UUID | None = None,
         signal_source: str = "linear_factor",
         source_research_model_run_id: UUID | None = None,
+        tradeability_run_id: UUID | None = None,
     ) -> UUID:
         self._validate_range(start_date, end_date)
         profile_rule = SUPPORTED_PROFILE_RULES.get(horizon_profile)
@@ -175,17 +176,28 @@ class ShortBacktestService:
                 ).fetchone()
             else:
                 raise ShortBacktestError("未知回测评分来源")
-            tradeability = connection.execute(
-                """
-                select id
-                from tradeability_calculation_run
-                where status='succeeded' and readiness_passed=true
-                  and requested_start<=%s and requested_end>=%s
-                order by snapshot_row_count desc, completed_at desc
-                limit 1
-                """,
-                (start_date, end_date),
-            ).fetchone()
+            if tradeability_run_id is None:
+                tradeability = connection.execute(
+                    """
+                    select id
+                    from tradeability_calculation_run
+                    where status='succeeded' and readiness_passed=true
+                      and requested_start<=%s and requested_end>=%s
+                    order by snapshot_row_count desc, completed_at desc
+                    limit 1
+                    """,
+                    (start_date, end_date),
+                ).fetchone()
+            else:
+                tradeability = connection.execute(
+                    """
+                    select id
+                    from tradeability_calculation_run
+                    where id=%s and status='succeeded' and readiness_passed=true
+                      and requested_start<=%s and requested_end>=%s
+                    """,
+                    (tradeability_run_id, start_date, end_date),
+                ).fetchone()
             if tradeability is None:
                 raise ShortBacktestError("没有覆盖回测区间的可交易性证据")
             configuration = {
@@ -400,7 +412,30 @@ class ShortBacktestService:
                     raise ShortBacktestError(
                         f"{signal_date.isoformat()}历史时点候选不足{target_size}只"
                     )
-                desired = self._desired_codes(candidates, holdings, configuration)
+                beta_audit: dict[str, Any] | None = None
+                beta_soft_audit: dict[str, Any] | None = None
+                selection_rule = configuration.get("portfolio_selection_rule")
+                if selection_rule in {
+                    "port_beta_r1_minimum_floor",
+                    "port_beta_soft_r1_fixed_blend",
+                }:
+                    candidates = self._attach_candidate_betas(
+                        connection,
+                        run["tradeability_run_id"],
+                        signal_date,
+                        candidates,
+                        configuration,
+                    )
+                    if selection_rule == "port_beta_r1_minimum_floor":
+                        desired, beta_audit = self._beta_constrained_codes(
+                            candidates, configuration
+                        )
+                    else:
+                        desired, beta_soft_audit = self._beta_soft_adjusted_codes(
+                            candidates, configuration
+                        )
+                else:
+                    desired = self._desired_codes(candidates, holdings, configuration)
                 self._record_signal_candidates(
                     connection,
                     run_id,
@@ -410,6 +445,22 @@ class ShortBacktestService:
                     desired,
                     str(run["signal_source"]),
                 )
+                if beta_audit is not None:
+                    self._record_beta_constraint_audit(
+                        connection,
+                        run_id,
+                        signal_date,
+                        trade_date,
+                        beta_audit,
+                    )
+                if beta_soft_audit is not None:
+                    self._record_beta_soft_adjustment_audit(
+                        connection,
+                        run_id,
+                        signal_date,
+                        trade_date,
+                        beta_soft_audit,
+                    )
                 price_codes = set(holdings) | {
                     str(item["ts_code"]) for item in candidates
                 }
@@ -491,7 +542,7 @@ class ShortBacktestService:
                     if slots <= 0:
                         break
                     code = str(item["ts_code"])
-                    if code in holdings:
+                    if code in holdings or code not in desired:
                         continue
                     order_sequence += 1
                     price_row = prices.get(code)
@@ -770,6 +821,442 @@ class ShortBacktestService:
         return desired
 
     @staticmethod
+    def _attach_candidate_betas(
+        connection: Any,
+        tradeability_run_id: UUID,
+        signal_date: date,
+        candidates: list[dict[str, Any]],
+        configuration: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        lookback = int(configuration.get("beta_lookback_trade_days", 60))
+        minimum_observations = int(
+            configuration.get("beta_minimum_observations", 40)
+        )
+        pool_size = int(configuration.get("beta_candidate_pool_size", 60))
+        if not 20 <= minimum_observations <= lookback <= 252:
+            raise ShortBacktestError("PORT-BETA-R1 Beta观察窗口配置不合法")
+        if not 30 <= pool_size <= 100 or len(candidates) < pool_size:
+            raise ShortBacktestError("PORT-BETA-R1 Top60候选证据不完整")
+        pool_codes = [str(item["ts_code"]) for item in candidates[:pool_size]]
+        beta_by_code, observation_by_code = (
+            ShortBacktestService._candidate_beta_evidence(
+                connection,
+                signal_date,
+                pool_codes,
+                lookback=lookback,
+                minimum_observations=minimum_observations,
+            )
+        )
+        enriched: list[dict[str, Any]] = []
+        for rank, item in enumerate(candidates, start=1):
+            enriched_item = dict(item)
+            evidence = beta_by_code.get(str(item["ts_code"]))
+            if evidence is not None:
+                enriched_item["beta_60"] = evidence[0]
+                enriched_item["beta_observations"] = evidence[1]
+            else:
+                enriched_item["beta_observations"] = observation_by_code.get(
+                    str(item["ts_code"]), 0
+                )
+            enriched_item["universe_rank"] = rank
+            enriched.append(enriched_item)
+        return enriched
+
+    @staticmethod
+    def _candidate_beta_evidence(
+        connection: Any,
+        signal_date: date,
+        codes: list[str],
+        *,
+        lookback: int = 60,
+        minimum_observations: int = 40,
+    ) -> tuple[dict[str, tuple[Decimal, int]], dict[str, int]]:
+        """Return PIT beta evidence without changing scores, ranks or membership."""
+        if not 20 <= minimum_observations <= lookback <= 252:
+            raise ShortBacktestError("Beta观察窗口配置不合法")
+        if not codes:
+            return {}, {}
+        rows = connection.execute(
+            """
+            with open_days as (
+                select cal_date
+                from trade_calendar
+                where exchange='SSE' and is_open=true and cal_date<=%s
+                order by cal_date desc
+                limit %s
+            ), benchmark as (
+                select bar.trade_date,
+                       avg((bar.close/nullif(bar.pre_close, 0)-1)::double precision)
+                           as benchmark_return
+                from daily_bar bar
+                join open_days day on day.cal_date=bar.trade_date
+                join security_master security on security.ts_code=bar.ts_code
+                where security.asset_class='stock'
+                  and security.exchange in ('SSE', 'SZSE', 'BSE')
+                  and security.list_date<=bar.trade_date
+                  and (
+                      security.delist_date is null
+                      or security.delist_date>=bar.trade_date
+                  )
+                  and bar.pre_close>0
+                  and bar.quality_status='valid'
+                group by bar.trade_date
+            ), observations as (
+                select bar.ts_code,
+                       (bar.close/nullif(bar.pre_close, 0)-1)::double precision
+                           as security_return,
+                       benchmark.benchmark_return
+                from daily_bar bar
+                join open_days day on day.cal_date=bar.trade_date
+                join benchmark on benchmark.trade_date=bar.trade_date
+                where bar.ts_code=any(%s)
+                  and bar.pre_close>0
+                  and bar.quality_status='valid'
+            )
+            select ts_code,
+                   count(*)::integer as observation_count,
+                   regr_slope(security_return, benchmark_return) as beta_60
+            from observations
+            group by ts_code
+            """,
+            (
+                signal_date,
+                lookback,
+                codes,
+            ),
+        ).fetchall()
+        beta_by_code = {
+            str(row["ts_code"]): (
+                Decimal(str(row["beta_60"])),
+                int(row["observation_count"]),
+            )
+            for row in rows
+            if row["beta_60"] is not None
+            and int(row["observation_count"]) >= minimum_observations
+        }
+        observation_by_code = {
+            str(row["ts_code"]): int(row["observation_count"]) for row in rows
+        }
+        return beta_by_code, observation_by_code
+
+    @staticmethod
+    def _beta_constrained_codes(
+        candidates: list[dict[str, Any]],
+        configuration: dict[str, Any],
+    ) -> tuple[set[str], dict[str, Any]]:
+        target_size = int(configuration.get("target_size", TARGET_SIZE))
+        pool_size = int(configuration.get("beta_candidate_pool_size", 60))
+        beta_floor = Decimal(str(configuration.get("portfolio_beta_floor", "0.80")))
+        pool = candidates[:pool_size]
+        if target_size != 30 or len(pool) < pool_size:
+            raise ShortBacktestError("PORT-BETA-R1仅支持中期Top30/Top60预注册口径")
+        baseline = pool[:target_size]
+        selected = list(baseline)
+        baseline_beta = (
+            sum(
+                (Decimal(str(item["beta_60"])) for item in selected), Decimal("0")
+            )
+            / Decimal(target_size)
+            if all(item.get("beta_60") is not None for item in selected)
+            else None
+        )
+        replacements: list[dict[str, Any]] = []
+        missing_selected = [item for item in selected if item.get("beta_60") is None]
+        evidence_reserves = sorted(
+            (item for item in pool[target_size:] if item.get("beta_60") is not None),
+            key=lambda item: (
+                -Decimal(str(item["beta_60"])),
+                int(item["universe_rank"]),
+            ),
+        )
+        for outgoing in missing_selected:
+            if not evidence_reserves:
+                raise ShortBacktestError("PORT-BETA-R1 Top60 Beta证据不足以形成Top30")
+            incoming = evidence_reserves.pop(0)
+            selected.remove(outgoing)
+            selected.append(incoming)
+            replacements.append(
+                {
+                    "reason": "beta_evidence_missing",
+                    "outgoing_code": str(outgoing["ts_code"]),
+                    "outgoing_rank": int(outgoing["universe_rank"]),
+                    "outgoing_beta": None,
+                    "outgoing_observations": int(
+                        outgoing.get("beta_observations") or 0
+                    ),
+                    "incoming_code": str(incoming["ts_code"]),
+                    "incoming_rank": int(incoming["universe_rank"]),
+                    "incoming_beta": str(incoming["beta_60"]),
+                }
+            )
+        candidate_beta = sum(
+            (Decimal(str(item["beta_60"])) for item in selected), Decimal("0")
+        ) / Decimal(target_size)
+        if candidate_beta < beta_floor:
+            removable = sorted(
+                selected,
+                key=lambda item: (
+                    Decimal(str(item["beta_60"])),
+                    -int(item["universe_rank"]),
+                ),
+            )
+            reserves = sorted(
+                (
+                    item
+                    for item in pool[target_size:]
+                    if item.get("beta_60") is not None and item not in selected
+                ),
+                key=lambda item: (
+                    -Decimal(str(item["beta_60"])),
+                    int(item["universe_rank"]),
+                ),
+            )
+            for outgoing, incoming in zip(removable, reserves, strict=False):
+                outgoing_beta = Decimal(str(outgoing["beta_60"]))
+                incoming_beta = Decimal(str(incoming["beta_60"]))
+                if incoming_beta <= outgoing_beta:
+                    break
+                selected.remove(outgoing)
+                selected.append(incoming)
+                replacements.append(
+                    {
+                        "reason": "portfolio_beta_floor",
+                        "outgoing_code": str(outgoing["ts_code"]),
+                        "outgoing_rank": int(outgoing["universe_rank"]),
+                        "outgoing_beta": str(outgoing_beta),
+                        "incoming_code": str(incoming["ts_code"]),
+                        "incoming_rank": int(incoming["universe_rank"]),
+                        "incoming_beta": str(incoming_beta),
+                    }
+                )
+                candidate_beta = sum(
+                    (Decimal(str(item["beta_60"])) for item in selected),
+                    Decimal("0"),
+                ) / Decimal(target_size)
+                if candidate_beta >= beta_floor:
+                    break
+
+        selected = sorted(selected, key=lambda item: int(item["universe_rank"]))
+        selected_codes = [str(item["ts_code"]) for item in selected]
+        audit = {
+            "lookback_trade_days": int(
+                configuration.get("beta_lookback_trade_days", 60)
+            ),
+            "minimum_observations": int(
+                configuration.get("beta_minimum_observations", 40)
+            ),
+            "candidate_pool_size": pool_size,
+            "evidence_security_count": sum(
+                1 for item in pool if item.get("beta_60") is not None
+            ),
+            "baseline_portfolio_beta": baseline_beta,
+            "candidate_portfolio_beta": candidate_beta,
+            "beta_floor": beta_floor,
+            "replacement_count": len(replacements),
+            "constraint_satisfied": candidate_beta >= beta_floor,
+            "selected_codes": selected_codes,
+            "replacement_pairs": replacements,
+        }
+        return set(selected_codes), audit
+
+    @staticmethod
+    def _beta_soft_adjusted_codes(
+        candidates: list[dict[str, Any]],
+        configuration: dict[str, Any],
+    ) -> tuple[set[str], dict[str, Any]]:
+        """Apply one preregistered Beta blend without mutating model scores or ranks."""
+        target_size = int(configuration.get("target_size", TARGET_SIZE))
+        pool_size = int(configuration.get("beta_candidate_pool_size", 60))
+        blend_weight = Decimal(str(configuration.get("beta_blend_weight", "0.10")))
+        if target_size != 30 or pool_size != 60 or len(candidates) < pool_size:
+            raise ShortBacktestError("PORT-BETA-SOFT-R1仅支持中期Top30/Top60预注册口径")
+        if blend_weight != Decimal("0.10"):
+            raise ShortBacktestError("PORT-BETA-SOFT-R1固定Beta权重必须为10%")
+
+        pool = candidates[:pool_size]
+        complete = [item for item in pool if item.get("beta_60") is not None]
+        if len(complete) < target_size:
+            raise ShortBacktestError("PORT-BETA-SOFT-R1 Top60有效Beta证据不足30只")
+        complete_count = len(complete)
+
+        beta_percentiles: dict[str, Decimal] = {}
+        for item in complete:
+            beta = Decimal(str(item["beta_60"]))
+            lower = sum(
+                1 for peer in complete if Decimal(str(peer["beta_60"])) < beta
+            )
+            equal = sum(
+                1 for peer in complete if Decimal(str(peer["beta_60"])) == beta
+            )
+            beta_percentiles[str(item["ts_code"])] = (
+                Decimal(lower) + (Decimal(equal - 1) / Decimal("2"))
+            ) / Decimal(max(1, complete_count - 1))
+
+        evidence: list[dict[str, Any]] = []
+        for original_rank, item in enumerate(pool, start=1):
+            model_percentile = Decimal(pool_size - original_rank) / Decimal(
+                pool_size - 1
+            )
+            beta_percentile = beta_percentiles.get(str(item["ts_code"]))
+            adjusted_score = (
+                model_percentile
+                if beta_percentile is None
+                else (Decimal("1") - blend_weight) * model_percentile
+                + blend_weight * beta_percentile
+            )
+            evidence.append(
+                {
+                    **item,
+                    "original_rank": original_rank,
+                    "model_percentile": model_percentile,
+                    "beta_percentile": beta_percentile,
+                    "adjusted_score": adjusted_score,
+                }
+            )
+        adjusted = sorted(
+            evidence,
+            key=lambda item: (
+                -Decimal(str(item["adjusted_score"])),
+                int(item["original_rank"]),
+            ),
+        )
+        for adjusted_rank, item in enumerate(adjusted, start=1):
+            item["adjusted_rank"] = adjusted_rank
+
+        baseline = pool[:target_size]
+        selected = adjusted[:target_size]
+
+        def portfolio_beta(items: list[dict[str, Any]]) -> Decimal | None:
+            if any(item.get("beta_60") is None for item in items):
+                return None
+            return sum(
+                (Decimal(str(item["beta_60"])) for item in items), Decimal("0")
+            ) / Decimal(target_size)
+
+        baseline_codes = {str(item["ts_code"]) for item in baseline}
+        selected_codes = {str(item["ts_code"]) for item in selected}
+        audit_rows = [
+            {
+                "ts_code": str(item["ts_code"]),
+                "original_rank": int(item["original_rank"]),
+                "adjusted_rank": int(item["adjusted_rank"]),
+                "beta_60": (
+                    str(item["beta_60"]) if item.get("beta_60") is not None else None
+                ),
+                "beta_observations": int(item.get("beta_observations") or 0),
+                "model_percentile": str(item["model_percentile"]),
+                "beta_percentile": (
+                    str(item["beta_percentile"])
+                    if item["beta_percentile"] is not None
+                    else None
+                ),
+                "adjusted_score": str(item["adjusted_score"]),
+                "selected": str(item["ts_code"]) in selected_codes,
+            }
+            for item in sorted(evidence, key=lambda item: int(item["original_rank"]))
+        ]
+        return selected_codes, {
+            "lookback_trade_days": int(
+                configuration.get("beta_lookback_trade_days", 60)
+            ),
+            "minimum_observations": int(
+                configuration.get("beta_minimum_observations", 40)
+            ),
+            "candidate_pool_size": pool_size,
+            "target_size": target_size,
+            "beta_blend_weight": blend_weight,
+            "evidence_security_count": complete_count,
+            "baseline_portfolio_beta": portfolio_beta(baseline),
+            "adjusted_portfolio_beta": portfolio_beta(selected),
+            "overlap_count": len(baseline_codes & selected_codes),
+            "replacement_count": target_size - len(baseline_codes & selected_codes),
+            "selected_codes": sorted(selected_codes),
+            "rank_evidence": audit_rows,
+        }
+
+    @staticmethod
+    def _record_beta_soft_adjustment_audit(
+        connection: Any,
+        run_id: UUID,
+        signal_date: date,
+        execution_date: date,
+        audit: dict[str, Any],
+    ) -> None:
+        connection.execute(
+            """
+            insert into backtest_beta_soft_adjustment_audit(
+                run_id, signal_trade_date, execution_trade_date,
+                lookback_trade_days, minimum_observations,
+                candidate_pool_size, target_size, beta_blend_weight,
+                evidence_security_count, baseline_portfolio_beta,
+                adjusted_portfolio_beta, overlap_count, replacement_count,
+                selected_codes, rank_evidence, known_at
+            ) values (
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            """,
+            (
+                run_id,
+                signal_date,
+                execution_date,
+                audit["lookback_trade_days"],
+                audit["minimum_observations"],
+                audit["candidate_pool_size"],
+                audit["target_size"],
+                audit["beta_blend_weight"],
+                audit["evidence_security_count"],
+                audit["baseline_portfolio_beta"],
+                audit["adjusted_portfolio_beta"],
+                audit["overlap_count"],
+                audit["replacement_count"],
+                Jsonb(audit["selected_codes"]),
+                Jsonb(audit["rank_evidence"]),
+                datetime.combine(signal_date, time(15, 1), tzinfo=SHANGHAI),
+            ),
+        )
+
+    @staticmethod
+    def _record_beta_constraint_audit(
+        connection: Any,
+        run_id: UUID,
+        signal_date: date,
+        execution_date: date,
+        audit: dict[str, Any],
+    ) -> None:
+        connection.execute(
+            """
+            insert into backtest_beta_constraint_audit(
+                run_id, signal_trade_date, execution_trade_date,
+                lookback_trade_days, minimum_observations,
+                candidate_pool_size, evidence_security_count,
+                baseline_portfolio_beta, candidate_portfolio_beta, beta_floor,
+                replacement_count, constraint_satisfied, selected_codes,
+                replacement_pairs, known_at
+            ) values (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            """,
+            (
+                run_id,
+                signal_date,
+                execution_date,
+                audit["lookback_trade_days"],
+                audit["minimum_observations"],
+                audit["candidate_pool_size"],
+                audit["evidence_security_count"],
+                audit["baseline_portfolio_beta"],
+                audit["candidate_portfolio_beta"],
+                audit["beta_floor"],
+                audit["replacement_count"],
+                audit["constraint_satisfied"],
+                Jsonb(audit["selected_codes"]),
+                Jsonb(audit["replacement_pairs"]),
+                datetime.combine(signal_date, time(15, 1), tzinfo=SHANGHAI),
+            ),
+        )
+
+    @staticmethod
     def _validate_range(start_date: date, end_date: date) -> None:
         if start_date >= end_date:
             raise ShortBacktestError("短期基线开始日期必须早于结束日期")
@@ -891,7 +1378,7 @@ class ShortBacktestService:
             return []
         artifact = connection.execute(
             """
-            select artifact_format, artifact_payload
+            select artifact_format, artifact_payload, hyperparameters
             from model_research_artifact
             where run_id=%s and algorithm_code=%s
               and lifecycle_status='research_candidate'
@@ -1147,6 +1634,7 @@ class ShortBacktestService:
     @staticmethod
     def _clear_evidence(connection: Any, run_id: UUID) -> None:
         for table in (
+            "backtest_beta_constraint_audit",
             "backtest_signal_candidate",
             "backtest_position_daily",
             "backtest_order_audit",

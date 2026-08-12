@@ -54,9 +54,19 @@ type ResearchSnapshotState = {
   contract_version: "research-snapshot.v1";
   as_of_date: string | null;
   strategy_date: string | null;
+  dates: {
+    price_date: string | null;
+    metric_date: string | null;
+    adjustment_date: string | null;
+    factor_date: string | null;
+  };
   freshness_status: "current" | "lagging" | "stale" | "blocked" | "advancing";
   lag_trade_days: number | null;
 };
+
+function compactDate(value: string | null | undefined): string {
+  return value ? value.slice(5) : "—";
+}
 
 type TaskRunnerState = {
   status: "healthy" | "stale" | "offline";
@@ -65,22 +75,97 @@ type TaskRunnerState = {
   running_jobs: number;
 };
 
-const navItems: Array<{
-  symbol: string;
+type SidebarIconName =
+  | "dashboard"
+  | "market"
+  | "database"
+  | "filter"
+  | "factor"
+  | "strategy"
+  | "backtest"
+  | "portfolio"
+  | "ai"
+  | "settings";
+
+type SidebarNavItem = {
+  icon: SidebarIconName;
   label: WorkspaceLabel;
   href: string;
   status?: "建设中" | "专项";
+};
+
+const navGroups: Array<{
+  label: string;
+  items: SidebarNavItem[];
 }> = [
-  { symbol: "⌂", label: "市场驾驶舱", href: "/" },
-  { symbol: "⌁", label: "行情中心", href: "/market" },
-  { symbol: "▤", label: "数据治理", href: "/data-governance" },
-  { symbol: "◇", label: "智能选股", href: "/screener" },
-  { symbol: "▦", label: "因子研究", href: "/factors" },
-  { symbol: "△", label: "策略实验室", href: "/strategies" },
-  { symbol: "◎", label: "回测中心", href: "/backtests" },
-  { symbol: "◫", label: "组合与风险", href: "/portfolio" },
-  { symbol: "九", label: "九章AI", href: "/ai" },
+  {
+    label: "市场与数据",
+    items: [
+      { icon: "dashboard", label: "市场驾驶舱", href: "/" },
+      { icon: "market", label: "行情中心", href: "/market" },
+      { icon: "database", label: "数据治理", href: "/data-governance" },
+    ],
+  },
+  {
+    label: "研究与策略",
+    items: [
+      { icon: "filter", label: "智能选股", href: "/screener" },
+      { icon: "factor", label: "因子研究", href: "/factors" },
+      { icon: "strategy", label: "策略实验室", href: "/strategies" },
+      { icon: "backtest", label: "回测中心", href: "/backtests" },
+    ],
+  },
+  {
+    label: "组合与智能",
+    items: [
+      { icon: "portfolio", label: "组合与风险", href: "/portfolio" },
+      { icon: "ai", label: "九章AI", href: "/ai" },
+    ],
+  },
 ];
+
+function SidebarNavIcon({ name }: { name: SidebarIconName }) {
+  const commonProps = {
+    width: 18,
+    height: 18,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.75,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+
+  if (name === "dashboard") {
+    return <svg {...commonProps}><path d="M4 13h6V4H4v9Zm10 7h6V11h-6v9ZM4 20h6v-3H4v3Zm10-13h6V4h-6v3Z" /></svg>;
+  }
+  if (name === "market") {
+    return <svg {...commonProps}><path d="M4 18V9m5 9V5m6 13v-7m5 7V7" /><path d="m3 12 6-5 6 4 6-6" /></svg>;
+  }
+  if (name === "database") {
+    return <svg {...commonProps}><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" /></svg>;
+  }
+  if (name === "filter") {
+    return <svg {...commonProps}><path d="M4 5h16l-6.2 7.2V18l-3.6 2v-7.8L4 5Z" /><path d="M8 5h8" /></svg>;
+  }
+  if (name === "factor") {
+    return <svg {...commonProps}><path d="M5 4h14v16H5zM5 9h14M10 4v16" /><path d="m13 13 3 3m0-3-3 3" /></svg>;
+  }
+  if (name === "strategy") {
+    return <svg {...commonProps}><path d="M9 3h6M10 3v5l-5.5 9.1A2.5 2.5 0 0 0 6.7 21h10.6a2.5 2.5 0 0 0 2.2-3.9L14 8V3" /><path d="M7 16h10" /></svg>;
+  }
+  if (name === "backtest") {
+    return <svg {...commonProps}><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8.6" /><path d="M4 4v4.6h4.6M8 15l3-3 2 2 4-5" /></svg>;
+  }
+  if (name === "portfolio") {
+    return <svg {...commonProps}><path d="M4 7h16v12H4zM9 7V4h6v3" /><path d="M4 12h16M10 12v2h4v-2" /></svg>;
+  }
+  if (name === "ai") {
+    return <svg {...commonProps}><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1m-8.6 8.6-2.1 2.1" /><circle cx="12" cy="12" r="4" /><path d="M10.5 12h3M12 10.5v3" /></svg>;
+  }
+  return <svg {...commonProps}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z" /></svg>;
+}
 
 function resolvedTheme(mode: ThemeMode): "dark" | "light" {
   if (mode !== "system") return mode;
@@ -96,6 +181,7 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
   const [themeMode, setThemeMode] = useState<ThemeMode>("system");
   const [themeReady, setThemeReady] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [databaseConfigured, setDatabaseConfigured] = useState<boolean | null>(null);
   const [dataOverview, setDataOverview] = useState<DataOverview | null>(null);
   const [aiModelState, setAiModelState] = useState<AiModelState | null>(null);
@@ -216,9 +302,29 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
     });
   };
 
+  const systemHasError =
+    taskRunner?.status === "offline" || tdxConnectivity?.status === "error";
+  const systemHasPendingState =
+    !dataOverview?.security_count ||
+    databaseConfigured !== true ||
+    taskRunner?.status !== "healthy" ||
+    tdxConnectivity?.status !== "ok" ||
+    !aiModelState?.configured ||
+    !aiModelState.api_key_configured;
+  const systemHealthTone = systemHasError
+    ? "error"
+    : systemHasPendingState
+      ? "pending"
+      : "healthy";
+  const systemHealthLabel = systemHasError
+    ? "系统存在异常"
+    : systemHasPendingState
+      ? "系统状态待核验"
+      : "系统运行正常";
+
   return (
     <div className={`app-shell ${collapsed ? "sidebar-collapsed" : ""}`}>
-      <aside className={`sidebar ${collapsed ? "collapsed" : ""}`}>
+      <aside className={`sidebar ${collapsed ? "collapsed" : ""} ${mobileMenuOpen ? "mobile-open" : ""}`}>
         <div className="brand-row">
           <Link className="brand" href="/" aria-label="九章智研首页">
             <span className="brand-mark" aria-hidden="true">
@@ -247,36 +353,60 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
           </button>
         </div>
 
-        <div className="nav-label">研究工作区</div>
         <nav className="nav-list" aria-label="主导航">
-          {navItems.map((item) => (
-            <Link
-              className={`nav-item ${active === item.label ? "active" : ""}`}
-              href={item.href}
-              key={item.label}
-              title={collapsed ? item.label : undefined}
-            >
-              <span className="nav-symbol" aria-hidden="true">
-                {item.symbol}
-              </span>
-              <span className="nav-text">{item.label}</span>
-              {item.status ? (
-                <span className="nav-capability-status">{item.status}</span>
-              ) : null}
-            </Link>
+          {navGroups.map((group) => (
+            <div className="nav-group" key={group.label}>
+              <div className="nav-group-label">{group.label}</div>
+              <div className="nav-group-items">
+                {group.items.map((item) => (
+                  <Link
+                    aria-current={active === item.label ? "page" : undefined}
+                    className={`nav-item ${active === item.label ? "active" : ""}`}
+                    href={item.href}
+                    key={item.label}
+                    onClick={() => setMobileMenuOpen(false)}
+                    title={collapsed ? `${group.label} · ${item.label}` : undefined}
+                  >
+                    <span className="nav-symbol">
+                      <SidebarNavIcon name={item.icon} />
+                    </span>
+                    <span className="nav-text">{item.label}</span>
+                    {item.status ? (
+                      <span className="nav-capability-status">{item.status}</span>
+                    ) : null}
+                  </Link>
+                ))}
+              </div>
+            </div>
           ))}
         </nav>
 
         <div className="sidebar-footer">
-          <div className="system-health" aria-label="系统健康状态">
-            <div className="health-row">
+          <details className={`system-health system-health-${systemHealthTone}`}>
+            <summary
+              aria-label={`${systemHealthLabel}，点击查看数据源与服务详情`}
+              title={collapsed ? systemHealthLabel : undefined}
+            >
+              <span className={`dot ${systemHealthTone === "healthy" ? "" : systemHealthTone}`} />
+              <span className="system-health-copy">
+                <strong>{systemHealthLabel}</strong>
+                <em>数据源与服务</em>
+              </span>
+              <span className="system-health-chevron" aria-hidden="true">⌃</span>
+            </summary>
+            <div className="system-health-panel" aria-label="系统健康状态详情">
+              <div className="system-health-panel-heading">
+                <span>SYSTEM STATUS</span>
+                <strong>{systemHealthLabel}</strong>
+              </div>
+              <div className="health-row">
               <span>业务数据</span>
               <span
                 className={`dot ${dataOverview?.security_count ? "" : "pending"}`}
                 aria-label={dataOverview?.security_count ? "可信基础数据已接入" : "等待可信数据接入"}
               />
-            </div>
-            <div className="health-row">
+              </div>
+              <div className="health-row">
               <span>PostgreSQL</span>
               <span
                 className={`dot ${databaseConfigured === true ? "" : "pending"}`}
@@ -288,8 +418,8 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
                       : "状态不可用"
                 }
               />
-            </div>
-            <div className="health-row">
+              </div>
+              <div className="health-row">
               <span>任务执行器</span>
               <span
                 className="health-value"
@@ -320,8 +450,8 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
                   }`}
                 />
               </span>
-            </div>
-            <div className="health-row">
+              </div>
+              <div className="health-row">
               <span>通达信</span>
               <span
                 className="health-value"
@@ -364,8 +494,8 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
                   }
                 />
               </span>
-            </div>
-            <div className="health-row">
+              </div>
+              <div className="health-row">
               <span>MiMo</span>
               <span
                 className="health-value"
@@ -395,23 +525,43 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
                   }
                 />
               </span>
+              </div>
             </div>
-          </div>
+          </details>
           <Link
-            className={`nav-item ${active === "系统设置" ? "active" : ""}`}
+            aria-current={active === "系统设置" ? "page" : undefined}
+            className={`nav-item sidebar-settings-link ${active === "系统设置" ? "active" : ""}`}
             href="/settings"
+            onClick={() => setMobileMenuOpen(false)}
             title={collapsed ? "系统设置" : undefined}
           >
-            <span className="nav-symbol" aria-hidden="true">
-              ⚙
+            <span className="nav-symbol">
+              <SidebarNavIcon name="settings" />
             </span>
             <span className="nav-text">系统设置</span>
           </Link>
         </div>
       </aside>
+      <button
+        className={`sidebar-backdrop ${mobileMenuOpen ? "visible" : ""}`}
+        type="button"
+        aria-label="关闭主导航"
+        onClick={() => setMobileMenuOpen(false)}
+      />
 
       <div className="main-column">
         <header className="topbar">
+          <button
+            className="mobile-nav-button"
+            type="button"
+            aria-label="打开主导航"
+            aria-expanded={mobileMenuOpen}
+            onClick={() => setMobileMenuOpen(true)}
+          >
+            <span aria-hidden="true" />
+            <span aria-hidden="true" />
+            <span aria-hidden="true" />
+          </button>
           {showMarketStrip ? (
             <div className="market-strip verified-strip" aria-label="可信数据状态">
               <div className="ticker">
@@ -444,15 +594,15 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
               className={`snapshot-chip snapshot-${researchSnapshot?.freshness_status ?? "blocked"}`}
               title={
                 researchSnapshot
-                  ? `研究快照 ${researchSnapshot.snapshot_id}\n输入截止 ${researchSnapshot.as_of_date ?? "—"}\n策略截止 ${researchSnapshot.strategy_date ?? "—"}`
+                  ? `统一快照 ${researchSnapshot.snapshot_id}\n权威行情日 ${researchSnapshot.dates.price_date ?? "—"}\n研究输入截止 ${researchSnapshot.as_of_date ?? "—"}\n策略截止 ${researchSnapshot.strategy_date ?? "—"}`
                   : "统一研究快照暂不可用"
               }
               aria-label="统一研究快照"
             >
-              <span>SNAPSHOT</span>
+              <span>DATA / RESEARCH</span>
               <strong>
                 {researchSnapshot
-                  ? `${researchSnapshot.as_of_date ?? "—"} · ${researchSnapshot.snapshot_id.slice(0, 8)}`
+                  ? `行情 ${researchSnapshot.dates.price_date ?? "—"} · 研 ${compactDate(researchSnapshot.as_of_date)}`
                   : "未绑定"}
               </strong>
             </div>

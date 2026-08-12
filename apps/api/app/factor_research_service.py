@@ -869,7 +869,10 @@ class FactorResearchService:
                         as label_10_available_date,
                     lead(cal_date, 20) over (order by cal_date) as exit_20_date,
                     lead(cal_date, 21) over (order by cal_date)
-                        as label_20_available_date
+                        as label_20_available_date,
+                    lead(cal_date, 60) over (order by cal_date) as exit_60_date,
+                    lead(cal_date, 61) over (order by cal_date)
+                        as label_60_available_date
                 from trade_calendar
                 where exchange = 'SSE' and is_open = true
             ),
@@ -884,6 +887,8 @@ class FactorResearchService:
                     calendar.label_10_available_date,
                     calendar.exit_20_date,
                     calendar.label_20_available_date,
+                    calendar.exit_60_date,
+                    calendar.label_60_available_date,
                     (
                         entry_bar.open * entry_factor.adj_factor
                     )::double precision as entry_hfq_open,
@@ -895,7 +900,10 @@ class FactorResearchService:
                     )::double precision as exit_10_hfq_close,
                     (
                         exit_20_bar.close * exit_20_factor.adj_factor
-                    )::double precision as exit_20_hfq_close
+                    )::double precision as exit_20_hfq_close,
+                    (
+                        exit_60_bar.close * exit_60_factor.adj_factor
+                    )::double precision as exit_60_hfq_close
                 from daily_factor_processed processed
                 join calendar on calendar.cal_date = processed.trade_date
                 left join daily_bar entry_bar
@@ -922,6 +930,12 @@ class FactorResearchService:
                 left join adjustment_factor exit_20_factor
                   on exit_20_factor.ts_code = processed.ts_code
                  and exit_20_factor.trade_date = calendar.exit_20_date
+                left join daily_bar exit_60_bar
+                  on exit_60_bar.ts_code = processed.ts_code
+                 and exit_60_bar.trade_date = calendar.exit_60_date
+                left join adjustment_factor exit_60_factor
+                  on exit_60_factor.ts_code = processed.ts_code
+                 and exit_60_factor.trade_date = calendar.exit_60_date
                 where processed.calculation_run_id = %s
                   and processed.trade_date between %s and %s
             )
@@ -930,6 +944,7 @@ class FactorResearchService:
                 exit_5_date, forward_return_5, label_5_available_date,
                 exit_10_date, forward_return_10, label_10_available_date,
                 exit_20_date, forward_return_20, label_20_available_date,
+                exit_60_date, forward_return_60, label_60_available_date,
                 preprocessing_version, calculation_run_id, calculated_at
             )
             select
@@ -955,6 +970,12 @@ class FactorResearchService:
                     then exit_20_hfq_close / entry_hfq_open - 1
                 end,
                 label_20_available_date,
+                exit_60_date,
+                case
+                    when entry_hfq_open > 0 and exit_60_hfq_close is not null
+                    then exit_60_hfq_close / entry_hfq_open - 1
+                end,
+                label_60_available_date,
                 %s,
                 %s,
                 clock_timestamp()
@@ -972,6 +993,9 @@ class FactorResearchService:
                 exit_20_date = excluded.exit_20_date,
                 forward_return_20 = excluded.forward_return_20,
                 label_20_available_date = excluded.label_20_available_date,
+                exit_60_date = excluded.exit_60_date,
+                forward_return_60 = excluded.forward_return_60,
+                label_60_available_date = excluded.label_60_available_date,
                 preprocessing_version = excluded.preprocessing_version,
                 calculation_run_id = excluded.calculation_run_id,
                 calculated_at = excluded.calculated_at

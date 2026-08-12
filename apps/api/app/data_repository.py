@@ -1,8 +1,9 @@
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -10,6 +11,34 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .data_quality import QualityIssue
+
+QUARANTINED_SUPPLIER_REASONS = frozenset(
+    {
+        "SUPPLIER_IDENTIFIER_ANOMALY_QUARANTINED",
+        "SUPPLIER_MEMBERSHIP_ANOMALY_QUARANTINED",
+    }
+)
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert governed persistence payloads without losing Decimal precision."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, Enum):
+        return _json_safe(value.value)
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return [_json_safe(item) for item in sorted(value, key=str)]
+    raise TypeError(f"Unsupported governed JSON value: {type(value).__name__}")
 
 
 def quality_issue_disposition(
@@ -40,6 +69,19 @@ def quality_issue_disposition(
     ):
         return "review_required", "SUPPLIER_IDENTIFIER_ANOMALY_QUARANTINED"
     return "action_required", None
+
+
+def quality_issues_are_quarantined(
+    dataset: str,
+    natural_key: str,
+    issues: Sequence[QualityIssue],
+) -> bool:
+    """Only a fully explained supplier anomaly may be non-blocking."""
+    return bool(issues) and all(
+        quality_issue_disposition(dataset, natural_key, issue)[1]
+        in QUARANTINED_SUPPLIER_REASONS
+        for issue in issues
+    )
 
 
 def _canonical_json(value: dict[str, Any]) -> str:
@@ -132,7 +174,7 @@ class DataRepository:
             insert into sync_job(id, job_type, status, parameters)
             values (%s, %s, 'queued', %s)
             """,
-            (job_id, job_type, Jsonb(parameters)),
+            (job_id, job_type, Jsonb(_json_safe(parameters))),
         )
         self.connection.commit()
         return job_id
@@ -164,7 +206,12 @@ class DataRepository:
                 completed_at = now()
             where id = %s
             """,
-            (status, Jsonb(result) if result is not None else None, error_message, job_id),
+            (
+                status,
+                Jsonb(_json_safe(result)) if result is not None else None,
+                error_message,
+                job_id,
+            ),
         )
         self.connection.commit()
 
@@ -632,7 +679,7 @@ class DataRepository:
                 row_count,
                 accepted_count,
                 rejected_count,
-                Jsonb(metadata or {}),
+                Jsonb(_json_safe(metadata or {})),
                 error_message,
                 batch_id,
             ),
@@ -664,7 +711,7 @@ class DataRepository:
                     source,
                     dataset,
                     natural_key,
-                    Jsonb(row),
+                    Jsonb(_json_safe(row)),
                     hashlib.sha256(payload.encode("utf-8")).hexdigest(),
                 )
             )
@@ -716,7 +763,7 @@ class DataRepository:
                         natural_key,
                         issue.rule_code,
                         issue.severity,
-                        Jsonb(issue.details),
+                        Jsonb(_json_safe(issue.details)),
                         disposition,
                         reason,
                         reason,
@@ -775,6 +822,46 @@ class DataRepository:
             """,
             ([str(row["ts_code"]) for row in rows],),
         )
+
+    def upsert_company_profiles(
+        self,
+        rows: list[dict[str, Any]],
+        source: str,
+        batch_id: UUID,
+    ) -> None:
+        with self.connection.cursor() as cursor:
+            cursor.executemany(
+                """
+                insert into security_company_profile_snapshot(
+                    ts_code, observed_on, company_name, legal_representative,
+                    general_manager, registered_capital_wan, setup_date,
+                    province, city, website, employees, main_business,
+                    source, source_batch_id, quality_status
+                ) values (
+                    %(ts_code)s, %(observed_on)s, %(company_name)s,
+                    %(legal_representative)s, %(general_manager)s,
+                    %(registered_capital_wan)s, %(setup_date)s, %(province)s,
+                    %(city)s, %(website)s, %(employees)s, %(main_business)s,
+                    %(source)s, %(batch_id)s, 'valid'
+                )
+                on conflict (ts_code, observed_on) do update set
+                    company_name=excluded.company_name,
+                    legal_representative=excluded.legal_representative,
+                    general_manager=excluded.general_manager,
+                    registered_capital_wan=excluded.registered_capital_wan,
+                    setup_date=excluded.setup_date,
+                    province=excluded.province,
+                    city=excluded.city,
+                    website=excluded.website,
+                    employees=excluded.employees,
+                    main_business=excluded.main_business,
+                    source=excluded.source,
+                    source_batch_id=excluded.source_batch_id,
+                    quality_status=excluded.quality_status,
+                    updated_at=now()
+                """,
+                [row | {"source": source, "batch_id": batch_id} for row in rows],
+            )
 
     def _version_securities(
         self,
@@ -1457,7 +1544,7 @@ class DataRepository:
             | {
                 "source": source,
                 "batch_id": batch_id,
-                "metric_values_json": Jsonb(row["metric_values"]),
+                "metric_values_json": Jsonb(_json_safe(row["metric_values"])),
             }
             for row in rows
         ]
@@ -1950,6 +2037,17 @@ class DataRepository:
     def has_completed_daily_batch(self, trade_date: date) -> bool:
         return self.has_completed_batch("daily_bar", trade_date, trade_date)
 
+    def latest_company_profile_observed_on(self) -> date | None:
+        row = self.connection.execute(
+            """
+            select max(observed_on) as observed_on
+            from security_company_profile_snapshot
+            where quality_status='valid'
+            """
+        ).fetchone() or {}
+        value = row.get("observed_on")
+        return value if isinstance(value, date) else None
+
     def has_completed_batch(
         self,
         dataset: str,
@@ -2006,7 +2104,7 @@ class DataRepository:
             set result = %s
             where id = %s and status = 'running'
             """,
-            (Jsonb(result), job_id),
+            (Jsonb(_json_safe(result)), job_id),
         )
         self.connection.commit()
 
@@ -2049,7 +2147,7 @@ class DataRepository:
                 status,
                 job_id,
                 batch_id,
-                Jsonb(metadata or {}),
+                Jsonb(_json_safe(metadata or {})),
             ),
         )
         self.connection.commit()
@@ -2324,7 +2422,15 @@ class DataRepository:
             select
                 security.ts_code, security.symbol, security.name,
                 security.industry, security.market, security.exchange,
-                security.list_status,
+                security.list_status, security.list_date, security.area,
+                company.company_name, company.legal_representative,
+                company.general_manager, company.registered_capital_wan,
+                company.setup_date, company.province as company_province,
+                company.city as company_city, company.website,
+                company.employees, company.main_business,
+                company.observed_on as company_observed_on,
+                company.source as company_source,
+                company.quality_status as company_quality_status,
                 market.trade_date, market.close, market.pct_change,
                 market.amount, market.turnover_rate, market.volume_ratio,
                 market.pe_ttm, market.pb, market.ps_ttm,
@@ -2353,6 +2459,19 @@ class DataRepository:
                 coalesce(tradeability.restriction_reasons, '[]'::jsonb)
                     as restriction_reasons
             from security_master security
+            left join lateral (
+                select
+                    profile.company_name, profile.legal_representative,
+                    profile.general_manager, profile.registered_capital_wan,
+                    profile.setup_date, profile.province, profile.city,
+                    profile.website, profile.employees, profile.main_business,
+                    profile.observed_on, profile.source, profile.quality_status
+                from security_company_profile_snapshot profile
+                where profile.ts_code=security.ts_code
+                  and profile.quality_status='valid'
+                order by profile.observed_on desc, profile.updated_at desc
+                limit 1
+            ) company on true
             left join lateral (
                 select
                     bar.trade_date, bar.close, bar.pct_change, bar.amount,
@@ -2841,6 +2960,11 @@ class DataRepository:
                 select snapshot.ts_code,
                        snapshot.trade_date,
                        snapshot.hfq_close,
+                       bar.open * factor.adj_factor as hfq_open,
+                       bar.high * factor.adj_factor as hfq_high,
+                       bar.low * factor.adj_factor as hfq_low,
+                       bar.amount,
+                       factor.adj_factor,
                        snapshot.liquidity_20,
                        snapshot.is_suspended,
                        snapshot.has_positive_volume,
@@ -2853,6 +2977,10 @@ class DataRepository:
                   on bar.ts_code = snapshot.ts_code
                  and bar.trade_date = snapshot.trade_date
                  and bar.quality_status = 'valid'
+                join adjustment_factor factor
+                  on factor.ts_code = snapshot.ts_code
+                 and factor.trade_date = snapshot.trade_date
+                 and factor.quality_status = 'valid'
                 where snapshot.ts_code = %s
                   and snapshot.trade_date <= %s
                   and snapshot.quality_status = 'valid'
@@ -3457,6 +3585,93 @@ class DataRepository:
                 limit,
             ),
         ).fetchall()
+
+    def factor_candidate_diagnostics(
+        self,
+        factor_code: str,
+        as_of: date,
+    ) -> dict[str, Any] | None:
+        candidate = self.connection.execute(
+            """
+            select candidate.factor_code, candidate.source_research_run_id,
+                   candidate.candidate_version,
+                   candidate.preprocessing_contract,
+                   candidate.lifecycle_status, candidate.production_weight,
+                   candidate.production_ranking_enabled,
+                   candidate.automatic_execution_allowed
+            from fundamental_factor_candidate_definition candidate
+            where candidate.factor_code = %s
+            """,
+            (factor_code,),
+        ).fetchone()
+        if candidate is None:
+            return None
+
+        result = dict(candidate)
+        backtest = self.connection.execute(
+            """
+            select run.id as backtest_run_id, run.backtest_version,
+                   run.evaluation_start, run.evaluation_end,
+                   run.completed_at,
+                   summary.observation_periods,
+                   summary.gross_compound_return,
+                   summary.net_compound_return,
+                   summary.maximum_drawdown,
+                   summary.average_turnover,
+                   summary.total_transaction_cost_cny,
+                   summary.positive_net_period_ratio,
+                   summary.point_in_time_violation_count,
+                   summary.lineage_gap_count,
+                   summary.evidence_status, summary.reasons
+            from fundamental_factor_cost_backtest_run run
+            join fundamental_factor_cost_backtest_summary summary
+              on summary.backtest_run_id = run.id
+             and summary.factor_code = %s
+            where run.status = 'succeeded'
+              and run.source_research_run_id = %s
+              and run.completed_at < (%s::date + interval '1 day')
+            order by run.completed_at desc
+            limit 1
+            """,
+            (
+                factor_code,
+                candidate["source_research_run_id"],
+                as_of,
+            ),
+        ).fetchone()
+        if backtest is None:
+            return result
+
+        result.update(dict(backtest))
+        snapshot = self.connection.execute(
+            """
+            select count(*)::bigint as standardized_snapshot_count,
+                   count(distinct snapshot_date)::integer as snapshot_periods,
+                   min(snapshot_date) as factor_trade_date_start,
+                   max(snapshot_date) as factor_trade_date_end
+            from fundamental_factor_candidate_snapshot
+            where research_run_id = %s
+              and factor_code = %s
+            """,
+            (candidate["source_research_run_id"], factor_code),
+        ).fetchone()
+        period = self.connection.execute(
+            """
+            select count(*)::integer as available_periods,
+                   max(evaluation_available_date)
+                       as evaluation_available_date_end
+            from fundamental_factor_cost_backtest_period
+            where backtest_run_id = %s
+              and factor_code = %s
+              and evaluation_available_date <= %s
+            """,
+            (backtest["backtest_run_id"], factor_code, as_of),
+        ).fetchone()
+        if snapshot is not None:
+            result.update(dict(snapshot))
+        if period is not None:
+            result.update(dict(period))
+        return result
 
     def get_linear_model_run(self, run_id: UUID) -> dict[str, Any] | None:
         return self.connection.execute(

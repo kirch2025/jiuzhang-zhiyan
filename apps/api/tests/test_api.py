@@ -71,6 +71,7 @@ def test_sprint_1b_routes_are_exposed() -> None:
     assert "/api/v1/system/task-runner" in paths
     assert "/api/v1/research/snapshot/current" in paths
     assert "/api/v1/system/automation/daily-sync" in paths
+    assert "/api/v1/system/automation/workflows" in paths
     assert "/api/v1/market/indices/realtime" in paths
     assert "/api/v1/market/heatmap" in paths
     assert "/api/v1/market/dragon-tiger" in paths

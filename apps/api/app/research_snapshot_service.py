@@ -40,14 +40,28 @@ def build_research_snapshot(
             "strategy_date",
         )
     }
+    as_of_date = freshness.get("latest_input_date")
+
+    # A source may already contain rows for the next trading day while the
+    # governed research cutoff is still held back by another required source.
+    # Those ahead-of-cutoff rows are not part of the point-in-time research
+    # inputs and therefore must not invalidate artifacts bound to the current
+    # cutoff. Keep the raw watermarks in the response for freshness display,
+    # but hash only the effective watermarks visible at ``as_of_date``.
+    effective_dates = {
+        key: min(value, as_of_date)
+        if value is not None and as_of_date is not None
+        else value
+        for key, value in dates.items()
+    }
     lineage = {
         "base_linear_model_run_id": freshness.get("base_linear_model_run_id"),
         "frozen_weight_fingerprint": freshness.get("frozen_weight_fingerprint"),
     }
     identity_payload = {
         "contract_version": SNAPSHOT_CONTRACT_VERSION,
-        "as_of_date": freshness.get("latest_input_date"),
-        "dates": dates,
+        "as_of_date": as_of_date,
+        "dates": effective_dates,
         "lineage": lineage,
     }
 
@@ -69,7 +83,7 @@ def build_research_snapshot(
         "snapshot_id": snapshot_id,
         "contract_version": SNAPSHOT_CONTRACT_VERSION,
         "generated_at": created_at,
-        "as_of_date": freshness.get("latest_input_date"),
+        "as_of_date": as_of_date,
         "strategy_date": freshness.get("strategy_date"),
         "dates": dates,
         "lineage": lineage,

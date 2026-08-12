@@ -136,6 +136,14 @@ flowchart TB
 
 表中的名称是语义约定，具体命令前缀在代码脚手架定稿时确定。
 
+### 6.1 FastAPI测试客户端依赖门禁
+
+- 生产外部HTTP调用继续使用 `httpx`；FastAPI/Starlette的 `TestClient` 迁移依赖
+  `httpx2` 只进入后端 `dev` 可选依赖，不得因此替换生产网络调用。
+- `StarletteDeprecationWarning` 在pytest中按错误处理，禁止以全局忽略警告的方式绕过依赖迁移。
+- 调整测试客户端依赖后必须执行完整后端pytest，覆盖认证、Cookie、重定向、流式响应、
+  WebSocket与应用生命周期相关契约；通过后方可更新开发环境基线。
+
 当前已实现的历史数据任务还包括：
 
 ```powershell
@@ -173,11 +181,24 @@ PostgreSQL只读性能快照使用：
 
 .\tools\harness.ps1 backtest-model-fair-comparison `
   -StartDate 2026-04-01 -EndDate 2026-07-01
+
+.\tools\harness.ps1 backtest-model-portfolio-attribution `
+  -RunId <公平回测批次ID>
+
+.\tools\harness.ps1 backtest-port-beta-r1 `
+  -RunId <公平回测批次ID>
 ```
 
 公平对照只改变评分来源，日期、可交易性、执行价格、手续费、印花税、滑点和
 容量规则完全一致；每个调仓日候选排名进入数据库审计。两项任务都不授权自动
 模型替换、自动调仓或买卖。
+组合传导归因只读取公平对照已经落库的逐日净值、持仓、订单和SW2021历史行业
+证据，拆解内部基准Beta、现金、行业集中、换手与成本；它不调参、不修改排名，
+也不创建新的策略版本。
+`backtest-port-beta-r1` 只在同一公平回测的 LightGBM 中期组合上研究一个变量：
+使用 T-1 可知的权威A股日线等权60交易日Beta、至少40个观测，在原始Top60内对Top30执行达到
+0.80目标Beta所需的最少替换。它复用同一模型制品、日期、可交易性运行和费用，
+逐调仓日写入约束审计；不要求收益为正，也不授权模型晋级或自动交易。
 
 冻结研究链路的受控增量推进使用：
 
@@ -587,6 +608,7 @@ HARNESS验收必须满足：
 - Web守护连续3次、每次间隔5秒探测失败后才允许拉起；滚动10分钟窗口最多自动拉起2次，窗口内再次失败即写入`bounded_restart_limit_reached`并退出，必须人工排查后重新启动，不得无限重启。
 - 守护检查次数上限为120960次（约7日）。达到生命周期上限后写入`bounded_monitor_lifetime_reached`并退出，避免无界循环；日常启停会创建新的受管守护实例。
 - `dev-status`与`start2026 files`展示最近健康时间、Node进程心跳、最近退出证据及守护重启预算。诊断字段不包含Token、连接串或业务数据。
+- `dev-start`/`start2026 start`与盘后工作流不自动执行外部网络预检，不得因TDX、Tushare、AKShare或MiMo暂不可达而阻止API、Worker、Web或受控子任务启动。连通性探测只保留为人工诊断工具；实际任务仍须按供应商优先级、超时、有限重试、字段质量和历史时点规则逐项验收，日志不得回显Token。
 - 页面级接口字段缺失必须降级为空态；禁止因可选证据数组或新增控制字段暂缺而抛出React渲染异常。
 
 2026-08-01基础治理：`dev-start`现统一启动API、同步Worker和Web。四类数据同步接口只创建PostgreSQL `queued` 任务，不再把执行函数挂在FastAPI响应生命周期；Worker原子领取、子进程隔离、默认一小时硬超时且失败后不自动无限重试。当前尚未迁移的因子和模型任务必须继续受各自运行表、SQL超时及HARNESS外层门禁约束，不得宣称全任务队列改造已经完成。
@@ -598,6 +620,18 @@ HARNESS验收必须满足：
 失败不自动重试。模型研究自动模式不包含模型晋级、调仓、买入、卖出或下单，数据库控制、
 运行和结果表均以强制约束固定自动执行为关闭。运行规则及绩效口径见
 [59-BOUNDED-MODEL-RESEARCH-AND-PERFORMANCE.md](59-BOUNDED-MODEL-RESEARCH-AND-PERFORMANCE.md)。
+
+2026-08-12增加统一研究资产核检入口：
+
+```powershell
+.\tools\harness.ps1 research-assets
+```
+
+该任务默认输出台账数量、生命周期分布、唯一生产发布指针和治理边界摘要；逐项资产、证据指纹及血缘请在“回测中心 → 研究资产台账”查看，避免终端日志被历史明细淹没。
+
+该任务只读取统一研究资产台账、状态、唯一生产发布指针、执行声明与血缘计数，不复制源证据、
+不修改研究结论、不触发模型训练、不影响数据同步，也不授权自动交易。完整契约见
+[86-RESEARCH-ASSET-LIFECYCLE-GOVERNANCE.md](86-RESEARCH-ASSET-LIFECYCLE-GOVERNANCE.md)。
 
 2026-07-31故障复盘：原PowerShell/cmd启动方式使Vinext和Uvicorn继承了执行器输出
 管道。服务已经启动、父脚本也已退出，但执行器仍等待后代进程关闭管道，界面因而持续显示

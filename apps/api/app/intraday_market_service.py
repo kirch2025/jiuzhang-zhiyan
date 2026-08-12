@@ -689,7 +689,10 @@ def load_intraday_security_quote(
                    quote.quality_status, run.coverage_ratio,
                    run.capture_skew_ms, run.duration_ms,
                    limits.up_limit, limits.down_limit,
-                   limits.source as limit_source
+                   limits.source as limit_source,
+                   verification.verification_status as manual_verification_status,
+                   verification.verified_at as manual_verified_at,
+                   verification.verifier_username as manual_verified_by
             from intraday_market_quote_current quote
             join intraday_market_snapshot_run run
               on run.id=quote.snapshot_run_id
@@ -698,6 +701,10 @@ def load_intraday_security_quote(
               on limits.ts_code=quote.ts_code
              and limits.trade_date=quote.trade_date
              and limits.quality_status='valid'
+            left join intraday_security_snapshot_verification verification
+              on verification.ts_code=quote.ts_code
+             and verification.trade_date=quote.trade_date
+             and verification.captured_at=quote.captured_at
             where quote.ts_code=%s
               and quote.quality_status='valid'
             limit 1
@@ -707,22 +714,254 @@ def load_intraday_security_quote(
         return dict(row) if row is not None else None
 
 
+def load_intraday_batch_verification(
+    store: EncryptedBootstrapStore,
+    scheduler: dict[str, Any],
+) -> dict[str, Any]:
+    session = str(scheduler.get("market_session") or "closed")
+    boundary = (
+        "全量核验只检查同一成功TDX收盘批次的交易日、覆盖率、来源、OHLC关系、"
+        "价格范围及成交量额；异常证券不确认。核验结果仅作人工执行参考，不升级权威日线。"
+    )
+    with open_database(store) as connection:
+        apply_migrations(connection)
+        latest = connection.execute(
+            """
+            select id, trade_date, authority_date, capture_completed_at,
+                   coverage_ratio
+            from intraday_market_snapshot_run
+            where status='succeeded'
+            order by capture_started_at desc
+            limit 1
+            """
+        ).fetchone()
+        if latest is None:
+            return {
+                "status": "unavailable",
+                "session": session,
+                "evidence_boundary": boundary,
+            }
+        counts = connection.execute(
+            """
+            select count(*) filter (
+                       where quote.quality_status='valid'
+                         and quote.authority_date < quote.trade_date
+                   )::integer as eligible_count,
+                   count(verification.id)::integer as confirmed_count
+            from intraday_market_quote_current quote
+            left join intraday_security_snapshot_verification verification
+              on verification.ts_code=quote.ts_code
+             and verification.trade_date=quote.trade_date
+             and verification.captured_at=quote.captured_at
+            where quote.snapshot_run_id=%s
+            """,
+            (latest["id"],),
+        ).fetchone()
+        assert counts is not None
+        batch = connection.execute(
+            """
+            select status, eligible_count, passed_count, failed_count,
+                   newly_confirmed_count, verifier_username, verified_at,
+                   validation_version
+            from intraday_snapshot_verification_batch
+            where snapshot_run_id=%s
+            """,
+            (latest["id"],),
+        ).fetchone()
+        status = (
+            str(batch["status"])
+            if batch is not None
+            else ("pending" if session == "closed" else "unavailable")
+        )
+        return {
+            "status": status,
+            "session": session,
+            "trade_date": latest["trade_date"],
+            "snapshot_run_id": latest["id"],
+            "captured_at": latest["capture_completed_at"],
+            "eligible_count": int(counts["eligible_count"]),
+            "passed_count": int(batch["passed_count"]) if batch else 0,
+            "failed_count": int(batch["failed_count"]) if batch else 0,
+            "confirmed_count": int(counts["confirmed_count"]),
+            "newly_confirmed_count": (
+                int(batch["newly_confirmed_count"]) if batch else 0
+            ),
+            "verified_at": batch["verified_at"] if batch else None,
+            "verified_by": batch["verifier_username"] if batch else None,
+            "validation_version": (
+                str(batch["validation_version"])
+                if batch
+                else "intraday-close-batch-v1.0"
+            ),
+            "evidence_boundary": boundary,
+        }
+
+
+def verify_all_intraday_security_snapshots(
+    store: EncryptedBootstrapStore,
+    scheduler: dict[str, Any],
+    *,
+    verifier_user_id: UUID,
+    verifier_username: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    checked_at = now or datetime.now(SHANGHAI_TZ)
+    if checked_at.tzinfo is None:
+        checked_at = checked_at.replace(tzinfo=SHANGHAI_TZ)
+    with open_database(store) as connection:
+        apply_migrations(connection)
+        with connection.transaction():
+            connection.execute("select pg_advisory_xact_lock(%s)", (SNAPSHOT_LOCK_ID + 1,))
+            latest = connection.execute(
+                """
+                select id, trade_date, authority_date, capture_completed_at,
+                       coverage_ratio
+                from intraday_market_snapshot_run
+                where status='succeeded'
+                order by capture_started_at desc
+                limit 1
+                """
+            ).fetchone()
+            if latest is None:
+                raise IntradayMarketError("当前没有可执行全量核验的收盘快照批次")
+            if latest["trade_date"] != checked_at.date():
+                raise IntradayMarketError("最新快照不是当前交易日，禁止批量确认历史快照")
+            if Decimal(latest["coverage_ratio"]) < MIN_TOTAL_COVERAGE:
+                raise IntradayMarketError("全市场快照覆盖率不足98%，全量核验已阻断")
+            existing = connection.execute(
+                """
+                select 1 from intraday_snapshot_verification_batch
+                where snapshot_run_id=%s
+                """,
+                (latest["id"],),
+            ).fetchone()
+            if existing is not None:
+                return load_intraday_batch_verification(store, scheduler)
+            counts = connection.execute(
+                """
+                select count(*)::integer as eligible_count,
+                       count(*) filter (
+                           where quote.source='tdx'
+                             and quote.open is not null
+                             and quote.high is not null
+                             and quote.low is not null
+                             and quote.open > 0
+                             and quote.high >= quote.open
+                             and quote.high >= quote.price
+                             and quote.low <= quote.open
+                             and quote.low <= quote.price
+                             and quote.previous_close > 0
+                             and quote.volume >= 0
+                             and quote.amount >= 0
+                             and quote.trade_date=%s
+                       )::integer as passed_count,
+                       count(verification.id)::integer as already_confirmed_count
+                from intraday_market_quote_current quote
+                left join intraday_security_snapshot_verification verification
+                  on verification.ts_code=quote.ts_code
+                 and verification.trade_date=quote.trade_date
+                 and verification.captured_at=quote.captured_at
+                where quote.snapshot_run_id=%s
+                  and quote.quality_status='valid'
+                  and quote.authority_date < quote.trade_date
+                """,
+                (latest["trade_date"], latest["id"]),
+            ).fetchone()
+            assert counts is not None
+            eligible_count = int(counts["eligible_count"])
+            passed_count = int(counts["passed_count"])
+            failed_count = eligible_count - passed_count
+            newly_confirmed_count = max(
+                0,
+                passed_count - int(counts["already_confirmed_count"]),
+            )
+            if eligible_count == 0:
+                raise IntradayMarketError("当前批次没有待权威日线对账的合格证券快照")
+            batch_id = uuid4()
+            batch_status = "confirmed" if failed_count == 0 else "partial"
+            connection.execute(
+                """
+                insert into intraday_snapshot_verification_batch(
+                    id, snapshot_run_id, trade_date, captured_at, status,
+                    eligible_count, passed_count, failed_count,
+                    newly_confirmed_count, verifier_user_id, verifier_username
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    batch_id,
+                    latest["id"],
+                    latest["trade_date"],
+                    latest["capture_completed_at"],
+                    batch_status,
+                    eligible_count,
+                    passed_count,
+                    failed_count,
+                    newly_confirmed_count,
+                    verifier_user_id,
+                    verifier_username,
+                ),
+            )
+            connection.execute(
+                """
+                insert into intraday_security_snapshot_verification(
+                    ts_code, trade_date, captured_at, source, snapshot_price,
+                    verifier_user_id, verifier_username, verification_batch_id
+                )
+                select quote.ts_code, quote.trade_date, quote.captured_at,
+                       quote.source, quote.price, %s, %s, %s
+                from intraday_market_quote_current quote
+                where quote.snapshot_run_id=%s
+                  and quote.quality_status='valid'
+                  and quote.authority_date < quote.trade_date
+                  and quote.source='tdx'
+                  and quote.open is not null
+                  and quote.high is not null
+                  and quote.low is not null
+                  and quote.open > 0
+                  and quote.high >= quote.open
+                  and quote.high >= quote.price
+                  and quote.low <= quote.open
+                  and quote.low <= quote.price
+                  and quote.previous_close > 0
+                  and quote.volume >= 0
+                  and quote.amount >= 0
+                  and quote.trade_date=%s
+                on conflict (ts_code, trade_date, captured_at) do nothing
+                """,
+                (
+                    verifier_user_id,
+                    verifier_username,
+                    batch_id,
+                    latest["id"],
+                    latest["trade_date"],
+                ),
+            )
+    return load_intraday_batch_verification(store, scheduler)
+
+
 def build_intraday_security_payload(
     raw: dict[str, Any] | None,
     scheduler: dict[str, Any],
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    boundary = (
-        "盘中证券快照来自通达信当前日线原始字段；采集批次时间不冒充交易所时间戳。"
-        "盘中实时参考K未经收盘权威日线核验，不参与因子、回测或估值，只用于人工执行核验。"
-    )
     session = str(scheduler.get("market_session") or "closed")
+    phase_boundary = {
+        "open": "盘中证券快照",
+        "lunch": "午休冻结快照",
+        "preopen": "盘前参考快照",
+        "closed": "收盘快照待权威日线核验",
+    }.get(session, "非权威行情快照")
+    boundary = (
+        f"{phase_boundary}来自通达信当前日线原始字段；采集批次时间不冒充交易所时间戳。"
+        "该快照未经收盘权威日线核验，不参与因子、回测或估值，只用于人工执行核验。"
+    )
     if raw is None:
         return {
             "status": "unavailable",
             "session": session,
             "refresh_seconds": int(scheduler.get("refresh_seconds") or 60),
             "evidence_boundary": boundary,
+            "manual_verification_status": "not_applicable",
         }
 
     checked_at = now or datetime.now(SHANGHAI_TZ)
@@ -771,6 +1010,13 @@ def build_intraday_security_payload(
         "age_seconds": int(age_seconds),
         "refresh_seconds": int(scheduler.get("refresh_seconds") or 60),
         "evidence_boundary": boundary,
+        "manual_verification_status": (
+            "confirmed"
+            if raw.get("manual_verification_status") == "confirmed"
+            else ("pending" if session == "closed" else "not_applicable")
+        ),
+        "manual_verified_at": raw.get("manual_verified_at"),
+        "manual_verified_by": raw.get("manual_verified_by"),
     }
 
 

@@ -183,6 +183,85 @@ def test_financial_target_periods_are_bounded_and_deduplicated() -> None:
     assert len(periods) == len(set(periods))
 
 
+def test_financial_historical_periods_are_explicit_and_bounded() -> None:
+    periods = FinancialReportSyncService._historical_periods(
+        date(2020, 3, 31),
+        date(2022, 12, 31),
+    )
+    assert len(periods) == 12
+    assert periods[0] == date(2020, 3, 31)
+    assert periods[-1] == date(2022, 12, 31)
+
+
+def test_financial_history_preserves_original_and_revised_versions() -> None:
+    income = [
+        {
+            "ts_code": "000001.SZ",
+            "end_date": "20200331",
+            "ann_date": "20200428",
+            "report_type": "1",
+            "update_flag": "0",
+            "total_revenue": 100,
+            "n_income_attr_p": 10,
+        },
+        {
+            "ts_code": "000001.SZ",
+            "end_date": "20200331",
+            "ann_date": "20210428",
+            "report_type": "1",
+            "update_flag": "1",
+            "total_revenue": 120,
+            "n_income_attr_p": 12,
+        },
+    ]
+    cashflow = [
+        {
+            "ts_code": "000001.SZ",
+            "end_date": "20200331",
+            "ann_date": "20200427",
+            "report_type": "1",
+            "n_cashflow_act": 8,
+        }
+    ]
+    indicators = [
+        {
+            "ts_code": "000001.SZ",
+            "end_date": "20200331",
+            "ann_date": "20200429",
+            "report_type": "1",
+            "roe": 5,
+        },
+        {
+            "ts_code": "000001.SZ",
+            "end_date": "20200331",
+            "ann_date": "20210501",
+            "report_type": "1",
+            "roe": 6,
+        },
+    ]
+
+    metrics, unknown_count = (
+        FinancialReportSyncService._merge_market_period_versions(
+            date(2020, 3, 31),
+            income,
+            cashflow,
+            indicators,
+            known_securities={"000001.SZ"},
+            observation_cutoff=date(2022, 12, 31),
+        )
+    )
+
+    by_known_at = {item["known_at"]: item for item in metrics}
+    assert unknown_count == 0
+    assert date(2020, 4, 29) in by_known_at
+    assert by_known_at[date(2020, 4, 29)]["net_profit_parent"] == Decimal("10")
+    assert date(2021, 4, 28) in by_known_at
+    assert by_known_at[date(2021, 4, 28)]["net_profit_parent"] == Decimal("12")
+    assert date(2021, 5, 1) in by_known_at
+    assert by_known_at[date(2021, 5, 1)]["roe"] == Decimal("6")
+    assert all(item["raw_evidence"]["point_in_time_version"] for item in metrics)
+
+
 def test_financial_market_merge_filters_unknown_security_and_future_disclosure() -> None:
     income = [
         {

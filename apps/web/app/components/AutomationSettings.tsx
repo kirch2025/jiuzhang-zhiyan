@@ -10,6 +10,8 @@ type AutomationState = {
   configured: boolean;
   enabled: boolean;
   timezone: "Asia/Shanghai";
+  midday_enabled: boolean;
+  midday_time: string;
   primary_time: string;
   retry_time: string;
   max_attempts: number;
@@ -21,6 +23,11 @@ type AutomationState = {
   last_target_trade_date: string | null;
   next_check_at: string | null;
   last_error: string | null;
+  midday_last_decision: string;
+  midday_last_job_id: string | null;
+  midday_last_target_trade_date: string | null;
+  midday_next_check_at: string | null;
+  midday_last_error: string | null;
   evidence_last_decision: string;
   evidence_last_job_id: string | null;
   evidence_last_target_trade_date: string | null;
@@ -108,6 +115,31 @@ type TaskControlState = {
     business_usable: boolean;
     latest_for_scope: boolean;
   }>;
+  daily_workflows: Array<{
+    code: "midday_snapshot" | "post_close_closeout";
+    name: string;
+    description: string;
+    target_date: string | null;
+    status: "ready" | "queued" | "running" | "waiting_source" | "succeeded" | "partial" | "failed" | "unavailable";
+    progress_percent: number;
+    stage: string;
+    message: string;
+    enabled: boolean;
+    job_id: string | null;
+    trigger_type: string | null;
+    next_action_at: string | null;
+    updated_at: string | null;
+    checkpoints: Array<{
+      code?: string;
+      name?: string;
+      status?: string;
+      detail?: string;
+      completion_percent?: number;
+      failed_datasets?: string[];
+      error_summary?: string | null;
+    }>;
+    availability_boundary: string;
+  }>;
   manual_actions: Array<{
     code: string;
     name: string;
@@ -140,6 +172,8 @@ const defaults: AutomationState = {
   configured: false,
   enabled: true,
   timezone: "Asia/Shanghai",
+  midday_enabled: true,
+  midday_time: "11:35",
   primary_time: "17:30",
   retry_time: "19:00",
   max_attempts: 2,
@@ -151,6 +185,11 @@ const defaults: AutomationState = {
   last_target_trade_date: null,
   next_check_at: null,
   last_error: null,
+  midday_last_decision: "午间快照调度尚未启动",
+  midday_last_job_id: null,
+  midday_last_target_trade_date: null,
+  midday_next_check_at: null,
+  midday_last_error: null,
   evidence_last_decision: "龙虎榜盘后调度尚未启动",
   evidence_last_job_id: null,
   evidence_last_target_trade_date: null,
@@ -192,20 +231,39 @@ const runStateText = {
   failed: "失败",
 } as const;
 
+const workflowStateText = {
+  ready: "可以执行",
+  queued: "已入队",
+  running: "执行中",
+  waiting_source: "等待供应商",
+  succeeded: "已完成",
+  partial: "存在缺口",
+  failed: "执行失败",
+  unavailable: "当前不可用",
+} as const;
+
 type ConfigurationHealth = "ready" | "pending" | "unavailable";
 
 function TaskControlCenter({
   control,
+  scheduleTimes,
   message,
   actionCode,
   actionMessage,
+  workflowCode,
+  workflowMessage,
   onRunAction,
+  onRunWorkflow,
 }: {
   control: TaskControlState | null;
+  scheduleTimes: Pick<AutomationState, "midday_time" | "primary_time">;
   message: string;
   actionCode: string | null;
   actionMessage: string;
+  workflowCode: string | null;
+  workflowMessage: string;
   onRunAction: (action: TaskControlState["manual_actions"][number]) => void;
+  onRunWorkflow: (workflow: TaskControlState["daily_workflows"][number]) => void;
 }) {
   return (
     <section className="task-control-center" aria-label="统一任务控制中心">
@@ -229,6 +287,70 @@ function TaskControlCenter({
         <div><span>最终可用</span><strong>{control?.summary?.operational_usable ?? "—"}</strong><em>各范围最新终态</em></div>
         <div><span>可用有缺口</span><strong>{control?.summary?.operational_degraded ?? "—"}</strong><em>保留明确降级</em></div>
         <div><span>当前阻断</span><strong>{control?.summary?.operational_blocked ?? "—"}</strong><em>不含已恢复历史失败</em></div>
+      </div>
+
+      <div className="daily-workflow-section">
+        <div className="task-control-section-head">
+          <div><span>DAILY OPERATING WORKFLOWS</span><strong>午间与盘后数据收口</strong></div>
+          <p>{workflowMessage || "真实阶段进度 · 可断点补齐 · 不触发自动交易"}</p>
+        </div>
+        <div className="daily-workflow-grid">
+          {control?.daily_workflows?.map((workflow) => (
+            <article key={workflow.code} data-state={workflow.status}>
+              <header>
+                <div>
+                  <span>{workflow.code === "midday_snapshot" ? scheduleTimes.midday_time : scheduleTimes.primary_time}</span>
+                  <strong>{workflow.name}</strong>
+                </div>
+                <b>{workflowStateText[workflow.status]}</b>
+              </header>
+              <p>{workflow.description}</p>
+              <div className="daily-workflow-message">
+                <strong>{workflow.message}</strong>
+                <span>{workflow.target_date ?? "—"} · {workflow.stage}</span>
+              </div>
+              <div className="daily-workflow-progress" aria-label={`${workflow.name}进度 ${workflow.progress_percent}%`}>
+                <i style={{ width: `${workflow.progress_percent}%` }} />
+              </div>
+              <div className="daily-workflow-progress-meta">
+                <b>{workflow.progress_percent}%</b>
+                <span>{workflow.next_action_at ? `下一节点 ${timeText(workflow.next_action_at)}` : `更新 ${timeText(workflow.updated_at)}`}</span>
+              </div>
+              {workflow.checkpoints.length > 0 && (
+                <div className="daily-workflow-checkpoints">
+                  {workflow.checkpoints.slice(-4).map((checkpoint, index) => (
+                    <span
+                      key={`${checkpoint.code ?? "stage"}-${index}`}
+                      data-state={checkpoint.status}
+                      title={checkpoint.detail}
+                    >
+                      <b>{checkpoint.name ?? checkpoint.code}</b>
+                      {checkpoint.status === "failed" || checkpoint.status === "partial" ? (
+                        <small>{checkpoint.detail}</small>
+                      ) : null}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <footer>
+                <small>{workflow.availability_boundary}</small>
+                <button
+                  type="button"
+                  disabled={!workflow.enabled || workflowCode !== null}
+                  onClick={() => onRunWorkflow(workflow)}
+                >
+                  {workflowCode === workflow.code
+                    ? "正在创建…"
+                    : workflow.status === "waiting_source" || workflow.status === "partial" || workflow.status === "failed"
+                      ? "仅补齐未完成项"
+                      : workflow.code === "midday_snapshot"
+                        ? "更新午间快照"
+                        : "一键完成盘后更新"}
+                </button>
+              </footer>
+            </article>
+          )) ?? <p className="task-control-empty">{message}</p>}
+        </div>
       </div>
 
       <div className="task-refresh-section">
@@ -365,6 +487,8 @@ export function AutomationSettings({
   const [taskControlMessage, setTaskControlMessage] = useState("读取统一任务状态中…");
   const [taskActionCode, setTaskActionCode] = useState<string | null>(null);
   const [taskActionMessage, setTaskActionMessage] = useState("");
+  const [workflowCode, setWorkflowCode] = useState<string | null>(null);
+  const [workflowMessage, setWorkflowMessage] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -441,6 +565,36 @@ export function AutomationSettings({
     }
   };
 
+  const runWorkflow = async (workflow: TaskControlState["daily_workflows"][number]) => {
+    if (!workflow.target_date || !workflow.enabled) return;
+    setWorkflowCode(workflow.code);
+    setWorkflowMessage(`正在为 ${workflow.target_date} 创建“${workflow.name}”父任务…`);
+    try {
+      const response = await authFetch("/api/v1/system/automation/workflows", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workflow_type: workflow.code,
+          target_trade_date: workflow.target_date,
+          trigger: "manual",
+          advance_research: schedule.advance_research,
+          force: workflow.status === "partial" || workflow.status === "failed",
+        }),
+      });
+      const result = (await response.json()) as { job_id?: string; status?: string; reused?: boolean; detail?: string };
+      if (!response.ok || !result.job_id) throw new Error(result.detail ?? "工作流创建失败");
+      setWorkflowMessage(
+        `父任务 ${result.job_id.slice(0, 8)} ${result.reused ? "已复用并继续" : "已进入持久队列"}；页面按真实阶段刷新`,
+      );
+      const refreshed = await fetch(TASK_CONTROL_API, { cache: "no-store" });
+      if (refreshed.ok) setTaskControl((await refreshed.json()) as TaskControlState);
+    } catch (error) {
+      setWorkflowMessage(error instanceof Error ? error.message : "工作流创建失败");
+    } finally {
+      setWorkflowCode(null);
+    }
+  };
+
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setState("saving");
@@ -452,6 +606,8 @@ export function AutomationSettings({
         body: JSON.stringify({
           enabled: schedule.enabled,
           timezone: schedule.timezone,
+          midday_enabled: schedule.midday_enabled,
+          midday_time: schedule.midday_time.slice(0, 5),
           primary_time: schedule.primary_time.slice(0, 5),
           retry_time: schedule.retry_time.slice(0, 5),
           max_attempts: schedule.max_attempts,
@@ -488,16 +644,20 @@ export function AutomationSettings({
 
       <TaskControlCenter
         control={taskControl}
+        scheduleTimes={schedule}
         message={taskControlMessage}
         actionCode={taskActionCode}
         actionMessage={taskActionMessage}
+        workflowCode={workflowCode}
+        workflowMessage={workflowMessage}
         onRunAction={(action) => void runTaskAction(action)}
+        onRunWorkflow={(workflow) => void runWorkflow(workflow)}
       />
 
       <form className="settings-card automation-form" onSubmit={save}>
         <div className="automation-boundary">
           <strong>自动化边界</strong>
-          <span>休市日不运行 · 基础同步按配置执行 · 盘后资金18:15 · 次晨两融08:45 · 关联参考周度刷新 · 每条链路最多两次尝试</span>
+          <span>休市日不运行 · 午间{schedule.midday_time}轻量快照仅一次 · 盘后{schedule.primary_time}启动主链且最多两次尝试 · 龙虎榜18:00 · 盘后资金18:15 · 次晨两融08:45 · 全面禁止自动交易</span>
         </div>
         <div className="form-grid">
           <label className="toggle-setting full">
@@ -508,6 +668,27 @@ export function AutomationSettings({
             />
             <span><strong>启用交易日自动同步</strong><small>仅在交易日收盘后进入同步判断</small></span>
           </label>
+          <label className="toggle-setting">
+            <input
+              type="checkbox"
+              checked={schedule.midday_enabled}
+              onChange={(event) => setSchedule((current) => ({ ...current, midday_enabled: event.target.checked }))}
+            />
+            <span><strong>启用午间轻量快照</strong><small>只刷新盘中参考层；失败不自动重试</small></span>
+          </label>
+          <div className="field">
+            <label htmlFor="automation-midday-time">午间快照时间</label>
+            <input
+              id="automation-midday-time"
+              name="midday_time"
+              type="time"
+              value={schedule.midday_time.slice(0, 5)}
+              min="11:30"
+              max="12:59"
+              onChange={(event) => setSchedule((current) => ({ ...current, midday_time: event.target.value }))}
+              required
+            />
+          </div>
           <div className="field">
             <label htmlFor="automation-primary-time">首次执行时间</label>
             <input
@@ -558,6 +739,7 @@ export function AutomationSettings({
           <span className={`connection-result ${state}`}>{message}</span>
         </div>
         {schedule.last_error && <p className="automation-error">最近错误：{schedule.last_error}</p>}
+        {schedule.midday_last_error && <p className="automation-error">午间快照调度错误：{schedule.midday_last_error}</p>}
         {schedule.evidence_last_error && <p className="automation-error">龙虎榜调度错误：{schedule.evidence_last_error}</p>}
       </form>
     </>

@@ -23,6 +23,7 @@ const INDEX_API = "/api/v1/market/indices/realtime";
 const HEATMAP_API = "/api/v1/market/heatmap";
 const REGIME_API = "/api/v1/market/regime";
 const INTRADAY_MARKET_API = "/api/v1/market/intraday/state";
+const INTRADAY_VERIFICATION_API = "/api/v1/market/intraday/manual-verification";
 const TECHNICAL_BREADTH_API =
   "/api/v1/market/technical-breadth";
 const ADVANCEMENT_API =
@@ -128,6 +129,23 @@ type IntradayMarketState = {
     market_session: "preopen" | "open" | "lunch" | "closed";
     last_decision: string;
   };
+  evidence_boundary: string;
+};
+
+type IntradayBatchVerificationState = {
+  status: "unavailable" | "pending" | "partial" | "confirmed";
+  session: "preopen" | "open" | "lunch" | "closed";
+  trade_date: string | null;
+  snapshot_run_id: string | null;
+  captured_at: string | null;
+  eligible_count: number;
+  passed_count: number;
+  failed_count: number;
+  confirmed_count: number;
+  newly_confirmed_count: number;
+  verified_at: string | null;
+  verified_by: string | null;
+  validation_version: string;
   evidence_boundary: string;
 };
 
@@ -310,6 +328,9 @@ export function FoundationOverview() {
   const [marketRegime, setMarketRegime] = useState<MarketRegimeState>();
   const [regimeUnavailable, setRegimeUnavailable] = useState(false);
   const [intradayMarket, setIntradayMarket] = useState<IntradayMarketState>();
+  const [batchVerification, setBatchVerification] =
+    useState<IntradayBatchVerificationState>();
+  const [verificationBusy, setVerificationBusy] = useState(false);
   const [technicalBreadth, setTechnicalBreadth] =
     useState<MarketTechnicalBreadthState>();
   const [technicalBreadthUnavailable, setTechnicalBreadthUnavailable] =
@@ -359,6 +380,29 @@ export function FoundationOverview() {
       window.clearInterval(timer);
     };
   }, []);
+
+  const loadBatchVerification = useCallback(async () => {
+    try {
+      const response = await fetch(INTRADAY_VERIFICATION_API, {
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error("verification unavailable");
+      setBatchVerification(
+        (await response.json()) as IntradayBatchVerificationState,
+      );
+    } catch {
+      setBatchVerification((current) => current);
+    }
+  }, []);
+
+  useEffect(() => {
+    const initialTimer = window.setTimeout(() => void loadBatchVerification(), 0);
+    const timer = window.setInterval(() => void loadBatchVerification(), 60_000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(timer);
+    };
+  }, [loadBatchVerification]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -504,6 +548,34 @@ export function FoundationOverview() {
     } catch {
       setBusy(false);
       setMessage("无法启动同步，请检查 API、数据库和数据源配置");
+    }
+  }
+
+  async function verifyAllClosedSnapshots() {
+    if (!batchVerification || batchVerification.session !== "closed") return;
+    const accepted = window.confirm(
+      `确认核验 ${batchVerification.trade_date ?? "当日"} 全市场收盘快照？\n\n系统将逐只检查交易日、来源、OHLC关系、价格范围及成交量额；异常项不会确认。结果仅作人工执行参考，不升级为权威日线。`,
+    );
+    if (!accepted) return;
+    setVerificationBusy(true);
+    try {
+      const response = await authFetch(INTRADAY_VERIFICATION_API, {
+        method: "POST",
+      });
+      const body = (await response.json()) as IntradayBatchVerificationState & {
+        detail?: string;
+      };
+      if (!response.ok) throw new Error(body.detail ?? "全市场收盘快照核验失败");
+      setBatchVerification(body);
+      setMessage(
+        body.failed_count > 0
+          ? `全量核验完成：通过 ${body.passed_count}，异常 ${body.failed_count}`
+          : `全量核验完成：${body.confirmed_count}/${body.eligible_count} 已确认`,
+      );
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "全市场收盘快照核验失败");
+    } finally {
+      setVerificationBusy(false);
     }
   }
 
@@ -658,6 +730,28 @@ export function FoundationOverview() {
         </div>
         <button className="terminal-button secondary" disabled={busy} onClick={startSync}>
           {busy ? "同步执行中" : "同步权威数据"}
+        </button>
+        <button
+          className="terminal-button secondary batch-verification-button"
+          type="button"
+          disabled={
+            verificationBusy
+            || batchVerification?.session !== "closed"
+            || !batchVerification.eligible_count
+            || batchVerification.status === "confirmed"
+          }
+          title={batchVerification?.evidence_boundary ?? "等待收盘快照批次"}
+          onClick={() => void verifyAllClosedSnapshots()}
+        >
+          {verificationBusy
+            ? "正在全量核验"
+            : batchVerification?.status === "confirmed"
+              ? `全量已核验 ${batchVerification.confirmed_count}/${batchVerification.eligible_count}`
+              : batchVerification?.status === "partial"
+                ? `核验有缺口 ${batchVerification.failed_count}项`
+                : batchVerification?.status === "pending"
+                  ? `核验全部快照 ${batchVerification.eligible_count}`
+                  : "全量核验待收盘"}
         </button>
       </div>
 

@@ -7,6 +7,7 @@ import type { EChartsCoreOption } from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { authFetch } from "./ApplicationAuthGate";
 import { AppShell } from "./AppShell";
 import { ResearchPageHeader } from "./ResearchPageHeader";
 import { ResearchDecisionBar } from "./ResearchDecisionBar";
@@ -14,6 +15,8 @@ import { ResearchDecisionBar } from "./ResearchDecisionBar";
 echarts.use([LineChart, RadarChart, GridComponent, RadarComponent, TooltipComponent, CanvasRenderer]);
 
 const API = "/api/v1/models/risk-monitor";
+const ADVANCEMENT_API = "/api/v1/models/forward-advancement/overview";
+const MANUAL_ACCOUNT_API = "/api/v1/trading/manual-account/overview";
 
 type Overview = {
   run_id: string | null;
@@ -98,10 +101,57 @@ type RunState = {
   completed_at: string | null;
 };
 
+type AdvancementOverview = {
+  status: string;
+  governance_status: string;
+  actual_ready_end: string | null;
+  order_generation_enabled: boolean;
+  account_advancement_enabled: boolean;
+  readiness_passed: boolean;
+  shadow: {
+    status: string;
+    governance_status: string;
+    signal_count: number;
+    order_row_count: number;
+    executed_buy_count: number;
+    executed_sell_count: number;
+    readiness_passed: boolean | null;
+  } | null;
+  account: {
+    status: string;
+    governance_status: string;
+    evaluation_end: string;
+    executed_order_count: number;
+    position_count: number | null;
+    readiness_passed: boolean | null;
+  } | null;
+};
+
+type ManualAccountOverview = {
+  initialized: boolean;
+  account: {
+    account_name: string;
+    lifecycle_status: string;
+    start_trade_date: string;
+    automatic_order_allowed: false;
+  } | null;
+  fill_count: number;
+  position_count: number;
+};
+
 type MetricKey = "volatility" | "drawdown" | "beta" | "tracking" | "concentration";
 type ExposureKey = "momentum" | "reversal" | "volatility" | "liquidity" | "size";
 type ScenarioKey = "covid_2020" | "crash_2015" | "rate_up";
 type Horizon = "60" | "252" | "all";
+
+async function loadOptionalEvidence<T>(url: string): Promise<T | undefined> {
+  try {
+    const response = await authFetch(url);
+    return response.ok ? await response.json() as T : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const metricLabels: Record<MetricKey, string> = {
   volatility: "年化波动",
@@ -284,6 +334,8 @@ function RiskRadar({ latest, configuration }: { latest: Daily; configuration: Re
 export function PortfolioRiskWorkspace() {
   const [overview, setOverview] = useState<Overview>();
   const [run, setRun] = useState<RunState>();
+  const [advancement, setAdvancement] = useState<AdvancementOverview>();
+  const [manualAccount, setManualAccount] = useState<ManualAccountOverview>();
   const [days, setDays] = useState<Daily[]>([]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [message, setMessage] = useState("正在装载组合风险证据");
@@ -297,10 +349,16 @@ export function PortfolioRiskWorkspace() {
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const overviewResponse = await fetch(`${API}/overview`);
+      const [overviewResponse, currentAdvancement, currentManualAccount] = await Promise.all([
+        authFetch(`${API}/overview`),
+        loadOptionalEvidence<AdvancementOverview>(ADVANCEMENT_API),
+        loadOptionalEvidence<ManualAccountOverview>(MANUAL_ACCOUNT_API),
+      ]);
       if (!overviewResponse.ok) throw new Error("组合风险总览不可用");
       const current = (await overviewResponse.json()) as Overview;
       setOverview(current);
+      setAdvancement(currentAdvancement);
+      setManualAccount(currentManualAccount);
       if (!current.run_id) {
         setRun(undefined);
         setDays([]);
@@ -309,9 +367,9 @@ export function PortfolioRiskWorkspace() {
         return;
       }
       const [dailyResponse, alertsResponse, runResponse] = await Promise.all([
-        fetch(`${API}/daily?limit=2000`),
-        fetch(`${API}/alerts?limit=100`),
-        fetch(`${API}/runs/${current.run_id}`),
+        authFetch(`${API}/daily?limit=2000`),
+        authFetch(`${API}/alerts?limit=100`),
+        authFetch(`${API}/runs/${current.run_id}`),
       ]);
       if (![dailyResponse, alertsResponse, runResponse].every((response) => response.ok)) {
         throw new Error("组合风险证据链不完整");
@@ -390,7 +448,7 @@ export function PortfolioRiskWorkspace() {
           ariaLabel="组合风险决策摘要"
           code="PORTFOLIO DECISION PATH"
           title="从持仓账本到可处置风险"
-          description="先核对组合、价格和计算版本，再观察回撤、波动、集中度与暴露；告警只触发人工复核，不自动调仓。"
+          description="历史基准、自动仿真和人工实操严格隔离；系统可以自动研究与模拟成交，但券商订单发送永久关闭。"
           steps={["持仓账本", "风险计量", "告警处置", "血缘审计"]}
           items={[
             {
@@ -420,13 +478,20 @@ export function PortfolioRiskWorkspace() {
             {
               label: "处置边界",
               value: "人工复核",
-              detail: "不自动再平衡、不自动下单",
+              detail: "仿真可自动 · 实盘只人工",
               tone: "manual",
             },
           ]}
         />
 
-        <section className="portfolio-risk-boundary" role="status">
+        <nav className="portfolio-local-nav workspace-local-nav" aria-label="组合与风险工作区导航">
+          <a href="#portfolio-overview"><span>01</span><strong>总览与状态</strong></a>
+          <a href="#portfolio-accounts"><span>02</span><strong>组合与口径</strong></a>
+          <a href="#portfolio-diagnostics"><span>03</span><strong>风险诊断</strong></a>
+          <a href="#portfolio-lineage"><span>04</span><strong>证据血缘</strong></a>
+        </nav>
+
+        <section className="portfolio-risk-boundary" id="portfolio-overview" role="status">
           <strong>{overview?.readiness_passed ? "已验证风险证据" : "风险结果未通过门禁"}</strong>
           <span>{overview?.result_boundary ?? "只有持仓、价格、计算版本与质量状态完整对齐后，结果才进入分析层。"}</span>
         </section>
@@ -452,16 +517,30 @@ export function PortfolioRiskWorkspace() {
               <article><span>因子覆盖</span><strong>{percentage(overview.latest_factor_coverage_weight)}</strong><em>{overview.factor_coverage_pass_day_count}日通过</em></article>
             </section>
 
-            <section className="portfolio-command-grid">
+            <section className="portfolio-command-grid" id="portfolio-accounts">
               <article className="portfolio-panel portfolio-registry">
-                <div className="portfolio-panel-title"><div><span>PORTFOLIO REGISTRY</span><h2>受控组合</h2></div><em>1个权威账户链</em></div>
-                <button className="portfolio-row is-selected" type="button">
-                  <span><i className="is-green" />固定参考账户</span>
-                  <strong>{overview.model_version}</strong>
-                  <em>{overview.governance_status === "forward_monitoring" ? "前瞻监控" : "历史基线"}</em>
-                  <small>{overview.latest_trade_date}</small>
-                </button>
-                <p>当前只展示已建立完整券商仿真与风险血缘的参考账户，不把筛选结果或模型分数冒充组合。</p>
+                <div className="portfolio-panel-title"><div><span>THREE-ACCOUNT REGISTRY</span><h2>三账户隔离</h2></div><em>基准 · 仿真 · 人工</em></div>
+                <div className="portfolio-account-stack" role="list" aria-label="三账户隔离状态">
+                  <article className="portfolio-account-card is-baseline" role="listitem">
+                    <header><span><i className="is-green" />历史基准账户</span><em>只读冻结</em></header>
+                    <strong>{overview.model_version}</strong>
+                    <p>保留既有净值、风险与{overview.daily_row_count.toLocaleString("zh-CN")}日历史血缘，不参与自动前瞻交易。</p>
+                    <small>{overview.latest_trade_date ?? "等待历史基准"}</small>
+                  </article>
+                  <article className="portfolio-account-card is-simulation" role="listitem">
+                    <header><span><i className={advancement?.shadow?.readiness_passed ? "is-green" : "is-amber"} />自动仿真账户</span><em>{advancement?.shadow?.readiness_passed ? "运行就绪" : "等待前瞻证据"}</em></header>
+                    <strong>{advancement?.shadow ? `${advancement.shadow.executed_buy_count}买 / ${advancement.shadow.executed_sell_count}卖` : "尚无仿真运行"}</strong>
+                    <p>自动生成信号、模拟成交和绩效归因；不连接券商，不发送真实订单。</p>
+                    <small>{advancement?.actual_ready_end ?? "等待权威交易日"}</small>
+                  </article>
+                  <article className="portfolio-account-card is-manual" role="listitem">
+                    <header><span><i className={manualAccount?.initialized ? "is-green" : "is-amber"} />20万元人工实操账户</span><em>{manualAccount?.account?.lifecycle_status === "active" ? "人工运行中" : "等待初始化"}</em></header>
+                    <strong>{manualAccount?.initialized ? `${manualAccount.position_count}只持仓 / ${manualAccount.fill_count}笔成交` : "尚未初始化"}</strong>
+                    <p>系统提供信号、门禁和对照，实际委托与成交回报始终由人工完成。</p>
+                    <small>{manualAccount?.account?.start_trade_date ?? "—"}</small>
+                  </article>
+                </div>
+                <p>三个账户分别核算，禁止相互回填持仓、订单、资金或绩效。</p>
               </article>
 
               <aside className="portfolio-panel portfolio-control-panel">
@@ -470,6 +549,16 @@ export function PortfolioRiskWorkspace() {
                   <strong>结果模式</strong>
                   <div className="portfolio-segmented"><button className="is-active" type="button">已验证</button><button type="button" disabled>盘中估算 · 锁定</button></div>
                   <small>盘中估算缺少同截面持仓与可信实时价格，不用昨日收盘价伪装实时风险。</small>
+                </div>
+                <div className="portfolio-control-block">
+                  <strong>自动仿真权限</strong>
+                  <div className="portfolio-policy-list">
+                    <span><i className="is-on" />自动生成信号</span>
+                    <span><i className="is-on" />自动模拟成交</span>
+                    <span><i className="is-on" />自动绩效归因</span>
+                    <span><i className="is-locked" />券商订单发送</span>
+                  </div>
+                  <small>前三项仅作用于仿真账户；券商适配器与真实订单发送永久关闭。</small>
                 </div>
                 <div className="portfolio-control-block">
                   <strong>风险指标</strong>
@@ -510,7 +599,7 @@ export function PortfolioRiskWorkspace() {
                   {!latestAlerts.length && <p>最新交易日没有风险告警，仍需持续监控。</p>}
                 </div>
                 <button type="button" className={latestAlerts.length ? "portfolio-action-button is-alert" : "portfolio-action-button"} onClick={() => document.getElementById("portfolio-diagnostics")?.scrollIntoView({ behavior: "smooth" })}>{latestAlerts.length ? "查看完整风险诊断" : "查看风险证据"}</button>
-                <small>自动再平衡尚未开放；任何订单草稿必须通过可交易性与人工审批。</small>
+                  <small>仿真账户可自动再平衡；人工实操账户不自动再平衡、不自动下单，任何委托仍需门禁、人工确认和外部券商操作。</small>
               </article>
             </section>
 
@@ -535,7 +624,7 @@ export function PortfolioRiskWorkspace() {
               </article>
             </section>
 
-            <section className="portfolio-panel portfolio-lineage-panel">
+            <section className="portfolio-panel portfolio-lineage-panel" id="portfolio-lineage">
               <div className="portfolio-panel-title"><div><span>RESULT LINEAGE</span><h2>可穿透计算血缘</h2></div><button type="button" onClick={() => setShowLineage(true)}>打开计算版本</button></div>
               <div className="portfolio-lineage-flow">
                 <div><i className="is-green" /><span>组合账户</span><strong>{overview.base_broker_run_id?.slice(0, 8)}</strong><small>券商仿真链</small></div>

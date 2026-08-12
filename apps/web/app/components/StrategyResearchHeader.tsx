@@ -384,7 +384,7 @@ export function StrategyResearchHeader({
         </div>
       </details>
 
-      <div className="strategy-tablist" role="tablist" aria-label="策略研究工作区">
+      <div className="strategy-tablist workspace-local-nav" role="tablist" aria-label="策略研究工作区">
         {views.map((view) => (
           <button
             key={view.id}

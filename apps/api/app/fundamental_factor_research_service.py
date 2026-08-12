@@ -11,7 +11,7 @@ from .config_store import EncryptedBootstrapStore
 from .database import open_database
 from .migrations import apply_migrations
 
-RESEARCH_VERSION = "jz-fundamental-candidate-v1.1-industry-neutral"
+RESEARCH_VERSION = "jz-fundamental-candidate-v1.2-earnings-improvement"
 MIN_SAMPLE_COUNT = 200
 MIN_OBSERVATION_MONTHS = 24
 MIN_ELIGIBLE_MONTHS = 18
@@ -25,6 +25,10 @@ FACTOR_COLUMNS = {
     "revenue_growth_yoy": "revenue_growth_yoy",
     "profit_growth_yoy": "profit_growth_yoy",
     "cash_conversion_quality": "cash_conversion_quality",
+    "revenue_growth_acceleration": "revenue_growth_acceleration",
+    "profit_growth_acceleration": "profit_growth_acceleration",
+    "earnings_improvement_composite": "earnings_improvement_composite",
+    "cash_conversion_acceleration": "cash_conversion_acceleration",
 }
 
 FACTOR_NAMES = {
@@ -32,6 +36,10 @@ FACTOR_NAMES = {
     "revenue_growth_yoy": "营业收入同比增长",
     "profit_growth_yoy": "归母净利润同比增长",
     "cash_conversion_quality": "经营现金流/归母净利润",
+    "revenue_growth_acceleration": "营业收入同比加速度",
+    "profit_growth_acceleration": "归母净利润同比加速度",
+    "earnings_improvement_composite": "盈利改善复合加速度",
+    "cash_conversion_acceleration": "现金转换改善",
 }
 
 
@@ -115,6 +123,12 @@ class FundamentalFactorResearchService:
             "minimum_sample_count": MIN_SAMPLE_COUNT,
             "production_scoring_enabled": False,
             "financial_industry_cash_conversion_excluded": True,
+            "earnings_improvement_definition": (
+                "latest_yoy_minus_immediately_preceding_pit_report_yoy"
+            ),
+            "earnings_improvement_composite": (
+                "equal_weight_revenue_and_parent_profit_acceleration"
+            ),
             "industry_classification_source": "SW2021",
             "industry_interval_semantics": "[valid_from, valid_to_exclusive)",
             "minimum_industry_group_size": 5,
@@ -239,8 +253,16 @@ class FundamentalFactorResearchService:
                 industry_membership_status,
                 report_period, report_known_at, report_source,
                 report_source_version, report_source_batch_id,
+                prior_report_period, prior_report_known_at,
+                prior_report_source, prior_report_source_version,
+                prior_report_source_batch_id,
                 roe_quality, revenue_growth_yoy, profit_growth_yoy,
-                cash_conversion_quality, financial_data_status
+                cash_conversion_quality,
+                revenue_growth_acceleration,
+                profit_growth_acceleration,
+                earnings_improvement_composite,
+                cash_conversion_acceleration,
+                financial_data_status
             )
             select
                 %s, universe.ts_code, universe.snapshot_date,
@@ -257,6 +279,9 @@ class FundamentalFactorResearchService:
                 end,
                 report.report_period, report.known_at, report.source,
                 report.source_version, report.source_batch_id,
+                prior_report.report_period, prior_report.known_at,
+                prior_report.source, prior_report.source_version,
+                prior_report.source_batch_id,
                 report.roe,
                 report.revenue_yoy,
                 report.net_profit_parent_yoy,
@@ -266,6 +291,38 @@ class FundamentalFactorResearchService:
                     when report.net_profit_parent > 0
                      and report.operating_cash_flow is not null
                     then report.operating_cash_flow / report.net_profit_parent
+                end,
+                case
+                    when report.revenue_yoy is not null
+                     and prior_report.revenue_yoy is not null
+                    then report.revenue_yoy-prior_report.revenue_yoy
+                end,
+                case
+                    when report.net_profit_parent_yoy is not null
+                     and prior_report.net_profit_parent_yoy is not null
+                    then report.net_profit_parent_yoy
+                         -prior_report.net_profit_parent_yoy
+                end,
+                case
+                    when report.revenue_yoy is not null
+                     and prior_report.revenue_yoy is not null
+                     and report.net_profit_parent_yoy is not null
+                     and prior_report.net_profit_parent_yoy is not null
+                    then (
+                        report.revenue_yoy-prior_report.revenue_yoy
+                        +report.net_profit_parent_yoy
+                        -prior_report.net_profit_parent_yoy
+                    )/2
+                end,
+                case
+                    when coalesce(industry.l1_name, '') in
+                         ('银行', '非银金融') then null
+                    when report.net_profit_parent > 0
+                     and prior_report.net_profit_parent > 0
+                     and report.operating_cash_flow_to_net_profit is not null
+                     and prior_report.operating_cash_flow_to_net_profit is not null
+                    then report.operating_cash_flow_to_net_profit
+                         -prior_report.operating_cash_flow_to_net_profit
                 end,
                 case when report.ts_code is null
                      then 'unavailable' else 'available' end
@@ -297,6 +354,19 @@ class FundamentalFactorResearchService:
                          financial.updated_at desc
                 limit 1
             ) report on true
+            left join lateral (
+                select financial.*
+                from financial_report_metric financial
+                where financial.ts_code=universe.ts_code
+                  and report.report_period is not null
+                  and financial.report_period<report.report_period
+                  and financial.known_at<=universe.snapshot_date
+                  and financial.quality_status in ('valid', 'partial')
+                order by financial.report_period desc,
+                         financial.known_at desc,
+                         financial.updated_at desc
+                limit 1
+            ) prior_report on true
             """,
             (start_date, end_date, run_id),
         )

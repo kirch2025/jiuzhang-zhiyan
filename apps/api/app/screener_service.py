@@ -38,7 +38,8 @@ FACTOR_NAMES = {
 
 RESULT_BOUNDARY = (
     "结果是绑定研究快照的模型候选排序，不是买入建议、回测收益或可成交订单；"
-    "LightGBM仅负责研究排名，XGBoost和线性因子只作辅助证据；"
+    "20日LightGBM仅负责研究排名，5日/60日LightGBM、XGBoost和线性因子只作辅助证据；"
+    "龙虎榜与券商月度名单只作时点证据，不参与排序或入池；"
     "行业来自当前证券主数据分类，下一交易日订单仍须重新执行方向性门禁。"
 )
 
@@ -49,8 +50,14 @@ FINANCIAL_EVIDENCE_BOUNDARY = (
 )
 
 PRIMARY_RANKING_MODEL = "lightgbm_lambdarank"
-AUXILIARY_MODELS = ("xgboost_ranker", "linear_factor")
+AUXILIARY_MODELS = (
+    "lightgbm_lambdarank_5d",
+    "lightgbm_lambdarank_60d",
+    "xgboost_ranker",
+    "linear_factor",
+)
 RANKING_POLICY_VERSION = "jz-selection-ranking-v2.0"
+EARNINGS_OBSERVATION_TARGET = 50
 
 
 class ScreenerError(RuntimeError):
@@ -81,6 +88,29 @@ class ScreenerService:
                 """,
                 (list(FACTOR_COLUMNS),),
             ).fetchall()
+            growth_breakout_evidence = self._growth_breakout_evidence(connection)
+            growth_pattern_evidence = self._growth_pattern_evidence(connection)
+            growth_condition_evidence = self._growth_condition_evidence(connection)
+            growth_industry_balance_evidence = (
+                self._growth_industry_balance_evidence(connection)
+            )
+            growth_market_regime_evidence = self._growth_market_regime_evidence(
+                connection
+            )
+            fundamental_evidence = self._fundamental_evidence(connection)
+            fundamental_candidate_evidence = (
+                self._fundamental_candidate_evidence(connection)
+            )
+            fundamental_current_evidence = self._fundamental_current_evidence(
+                connection,
+                snapshot["as_of_date"],
+                str(snapshot["snapshot_id"]),
+            )
+            industry_history_ready = self._industry_history_ready(connection)
+            industry_leader_evidence = self._industry_leader_evidence(
+                connection,
+                snapshot["as_of_date"],
+            )
         notes = {
             "momentum_20": "历史检验方向不稳定，默认仅作研究观察。",
             "reversal_5": "历史全样本方向获得支持，仍需绑定具体样本外区间。",
@@ -106,7 +136,18 @@ class ScreenerService:
             "factor_version": watermark["source_factor_version"],
             "preprocessing_version": watermark["preprocessing_version"],
             "factors": factor_items,
-            "templates": self._templates(),
+            "templates": self._templates(
+                growth_breakout_evidence,
+                growth_pattern_evidence,
+                growth_condition_evidence,
+                growth_industry_balance_evidence,
+                growth_market_regime_evidence,
+                fundamental_evidence,
+                industry_history_ready,
+                fundamental_candidate_evidence,
+                fundamental_current_evidence,
+                industry_leader_evidence,
+            ),
             "mandatory_gates": [
                 "ST状态必须已知且非ST",
                 "涨跌停状态必须已知",
@@ -118,7 +159,8 @@ class ScreenerService:
                 "LightGBM完整覆盖时负责候选池主排序；综合因子分用于解释与显式降级兜底。"
                 "综合因子分使用已完成MAD去极值和Z-Score标准化的暴露；"
                 "开启市值中性化时读取neutralized列，权重自动归一化；"
-                "历史行业分类契约未完成，当前不宣称行业中性化。"
+                "SW2021历史行业成员契约已完成；当前生产因子仍只提供市值中性化，"
+                "行业内复合评分须经独立研究后才能启用。"
             ),
             "primary_model": PRIMARY_RANKING_MODEL,
             "auxiliary_models": list(AUXILIARY_MODELS),
@@ -224,19 +266,43 @@ class ScreenerService:
                 ),
             ).fetchall()
 
-            factor_ready = [
-                row for row in rows if self._factor_values(row, request) is not None
-            ]
+            factor_ready = [row for row in rows if self._factor_values(row, request) is not None]
             tradeability_ready = [
                 row for row in factor_ready if self._passes_mandatory_gates(row, request)
             ]
-            filter_ready = [
+            base_filter_ready = [
                 row for row in tradeability_ready if self._passes_filters(row, request)
             ]
-            scored = [
-                self._score_row(row, request, normalized_weights)
-                for row in filter_ready
-            ]
+            observation_signals: dict[str, list[str]] = {}
+            if request.template_code == "growth_breakout":
+                observation_signals = self._growth_observation_signals(
+                    connection,
+                    factor_date,
+                    [str(row["ts_code"]) for row in base_filter_ready],
+                )
+                filter_ready = [
+                    row
+                    for row in base_filter_ready
+                    if str(row["ts_code"]) in observation_signals
+                ]
+            elif request.template_code == "earnings_improvement":
+                observation_signals = self._earnings_observation_signals(
+                    connection,
+                    factor_date,
+                    [str(row["ts_code"]) for row in base_filter_ready],
+                )
+                filter_ready = [
+                    row
+                    for row in base_filter_ready
+                    if str(row["ts_code"]) in observation_signals
+                ]
+            else:
+                filter_ready = base_filter_ready
+            scored = [self._score_row(row, request, normalized_weights) for row in filter_ready]
+            for item in scored:
+                item["observation_signals"] = observation_signals.get(
+                    str(item["ts_code"]), []
+                )
             ranking = self._apply_primary_ranking(connection, factor_date, scored)
             selected = scored[: request.result_limit]
             for rank, item in enumerate(selected, start=1):
@@ -247,6 +313,12 @@ class ScreenerService:
                 selected,
                 inference_run_id=ranking["inference_run_id"],
                 primary_affects_ranking=ranking["mode"] == "lightgbm_primary",
+            )
+            self._attach_market_evidence(
+                connection,
+                factor_date,
+                cast(date | None, watermark["signal_available_date"]),
+                selected,
             )
 
             attribution = self._attribution(
@@ -269,7 +341,10 @@ class ScreenerService:
                 len(tradeability_ready),
                 len(filter_ready),
                 len(selected),
+                request.template_code,
             )
+            market_regime = self._market_regime(connection, factor_date)
+            operational_stage = self._operational_stage(request.template_code)
             connection.execute(
                 """
                 insert into screener_evaluation_run(
@@ -335,7 +410,61 @@ class ScreenerService:
                                             else None
                                         ),
                                         "restriction_reasons": item["restriction_reasons"],
+                                        "observation_signals": item["observation_signals"],
+                                        "template_code": request.template_code,
+                                        "operational_stage": operational_stage,
+                                        "market_regime": market_regime,
                                         "model_scores": item["challenger_scores"],
+                                        "market_evidence": {
+                                            "affects_ranking": False,
+                                            "dragon_tiger_status": item["dragon_tiger_status"],
+                                            "dragon_tiger_days_20": item["dragon_tiger_days_20"],
+                                            "dragon_tiger_latest_date": (
+                                                item["dragon_tiger_latest_date"].isoformat()
+                                                if item["dragon_tiger_latest_date"]
+                                                else None
+                                            ),
+                                            "broker_recommendation_status": item[
+                                                "broker_recommendation_status"
+                                            ],
+                                            "broker_recommendation_month": (
+                                                item["broker_recommendation_month"].isoformat()
+                                                if item["broker_recommendation_month"]
+                                                else None
+                                            ),
+                                            "broker_recommendation_count": item[
+                                                "broker_recommendation_count"
+                                            ],
+                                            "broker_recommendation_brokers": item[
+                                                "broker_recommendation_brokers"
+                                            ],
+                                            "shareholder_count_status": item[
+                                                "shareholder_count_status"
+                                            ],
+                                            "shareholder_count_latest": item[
+                                                "shareholder_count_latest"
+                                            ],
+                                            "shareholder_count_previous": item[
+                                                "shareholder_count_previous"
+                                            ],
+                                            "shareholder_count_change_ratio": item[
+                                                "shareholder_count_change_ratio"
+                                            ].to_eng_string()
+                                            if item["shareholder_count_change_ratio"] is not None
+                                            else None,
+                                            "shareholder_count_announcement_date": (
+                                                item[
+                                                    "shareholder_count_announcement_date"
+                                                ].isoformat()
+                                                if item["shareholder_count_announcement_date"]
+                                                else None
+                                            ),
+                                            "shareholder_count_report_period": (
+                                                item["shareholder_count_report_period"].isoformat()
+                                                if item["shareholder_count_report_period"]
+                                                else None
+                                            ),
+                                        },
                                         "ranking_model": ranking["ranking_model"],
                                         "ranking_policy_version": RANKING_POLICY_VERSION,
                                     }
@@ -369,6 +498,17 @@ class ScreenerService:
             "ranking_mode": ranking["mode"],
             "primary_model_coverage": ranking["coverage_ratio"],
             "ranking_fallback_reason": ranking["fallback_reason"],
+            "template_code": request.template_code,
+            "operational_stage": operational_stage,
+            "market_regime": market_regime,
+            "live_observation_policy": {
+                "profitability_required_for_manual_release": False,
+                "minimum_wait_trade_days": 0,
+                "monitoring_mode": "continuous_real_fill_observation",
+                "stage_checkpoints_trade_days": [1, 3, 5, 10],
+                "day_20_role": "research_comparison_only",
+                "automatic_order_allowed": False,
+            },
             "funnel": funnel,
             "items": selected,
             "venn_factors": venn_factors,
@@ -473,9 +613,7 @@ class ScreenerService:
             "gross_margin": row.get("gross_margin"),
             "net_margin": row.get("net_margin"),
             "operating_cash_flow": row.get("operating_cash_flow"),
-            "operating_cash_flow_to_net_profit": row.get(
-                "operating_cash_flow_to_net_profit"
-            ),
+            "operating_cash_flow_to_net_profit": row.get("operating_cash_flow_to_net_profit"),
             "debt_to_assets": row.get("debt_to_assets"),
             "current_ratio": row.get("current_ratio"),
             "eps": row.get("eps"),
@@ -486,9 +624,7 @@ class ScreenerService:
         }
 
     @staticmethod
-    def _financial_status(
-        row: dict[str, Any], as_of_date: date
-    ) -> str:
+    def _financial_status(row: dict[str, Any], as_of_date: date) -> str:
         report_period = row.get("report_period")
         if report_period is None:
             return "unavailable"
@@ -499,9 +635,7 @@ class ScreenerService:
             row.get("net_profit_parent"),
             row.get("operating_cash_flow"),
         )
-        if row.get("quality_status") == "partial" or any(
-            value is None for value in required
-        ):
+        if row.get("quality_status") == "partial" or any(value is None for value in required):
             return "partial"
         return "verified"
 
@@ -533,11 +667,7 @@ class ScreenerService:
             keyword in industry for keyword in ("银行", "证券", "保险", "多元金融")
         )
         debt_to_assets = row.get("debt_to_assets")
-        if (
-            not financial_industry
-            and debt_to_assets is not None
-            and debt_to_assets > Decimal("80")
-        ):
+        if not financial_industry and debt_to_assets is not None and debt_to_assets > Decimal("80"):
             flags.append("非金融企业资产负债率高于80%")
         if status == "stale":
             flags.append("最新可用财报距研究截止日超过200天")
@@ -626,6 +756,226 @@ class ScreenerService:
             and row["amount"] < filters.minimum_amount_yi * Decimal("100000000")
         )
 
+    @staticmethod
+    def _operational_stage(template_code: str | None) -> str:
+        if template_code in {
+            "growth_breakout",
+            "small_low_vol",
+            "low_vol_dividend_watch",
+            "trend_momentum",
+            "earnings_improvement",
+        }:
+            return "live_observation"
+        return "manual_ready"
+
+    @staticmethod
+    def _earnings_observation_signals(
+        connection: Any,
+        factor_date: date,
+        ts_codes: list[str],
+    ) -> dict[str, list[str]]:
+        """Narrow the pool with current PIT evidence; never alter model scores."""
+        readiness = connection.execute(
+            """
+            select run.id, run.signal_available_date,
+                   count(*) filter (
+                       where summary.readiness_status='ready'
+                   )::integer as ready_factor_count
+            from fundamental_factor_current_run run
+            join fundamental_factor_current_summary summary
+              on summary.run_id=run.id
+            where run.status='succeeded' and run.as_of_date=%s
+            group by run.id, run.signal_available_date, run.completed_at
+            order by run.completed_at desc nulls last
+            limit 1
+            """,
+            (factor_date,),
+        ).fetchone()
+        if readiness is None or int(readiness["ready_factor_count"] or 0) < 2:
+            raise ScreenerError("盈利改善当前截面尚未通过PIT、覆盖率与血缘核验")
+        if not ts_codes:
+            return {}
+        rows = connection.execute(
+            """
+            select composite.ts_code, composite.universe_rank,
+                   composite.standardized_value as composite_score,
+                   profit.standardized_value as profit_score,
+                   composite.report_period, composite.report_known_at,
+                   composite.signal_available_date
+            from fundamental_factor_current_snapshot composite
+            left join fundamental_factor_current_snapshot profit
+              on profit.run_id=composite.run_id
+             and profit.ts_code=composite.ts_code
+             and profit.factor_code='profit_growth_acceleration_pit'
+            where composite.run_id=%s
+              and composite.factor_code='earnings_improvement_composite_pit'
+              and composite.observation_selected=true
+              and composite.ts_code=any(%s)
+            order by composite.universe_rank, composite.ts_code
+            """,
+            (readiness["id"], ts_codes),
+        ).fetchall()
+        signals: dict[str, list[str]] = {}
+        for row in rows:
+            evidence = [
+                f"盈利改善复合候选第{int(row['universe_rank'])}名",
+                f"复合标准分{float(row['composite_score']):+.3f}",
+                f"财报期{row['report_period'].isoformat()}·公告可用{row['report_known_at'].isoformat()}",
+            ]
+            if row["profit_score"] is not None:
+                evidence.append(f"利润加速度标准分{float(row['profit_score']):+.3f}")
+            signals[str(row["ts_code"])] = evidence
+        return signals
+
+    @staticmethod
+    def _growth_observation_signals(
+        connection: Any,
+        factor_date: date,
+        ts_codes: list[str],
+    ) -> dict[str, list[str]]:
+        """Evaluate frozen, point-in-time growth patterns without future labels."""
+        if not ts_codes:
+            return {}
+        rows = connection.execute(
+            """
+            with base as materialized (
+                select snapshot.ts_code, snapshot.trade_date,
+                       snapshot.hfq_close::double precision as hfq_close,
+                       snapshot.return_1d::double precision as return_1d,
+                       metric.volume_ratio::double precision as relative_volume
+                from daily_factor_snapshot snapshot
+                join daily_basic_metric metric
+                  on metric.ts_code=snapshot.ts_code
+                 and metric.trade_date=snapshot.trade_date
+                where snapshot.trade_date between %s and %s
+                  and snapshot.ts_code=any(%s)
+                  and snapshot.signal_available_date is not null
+                  and snapshot.quality_status='valid'
+                  and snapshot.observed_tradeable=true
+                  and metric.quality_status='valid'
+                  and metric.volume_ratio>0
+            ), rolling as materialized (
+                select base.*,
+                       count(*) over window_60 as observations_60,
+                       avg(hfq_close) over window_20 as ma20,
+                       avg(hfq_close) over window_60 as ma60,
+                       max(hfq_close) over previous_20 as prior_high_20,
+                       lag(hfq_close, 1) over history as previous_close,
+                       lag(hfq_close, 5) over history as close_5_days_ago,
+                       lag(relative_volume, 1) over history as previous_relative_volume
+                from base
+                window
+                    history as (partition by ts_code order by trade_date),
+                    window_20 as (
+                        partition by ts_code order by trade_date
+                        rows between 19 preceding and current row
+                    ),
+                    window_60 as (
+                        partition by ts_code order by trade_date
+                        rows between 59 preceding and current row
+                    ),
+                    previous_20 as (
+                        partition by ts_code order by trade_date
+                        rows between 20 preceding and 1 preceding
+                    )
+            ), features as materialized (
+                select rolling.*,
+                       lag(ma20, 1) over (
+                           partition by ts_code order by trade_date
+                       ) as previous_ma20,
+                       hfq_close/nullif(prior_high_20, 0)-1 as breakout_strength
+                from rolling
+            ), signals as (
+                select ts_code, 'volume_confirmed_breakout'::text as signal_code
+                from features
+                where trade_date=%s and observations_60=60
+                  and hfq_close>prior_high_20
+                  and relative_volume>=1.5
+                  and ma20>ma60
+                  and breakout_strength<=0.10
+                union all
+                select ts_code, 'pullback_reacceleration'::text as signal_code
+                from features
+                where trade_date=%s and observations_60=60
+                  and hfq_close>ma20 and ma20>ma60
+                  and previous_close<=previous_ma20
+                  and previous_close<close_5_days_ago
+                  and previous_relative_volume<=0.8
+                  and relative_volume>=1.2
+                  and return_1d>0
+            )
+            select ts_code, array_agg(signal_code order by signal_code) as signal_codes
+            from signals
+            group by ts_code
+            """,
+            (
+                factor_date - timedelta(days=240),
+                factor_date,
+                ts_codes,
+                factor_date,
+                factor_date,
+            ),
+        ).fetchall()
+        return {
+            str(row["ts_code"]): [str(code) for code in row["signal_codes"]]
+            for row in rows
+        }
+
+    @staticmethod
+    def _market_regime(connection: Any, factor_date: date) -> dict[str, Any]:
+        row = connection.execute(
+            """
+            select count(*)::integer as sample_count,
+                   avg(case when return_1d>0 then 1.0 else 0.0 end)
+                       as advancing_share,
+                   percentile_cont(0.5) within group (order by momentum_20)
+                       as median_momentum_20
+            from daily_factor_snapshot
+            where trade_date=%s
+              and quality_status='valid'
+              and observed_tradeable=true
+              and return_1d is not null
+              and momentum_20 is not null
+            """,
+            (factor_date,),
+        ).fetchone() or {}
+        sample_count = int(row.get("sample_count") or 0)
+        breadth = (
+            Decimal(str(row["advancing_share"]))
+            if row.get("advancing_share") is not None
+            else None
+        )
+        momentum = (
+            Decimal(str(row["median_momentum_20"]))
+            if row.get("median_momentum_20") is not None
+            else None
+        )
+        if sample_count == 0 or breadth is None or momentum is None:
+            return {
+                "status": "unavailable",
+                "trade_date": factor_date.isoformat(),
+                "affects_ranking": False,
+            }
+        if breadth >= Decimal("0.5") and momentum > 0:
+            code, label = "broad_risk_on", "广谱顺风"
+        elif breadth < Decimal("0.5") and momentum > 0:
+            code, label = "trend_pullback", "趋势内回撤"
+        elif breadth >= Decimal("0.5") and momentum <= 0:
+            code, label = "breadth_rebound", "弱势反弹"
+        else:
+            code, label = "risk_off", "风险收缩"
+        return {
+            "status": "ready",
+            "trade_date": factor_date.isoformat(),
+            "regime_code": code,
+            "regime_label": label,
+            "sample_count": sample_count,
+            "advancing_share": breadth.to_eng_string(),
+            "median_momentum_20": momentum.to_eng_string(),
+            "affects_ranking": False,
+            "boundary": "市场状态只作实战观察标签，不作为收益保证或自动交易门禁。",
+        }
+
     def _score_row(
         self,
         row: dict[str, Any],
@@ -639,10 +989,7 @@ class ScreenerService:
             item.factor_code: 1.0 if item.orientation == "high" else -1.0
             for item in request.factors
         }
-        contributions = {
-            code: values[code] * weights[code] * orientations[code]
-            for code in values
-        }
+        contributions = {code: values[code] * weights[code] * orientations[code] for code in values}
         auxiliary_factor_score = sum(contributions.values())
         return {
             "rank": 0,
@@ -687,13 +1034,24 @@ class ScreenerService:
             }
         inference = connection.execute(
             """
-            select id
-            from model_research_inference_run
-            where status='succeeded' and factor_trade_date=%s
-            order by completed_at desc nulls last, requested_at desc
+            select inference.id
+            from production_release_pointer release
+            join research_asset asset
+              on asset.id=release.target_asset_id
+             and asset.lifecycle_status='released'
+             and asset.production_impact=true
+            join model_research_inference_run inference
+              on inference.status='succeeded'
+             and inference.factor_trade_date=%s
+            where release.release_slot='primary_selection_model'
+              and asset.asset_key='model-track:' || %s
+              and release.automatic_promotion=false
+              and release.automatic_execution_allowed=false
+            order by inference.completed_at desc nulls last,
+                     inference.requested_at desc
             limit 1
             """,
-            (factor_date,),
+            (factor_date, PRIMARY_RANKING_MODEL),
         ).fetchone()
         if inference is None:
             items.sort(key=lambda item: (-item["composite_score"], item["ts_code"]))
@@ -716,10 +1074,7 @@ class ScreenerService:
                 [item["ts_code"] for item in items],
             ),
         ).fetchall()
-        scores = {
-            str(row["ts_code"]): float(row["universe_percentile"])
-            for row in rows
-        }
+        scores = {str(row["ts_code"]): float(row["universe_percentile"]) for row in rows}
         coverage = Decimal(len(scores)) / Decimal(len(items))
         if len(scores) != len(items):
             items.sort(key=lambda item: (-item["composite_score"], item["ts_code"]))
@@ -802,10 +1157,7 @@ class ScreenerService:
             algorithms = by_security.get(str(item["ts_code"]), {})
             if not algorithms:
                 continue
-            percentiles = [
-                float(value["universe_percentile"])
-                for value in algorithms.values()
-            ]
+            percentiles = [float(value["universe_percentile"]) for value in algorithms.values()]
             if len(percentiles) < 2:
                 consensus = "single_model"
             elif all(value >= 80 for value in percentiles):
@@ -822,6 +1174,7 @@ class ScreenerService:
                 "factor_trade_date": inference["factor_trade_date"].isoformat(),
                 "signal_available_date": inference["signal_available_date"].isoformat(),
                 "consensus": consensus,
+                "multi_horizon": ScreenerService._multi_horizon_evidence(algorithms),
                 "algorithms": algorithms,
                 "research_only": True,
                 "primary_model": PRIMARY_RANKING_MODEL,
@@ -830,19 +1183,281 @@ class ScreenerService:
             }
 
     @staticmethod
+    def _multi_horizon_evidence(algorithms: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        codes = {
+            "5d": "lightgbm_lambdarank_5d",
+            "20d": "lightgbm_lambdarank",
+            "60d": "lightgbm_lambdarank_60d",
+        }
+        percentiles = {
+            horizon: float(algorithms[code]["universe_percentile"])
+            for horizon, code in codes.items()
+            if code in algorithms
+        }
+        missing = [horizon for horizon in codes if horizon not in percentiles]
+        if missing:
+            return {
+                "code": "incomplete",
+                "label": "周期证据不完整",
+                "explanation": f"缺少{'/'.join(missing)}冻结模型分位，保持20日主排序。",
+                "percentiles": percentiles,
+                "missing_horizons": missing,
+                "affects_ranking": False,
+            }
+        short = percentiles["5d"]
+        medium = percentiles["20d"]
+        long = percentiles["60d"]
+        if min(short, medium, long) >= 80:
+            code, label = "multi_horizon_consistent", "多周期一致偏强"
+            explanation = "5日、20日、60日冻结模型均位于全市场前20%，方向一致。"
+        elif medium >= 80 and long >= 80 and short < 60:
+            code, label = "medium_long_strong_wait_short", "中长偏强·短期等待"
+            explanation = "20日与60日证据偏强，5日尚未同步，避免把等待确认写成买点。"
+        elif short >= 80 and (medium < 60 or long < 60):
+            code, label = "short_term_spike", "短线异动·中长未确认"
+            explanation = "5日分位突出，但20日或60日未确认，按短线异动观察。"
+        elif max(percentiles.values()) - min(percentiles.values()) >= 35:
+            code, label = "horizon_divergence", "周期明显分歧"
+            explanation = "三周期分位差超过35个百分点，暂不合并为单一方向。"
+        elif max(short, medium, long) <= 20:
+            code, label = "multi_horizon_weak", "多周期一致偏弱"
+            explanation = "5日、20日、60日冻结模型均位于全市场后20%。"
+        else:
+            code, label = "neutral", "多周期中性"
+            explanation = "三周期尚未形成显著同向或冲突，仅保留结构化证据。"
+        return {
+            "code": code,
+            "label": label,
+            "explanation": explanation,
+            "percentiles": percentiles,
+            "missing_horizons": [],
+            "affects_ranking": False,
+        }
+
+    @staticmethod
+    def _attach_market_evidence(
+        connection: Any,
+        factor_date: date,
+        signal_available_date: date | None,
+        items: list[dict[str, Any]],
+    ) -> None:
+        """Attach point-in-time event evidence without changing order or membership."""
+        if not items:
+            return
+        available_on = signal_available_date or factor_date
+        recommendation_month = available_on.replace(day=1)
+        rows = connection.execute(
+            """
+            with window_dates as (
+                select cal_date
+                from trade_calendar
+                where exchange='SSE'
+                  and is_open=true
+                  and cal_date<=%s
+                order by cal_date desc
+                limit 20
+            ),
+            window_state as (
+                select count(*)::integer as expected_days
+                from window_dates
+            ),
+            dragon_coverage as (
+                select count(distinct event.trade_date)::integer as covered_days
+                from security_dragon_tiger_daily event
+                where event.quality_status='valid'
+                  and event.trade_date=any(select cal_date from window_dates)
+                  and event.observed_at::date<=%s
+            ),
+            dragon_hits as (
+                select event.ts_code,
+                       count(distinct event.trade_date)::integer as listed_days,
+                       max(event.trade_date) as latest_date
+                from security_dragon_tiger_daily event
+                where event.quality_status='valid'
+                  and event.trade_date=any(select cal_date from window_dates)
+                  and event.observed_at::date<=%s
+                  and event.ts_code=any(%s)
+                group by event.ts_code
+            ),
+            broker_state as (
+                select (count(*)>0) as covered
+                from broker_monthly_recommendation recommendation
+                where recommendation.quality_status='valid'
+                  and recommendation.recommendation_month=%s
+                  and recommendation.first_observed_on<=%s
+            ),
+            broker_hits as (
+                select recommendation.ts_code,
+                       count(distinct recommendation.broker)::integer as broker_count,
+                       array_agg(distinct recommendation.broker order by recommendation.broker)
+                           as brokers
+                from broker_monthly_recommendation recommendation
+                where recommendation.quality_status='valid'
+                  and recommendation.recommendation_month=%s
+                  and recommendation.first_observed_on<=%s
+                  and recommendation.ts_code=any(%s)
+                group by recommendation.ts_code
+            ),
+            shareholder_ranked as (
+                select number.ts_code,
+                       number.announcement_date,
+                       number.report_period,
+                       number.holder_count,
+                       row_number() over (
+                           partition by number.ts_code
+                           order by number.announcement_date desc,
+                                    number.report_period desc
+                       ) as sequence
+                from security_shareholder_number number
+                where number.quality_status='valid'
+                  and number.announcement_date<=%s
+                  and number.ts_code=any(%s)
+            ),
+            shareholder_evidence as (
+                select latest.ts_code,
+                       latest.announcement_date,
+                       latest.report_period,
+                       latest.holder_count as latest_count,
+                       previous.holder_count as previous_count,
+                       case
+                           when previous.holder_count>0 then
+                               latest.holder_count::numeric
+                               / previous.holder_count::numeric - 1
+                           else null
+                       end as change_ratio
+                from shareholder_ranked latest
+                left join shareholder_ranked previous
+                  on previous.ts_code=latest.ts_code
+                 and previous.sequence=2
+                where latest.sequence=1
+            )
+            select candidate.ts_code,
+                   case
+                       when coalesce(dragon.listed_days, 0)>0 then 'listed'
+                       when window_summary.expected_days=20
+                        and coverage.covered_days=window_summary.expected_days then 'not_listed'
+                       else 'uncovered'
+                   end as dragon_tiger_status,
+                   case
+                       when coalesce(dragon.listed_days, 0)>0 then dragon.listed_days
+                       when window_summary.expected_days=20
+                        and coverage.covered_days=window_summary.expected_days then 0
+                       else null
+                   end as dragon_tiger_days_20,
+                   dragon.latest_date as dragon_tiger_latest_date,
+                   case
+                       when coalesce(broker.broker_count, 0)>0 then 'recommended'
+                       when broker_coverage.covered then 'not_recommended'
+                       else 'uncovered'
+                   end as broker_recommendation_status,
+                   %s::date as broker_recommendation_month,
+                   case
+                       when coalesce(broker.broker_count, 0)>0 then broker.broker_count
+                       when broker_coverage.covered then 0
+                       else null
+                   end as broker_recommendation_count,
+                   coalesce(broker.brokers, array[]::text[]) as brokers,
+                   case
+                       when shareholder.latest_count is null then 'uncovered'
+                       when shareholder.previous_count is null then 'insufficient'
+                       else 'available'
+                   end as shareholder_count_status,
+                   shareholder.latest_count as shareholder_count_latest,
+                   shareholder.previous_count as shareholder_count_previous,
+                   shareholder.change_ratio as shareholder_count_change_ratio,
+                   shareholder.announcement_date
+                       as shareholder_count_announcement_date,
+                   shareholder.report_period as shareholder_count_report_period
+            from unnest(%s::text[]) as candidate(ts_code)
+            cross join window_state window_summary
+            cross join dragon_coverage coverage
+            cross join broker_state broker_coverage
+            left join dragon_hits dragon on dragon.ts_code=candidate.ts_code
+            left join broker_hits broker on broker.ts_code=candidate.ts_code
+            left join shareholder_evidence shareholder
+              on shareholder.ts_code=candidate.ts_code
+            """,
+            (
+                factor_date,
+                available_on,
+                available_on,
+                [item["ts_code"] for item in items],
+                recommendation_month,
+                available_on,
+                recommendation_month,
+                available_on,
+                [item["ts_code"] for item in items],
+                available_on,
+                [item["ts_code"] for item in items],
+                recommendation_month,
+                [item["ts_code"] for item in items],
+            ),
+        ).fetchall()
+        by_security = {str(row["ts_code"]): row for row in rows}
+        for item in items:
+            evidence = by_security.get(str(item["ts_code"]))
+            if evidence is None:
+                item.update(
+                    {
+                        "dragon_tiger_status": "uncovered",
+                        "dragon_tiger_days_20": None,
+                        "dragon_tiger_latest_date": None,
+                        "broker_recommendation_status": "uncovered",
+                        "broker_recommendation_month": recommendation_month,
+                        "broker_recommendation_count": None,
+                        "broker_recommendation_brokers": [],
+                        "shareholder_count_status": "uncovered",
+                        "shareholder_count_latest": None,
+                        "shareholder_count_previous": None,
+                        "shareholder_count_change_ratio": None,
+                        "shareholder_count_announcement_date": None,
+                        "shareholder_count_report_period": None,
+                    }
+                )
+                continue
+            item.update(
+                {
+                    "dragon_tiger_status": evidence["dragon_tiger_status"],
+                    "dragon_tiger_days_20": evidence["dragon_tiger_days_20"],
+                    "dragon_tiger_latest_date": evidence["dragon_tiger_latest_date"],
+                    "broker_recommendation_status": evidence["broker_recommendation_status"],
+                    "broker_recommendation_month": evidence["broker_recommendation_month"],
+                    "broker_recommendation_count": evidence["broker_recommendation_count"],
+                    "broker_recommendation_brokers": list(evidence["brokers"] or []),
+                    "shareholder_count_status": evidence["shareholder_count_status"],
+                    "shareholder_count_latest": evidence["shareholder_count_latest"],
+                    "shareholder_count_previous": evidence["shareholder_count_previous"],
+                    "shareholder_count_change_ratio": evidence["shareholder_count_change_ratio"],
+                    "shareholder_count_announcement_date": evidence[
+                        "shareholder_count_announcement_date"
+                    ],
+                    "shareholder_count_report_period": evidence["shareholder_count_report_period"],
+                }
+            )
+
+    @staticmethod
     def _funnel(
         listed: int,
         factor_ready: int,
         gate_ready: int,
         filter_ready: int,
         selected: int,
+        template_code: str | None = None,
     ) -> list[dict[str, Any]]:
         values = [listed, factor_ready, gate_ready, filter_ready, selected]
+        filter_label = (
+            {
+                "growth_breakout": "冻结量价形态与用户过滤",
+                "earnings_improvement": "盈利改善Top50与用户过滤",
+            }.get(template_code, "风格与估值过滤")
+            if template_code is not None
+            else "风格与估值过滤"
+        )
         labels = [
             ("listed", "历史时点上市范围"),
             ("factor", "因子数据完整"),
             ("tradeability", "研究门禁通过"),
-            ("filters", "风格与估值过滤"),
+            ("filters", filter_label),
             ("selected", "最终候选"),
         ]
         return [
@@ -990,7 +1605,264 @@ class ScreenerService:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _templates() -> list[dict[str, Any]]:
+    def _growth_breakout_evidence(connection: Any) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.factor_code, summary.readiness_status, summary.reasons,
+                   run.id as run_id, run.completed_at, run.research_version
+            from growth_breakout_research_summary summary
+            join growth_breakout_research_run run on run.id=summary.run_id
+            where run.id=(
+                select id from growth_breakout_research_run
+                where status='succeeded'
+                  and research_version like 'jz-growth-breakout-candidates-%'
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.factor_code
+            """
+        ).fetchall()
+        return {str(row["factor_code"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _growth_pattern_evidence(connection: Any) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.pattern_code, summary.readiness_status, summary.reasons,
+                   run.id as run_id, run.completed_at, run.research_version
+            from growth_breakout_pattern_research_summary summary
+            join growth_breakout_research_run run on run.id=summary.run_id
+            where run.id=(
+                select id from growth_breakout_research_run
+                where status='succeeded'
+                  and research_version like 'jz-growth-breakout-patterns-%'
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.pattern_code
+            """
+        ).fetchall()
+        return {str(row["pattern_code"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _growth_condition_evidence(connection: Any) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.condition_code, summary.pattern_code,
+                   summary.readiness_status, summary.reasons,
+                   summary.validation_evidence, summary.test_evidence,
+                   run.id as run_id, run.completed_at, run.research_version
+            from growth_breakout_condition_research_summary summary
+            join growth_breakout_research_run run on run.id=summary.run_id
+            where run.id=(
+                select id from growth_breakout_research_run
+                where status='succeeded'
+                  and research_version like 'jz-growth-breakout-conditioned-%'
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.condition_code, summary.pattern_code
+            """
+        ).fetchall()
+        return {
+            f"{row['condition_code']}:{row['pattern_code']}": dict(row)
+            for row in rows
+        }
+
+    @staticmethod
+    def _growth_industry_balance_evidence(
+        connection: Any,
+    ) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.condition_code, summary.pattern_code,
+                   summary.readiness_status, summary.reasons,
+                   summary.validation_evidence, summary.test_evidence,
+                   run.id as run_id, run.completed_at, run.research_version
+            from growth_breakout_industry_balance_summary summary
+            join growth_breakout_research_run run on run.id=summary.run_id
+            where run.id=(
+                select id from growth_breakout_research_run
+                where status='succeeded'
+                  and research_version like
+                      'jz-growth-breakout-industry-balanced-%'
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.condition_code, summary.pattern_code
+            """
+        ).fetchall()
+        return {
+            f"{row['condition_code']}:{row['pattern_code']}": dict(row)
+            for row in rows
+        }
+
+    @staticmethod
+    def _growth_market_regime_evidence(
+        connection: Any,
+    ) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.regime_code, summary.regime_name,
+                   summary.pattern_code, summary.readiness_status,
+                   summary.reasons, summary.validation_evidence,
+                   summary.test_evidence, run.id as run_id,
+                   run.completed_at, run.research_version
+            from growth_breakout_market_regime_summary summary
+            join growth_breakout_research_run run on run.id=summary.run_id
+            where run.id=(
+                select id from growth_breakout_research_run
+                where status='succeeded'
+                  and research_version like
+                      'jz-growth-breakout-market-regimes-%'
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.regime_code, summary.pattern_code
+            """
+        ).fetchall()
+        return {
+            f"{row['regime_code']}:{row['pattern_code']}": dict(row)
+            for row in rows
+        }
+
+    @staticmethod
+    def _fundamental_evidence(connection: Any) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.factor_code, summary.factor_name,
+                   summary.readiness_status, summary.reasons,
+                   summary.average_coverage,
+                   summary.mean_industry_neutral_rank_ic,
+                   run.id as run_id, run.completed_at, run.research_version
+            from fundamental_factor_research_summary summary
+            join fundamental_factor_research_run run on run.id=summary.run_id
+            where run.id=(
+                select id from fundamental_factor_research_run
+                where status='succeeded'
+                  and research_version like
+                      'jz-fundamental-candidate-v1.2-earnings-improvement%'
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.factor_code
+            """
+        ).fetchall()
+        return {str(row["factor_code"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _industry_history_ready(connection: Any) -> bool:
+        row = connection.execute(
+            """
+            select
+                count(*) filter (
+                    where classification.level='L1'
+                      and classification.is_published=true
+                )::integer as classification_count,
+                (
+                    select count(*)::integer
+                    from security_industry_membership membership
+                    where membership.classification_source='SW2021'
+                ) as membership_count
+            from industry_classification classification
+            where classification.classification_source='SW2021'
+            """
+        ).fetchone()
+        return bool(
+            row
+            and int(row["classification_count"] or 0) >= 31
+            and int(row["membership_count"] or 0) > 0
+        )
+
+    @staticmethod
+    def _fundamental_candidate_evidence(
+        connection: Any,
+    ) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.factor_code, summary.observation_periods,
+                   summary.net_compound_return, summary.maximum_drawdown,
+                   summary.average_turnover,
+                   summary.point_in_time_violation_count,
+                   summary.lineage_gap_count, summary.evidence_status,
+                   summary.reasons, run.id as backtest_run_id,
+                   run.completed_at, run.backtest_version
+            from fundamental_factor_cost_backtest_summary summary
+            join fundamental_factor_cost_backtest_run run
+              on run.id=summary.backtest_run_id
+            where run.id=(
+                select id from fundamental_factor_cost_backtest_run
+                where status='succeeded'
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.factor_code
+            """
+        ).fetchall()
+        return {str(row["factor_code"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _fundamental_current_evidence(
+        connection: Any,
+        as_of_date: date,
+        snapshot_id: str,
+    ) -> dict[str, dict[str, Any]]:
+        rows = connection.execute(
+            """
+            select summary.factor_code, summary.universe_count,
+                   summary.sample_count, summary.coverage_ratio,
+                   summary.selected_count, summary.readiness_status,
+                   summary.point_in_time_violation_count,
+                   summary.lineage_gap_count, summary.reasons,
+                   run.id as current_run_id, run.snapshot_id,
+                   run.as_of_date, run.signal_available_date,
+                   run.completed_at
+            from fundamental_factor_current_summary summary
+            join fundamental_factor_current_run run on run.id=summary.run_id
+            where run.id=(
+                select id from fundamental_factor_current_run
+                where status='succeeded' and as_of_date=%s and snapshot_id=%s
+                order by completed_at desc nulls last, started_at desc
+                limit 1
+            )
+            order by summary.factor_code
+            """,
+            (as_of_date, snapshot_id),
+        ).fetchall()
+        return {str(row["factor_code"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _industry_leader_evidence(
+        connection: Any,
+        as_of_date: date,
+    ) -> dict[str, Any]:
+        row = connection.execute(
+            """
+            select id, observation_version, as_of_date, signal_available_date,
+                   universe_count, scored_count, industry_count, coverage_ratio,
+                   readiness_status, summary, evidence_fingerprint, completed_at
+            from industry_leader_observation_run
+            where status='succeeded' and as_of_date=%s
+            order by completed_at desc nulls last, started_at desc
+            limit 1
+            """,
+            (as_of_date,),
+        ).fetchone()
+        return dict(row) if row else {}
+
+    @staticmethod
+    def _templates(
+        growth_breakout_evidence: dict[str, dict[str, Any]] | None = None,
+        growth_pattern_evidence: dict[str, dict[str, Any]] | None = None,
+        growth_condition_evidence: dict[str, dict[str, Any]] | None = None,
+        growth_industry_balance_evidence: dict[str, dict[str, Any]] | None = None,
+        growth_market_regime_evidence: dict[str, dict[str, Any]] | None = None,
+        fundamental_evidence: dict[str, dict[str, Any]] | None = None,
+        industry_history_ready: bool = False,
+        fundamental_candidate_evidence: dict[str, dict[str, Any]] | None = None,
+        fundamental_current_evidence: dict[str, dict[str, Any]] | None = None,
+        industry_leader_evidence: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         base_filters = {
             "minimum_listing_trade_days": 60,
             "exchanges": ["SH", "SZ"],
@@ -1000,12 +1872,262 @@ class ScreenerService:
             "minimum_dividend_yield_ttm": None,
             "minimum_amount_yi": 0.5,
         }
-        return [
+        growth_breakout_evidence = growth_breakout_evidence or {}
+        growth_pattern_evidence = growth_pattern_evidence or {}
+        growth_condition_evidence = growth_condition_evidence or {}
+        growth_industry_balance_evidence = growth_industry_balance_evidence or {}
+        growth_market_regime_evidence = growth_market_regime_evidence or {}
+        fundamental_evidence = fundamental_evidence or {}
+        fundamental_candidate_evidence = fundamental_candidate_evidence or {}
+        fundamental_current_evidence = fundamental_current_evidence or {}
+        industry_leader_evidence = industry_leader_evidence or {}
+        earnings_factor_codes = {
+            "revenue_growth_acceleration",
+            "profit_growth_acceleration",
+            "earnings_improvement_composite",
+            "cash_conversion_acceleration",
+        }
+        earnings_study_completed = earnings_factor_codes.issubset(
+            fundamental_evidence
+        )
+        earnings_cost_factor_codes = {
+            "profit_growth_acceleration_pit",
+            "earnings_improvement_composite_pit",
+        }
+        earnings_cost_evidence_ready = earnings_cost_factor_codes.issubset(
+            fundamental_candidate_evidence
+        ) and all(
+            fundamental_candidate_evidence[code].get("evidence_status")
+            == "evidence_ready"
+            for code in earnings_cost_factor_codes
+        )
+        earnings_current_evidence_ready = earnings_cost_factor_codes.issubset(
+            fundamental_current_evidence
+        ) and all(
+            fundamental_current_evidence[code].get("readiness_status") == "ready"
+            for code in earnings_cost_factor_codes
+        ) and int(
+            fundamental_current_evidence[
+                "earnings_improvement_composite_pit"
+            ].get("selected_count")
+            or 0
+        ) == EARNINGS_OBSERVATION_TARGET
+        if earnings_cost_evidence_ready and earnings_current_evidence_ready:
+            earnings_description = (
+                "当前统一截止的PIT盈利改善Top50先缩小观察池，LightGBM继续负责池内主排序。"
+            )
+            earnings_gate_summary = (
+                "当前截面、报告血缘与历史成本证据均已就绪；仅开放人工实战观察。"
+            )
+            earnings_boundary = (
+                "人工实战观察：盈利改善候选只作为只读过滤条件，不写入LightGBM特征、"
+                "不改变模型分数或其他模板；历史回测盈利不是收益承诺，系统不生成或提交订单。"
+            )
+            earnings_availability = "research_only"
+            earnings_stage = "live_observation"
+        elif earnings_cost_evidence_ready:
+            earnings_description = (
+                "利润与复合盈利改善已形成PIT标准化候选，并完成独立Top50成本回测。"
+            )
+            earnings_gate_summary = (
+                "标准化与成本证据已完成；等待当前截面的受控计算和只读筛选契约。"
+            )
+            earnings_boundary = (
+                "研究未放行：两项候选的MAD去极值、Z-Score、SW2021行业中性化、"
+                "51期成本回测与血缘核验均已完成；历史回测盈利不作为放行条件。"
+                "当前尚未建立随统一研究截止更新的候选快照，禁止接入LightGBM、"
+                "改变候选排名或生成交易指令。"
+            )
+            earnings_availability = "blocked"
+            earnings_stage = "evidence_accumulated"
+        elif earnings_study_completed:
+            earnings_description = (
+                "连续报告期增长加速度与现金转换改善已完成历史时点隔离研究。"
+            )
+            earnings_gate_summary = (
+                "隔离研究已完成；等待标准化生产因子、智能选股过滤契约和成本回测。"
+            )
+            earnings_boundary = (
+                "研究未放行：盈利改善V1已保存公告日PIT、前序报告血缘、行业中性RankIC"
+                "和分期稳定性，但尚未写入生产因子或LightGBM输入，不改变候选排名。"
+            )
+            earnings_availability = "blocked"
+            earnings_stage = "evidence_accumulated"
+        else:
+            earnings_description = (
+                "围绕营收、归母净利润与经营现金流改善识别基本面拐点。"
+            )
+            earnings_gate_summary = (
+                "连续报告期改善因子和公告日PIT检验尚未形成完整研究证据。"
+            )
+            earnings_boundary = (
+                "研究未放行：财报字段已有权威来源，但连续报告期改善、公告可用日、"
+                "现金流交叉验证和样本外表现尚未形成标准因子证据。"
+            )
+            earnings_availability = "blocked"
+            earnings_stage = "evidence_accumulated"
+        industry_availability = "blocked"
+        industry_stage = "evidence_accumulated"
+        industry_release_plan = "next"
+        if industry_leader_evidence.get("readiness_status") == "research_only":
+            industry_summary = dict(industry_leader_evidence.get("summary") or {})
+            selected_per_industry = int(
+                industry_summary.get("selected_per_industry") or 0
+            )
+            industry_gate_summary = (
+                f"PIT观察池已覆盖{industry_leader_evidence.get('scored_count', 0)}/"
+                f"{industry_leader_evidence.get('universe_count', 0)}只、"
+                f"{industry_leader_evidence.get('industry_count', 0)}个一级行业；"
+                f"每行业保留前{selected_per_industry}名，已接入人工绩效血缘。"
+            )
+            industry_boundary = (
+                "第二顺位人工实操观察已放行：SW2021历史有效成员内，"
+                "规模35%、公告日PIT ROE 35%、20日平均成交额30%进行行业内排序，"
+                f"每行业只保留前{selected_per_industry}名。"
+                "独立观察结果和人工成交绩效按批次留痕；不改变通用候选池或"
+                "20日LightGBM排序，不以收益为正作为人工放行条件，永不自动交易。"
+            )
+            if selected_per_industry == 6:
+                industry_availability = "available"
+                industry_stage = "manual_ready"
+                industry_release_plan = "released"
+        elif industry_history_ready:
+            industry_gate_summary = (
+                "SW2021历史行业契约已完成；行业内龙头复合评分与样本外验证尚未验收。"
+            )
+            industry_boundary = (
+                "研究未放行：历史行业成员及有效期已具备；不得用总市值或媒体概念"
+                "直接冒充龙头，仍需完成行业内规模、盈利、流动性复合排名和集中度约束。"
+            )
+        else:
+            industry_gate_summary = (
+                "历史行业成员契约不可用，行业内龙头评分不得启动。"
+            )
+            industry_boundary = (
+                "研究未放行：需先完成可审计的历史行业成员有效期契约，再研究行业内"
+                "规模、盈利、流动性复合排名和集中度约束。"
+            )
+        bollinger_status = growth_breakout_evidence.get("bollinger_compression", {}).get(
+            "readiness_status"
+        )
+        volume_status = growth_breakout_evidence.get("volume_expansion", {}).get("readiness_status")
+        pattern_study_completed = bool(growth_pattern_evidence) and all(
+            item.get("readiness_status") in {"research_only", "candidate"}
+            for item in growth_pattern_evidence.values()
+        )
+        condition_study_completed = bool(growth_condition_evidence) and all(
+            item.get("readiness_status") in {"research_only", "candidate"}
+            for item in growth_condition_evidence.values()
+        )
+        industry_balance_study_completed = (
+            len(growth_industry_balance_evidence) == 8
+            and all(
+                item.get("readiness_status")
+                in {"not_ready", "research_only", "candidate"}
+                for item in growth_industry_balance_evidence.values()
+            )
+        )
+        market_regime_study_completed = (
+            len(growth_market_regime_evidence) == 8
+            and all(
+                item.get("readiness_status")
+                in {"not_ready", "research_only", "candidate"}
+                for item in growth_market_regime_evidence.values()
+            )
+        )
+        growth_availability = "blocked"
+        growth_factors: list[dict[str, Any]] = []
+        if (
+            bollinger_status == "candidate"
+            and volume_status != "candidate"
+            and pattern_study_completed
+            and condition_study_completed
+            and industry_balance_study_completed
+            and market_regime_study_completed
+        ):
+            growth_availability = "research_only"
+            growth_factors = [
+                {"factor_code": "momentum_20", "weight": 60, "orientation": "high"},
+                {"factor_code": "volatility_20", "weight": 40, "orientation": "low"},
+            ]
+            growth_description = (
+                "冻结量价形态先筛选，LightGBM再排序；市场四象限只作实战观察标签。"
+            )
+            growth_boundary = (
+                "历史研究没有证明稳定盈利，但盈利不是人工实操放行条件。"
+                "当前仅开放人工实战观察：不等待20日、不启用动态市场门禁、"
+                "不改变LightGBM主排序、不生成或提交订单；真实成交绩效持续记录。"
+            )
+        elif (
+            bollinger_status == "candidate"
+            and volume_status != "candidate"
+            and pattern_study_completed
+            and condition_study_completed
+            and industry_balance_study_completed
+        ):
+            growth_description = (
+                "布林带压缩已通过候选研究；事件、条件与行业等权复核均已完成，"
+                "但尚未形成跨验证期和测试期的稳定增益。"
+            )
+            growth_boundary = (
+                "历史财务PIT回补后，训练期财务覆盖门禁已解除。行业内等权、行业间等权"
+                "将单行业权重约束在20%以内，但样本外未同时通过增量超额、月度稳定性、"
+                "胜率与成本后收益门禁；模板继续锁定，且本轮未改变LightGBM生产排序。"
+            )
+        elif (
+            bollinger_status == "candidate"
+            and volume_status != "candidate"
+            and pattern_study_completed
+            and condition_study_completed
+        ):
+            growth_description = (
+                "布林带压缩已通过候选研究；市场、行业与财务条件可改善部分窗口，"
+                "但尚未形成跨验证期和测试期的稳定超额。"
+            )
+            growth_boundary = (
+                "条件化复核已完成：市场顺风、行业相对强势、财务质量保护及三者全确认"
+                "均未同时通过样本外超额、月度稳定性、胜率、成本后收益与行业集中度门禁。"
+                "财务质量条件虽已具备门禁所需覆盖，仍未形成跨窗口稳定增益；"
+                "模板仍锁定，且本轮未改变LightGBM生产排序。"
+            )
+        elif (
+            bollinger_status == "candidate"
+            and volume_status != "candidate"
+            and pattern_study_completed
+        ):
+            growth_description = (
+                "布林带压缩已通过候选研究；放量突破与缩量回调再启动均未形成稳定超额。"
+            )
+            growth_boundary = (
+                "研究结论：布林带压缩通过候选门禁；简单量比、放量突破确认和缩量回调后再启动"
+                "在样本外市场超额、月度稳定性或胜率上未通过。利润增长历史方向仍较弱，"
+                "模板继续锁定，且所有事件研究均未改变LightGBM生产排序。"
+            )
+        elif bollinger_status == "candidate" and volume_status != "candidate":
+            growth_description = "布林带压缩已通过隔离候选研究；成交量放大仍未通过，模板继续锁定。"
+            growth_boundary = (
+                "研究结论：布林带压缩通过覆盖、样本外RankIC、行业中性、成本后收益与共线性门禁；"
+                "成交量放大在验证与测试窗口的RankIC、行业中性及分层单调性未通过。"
+                "利润增长历史方向仍较弱，禁止运行本模板，且本轮未改变LightGBM生产排序。"
+            )
+        else:
+            growth_description = "原始利润、日线与量比已有覆盖，等待成长与突破候选因子完成验收。"
+            growth_boundary = (
+                "研究未放行：利润增长历史方向较弱且分期不稳定；"
+                "布林压缩与成交量放大尚未进入标准化因子、IC与成本后回测，禁止运行。"
+            )
+
+        templates: list[dict[str, Any]] = [
             {
                 "template_code": "reversal_low_vol",
                 "name": "反转低波研究",
                 "description": "5日反转与低波动的双因子候选排序。",
+                "style": "balanced",
+                "holding_period": "5—20日",
+                "core_evidence": ["5日反转", "20日低波"],
+                "gate_summary": "趋势风险、可交易性与单票集中度须人工复核。",
                 "availability": "available",
+                "operational_stage": "manual_ready",
                 "factors": [
                     {"factor_code": "reversal_5", "weight": 60, "orientation": "high"},
                     {"factor_code": "volatility_20", "weight": 40, "orientation": "low"},
@@ -1017,7 +2139,12 @@ class ScreenerService:
                 "template_code": "small_low_vol",
                 "name": "小盘低波观察",
                 "description": "小市值风格与低波动暴露的研究组合。",
+                "style": "offensive",
+                "holding_period": "10—30日",
+                "core_evidence": ["小市值", "20日低波"],
+                "gate_summary": "最低成交额、涨跌停和行业集中度不得放宽。",
                 "availability": "research_only",
+                "operational_stage": "live_observation",
                 "factors": [
                     {"factor_code": "size_log_mv", "weight": 50, "orientation": "low"},
                     {"factor_code": "volatility_20", "weight": 50, "orientation": "low"},
@@ -1029,7 +2156,12 @@ class ScreenerService:
                 "template_code": "low_vol_dividend_watch",
                 "name": "低波红利观察",
                 "description": "低波动评分叠加真实TTM股息率硬过滤。",
+                "style": "defensive",
+                "holding_period": "60—250日",
+                "core_evidence": ["20日低波", "股息率TTM"],
+                "gate_summary": "经营现金流和分红连续性尚未进入标准因子。",
                 "availability": "research_only",
+                "operational_stage": "live_observation",
                 "factors": [{"factor_code": "volatility_20", "weight": 100, "orientation": "low"}],
                 "filters": {**base_filters, "minimum_dividend_yield_ttm": 2},
                 "boundary": "股息率尚未纳入标准化因子与IC检验，只作为过滤条件。",
@@ -1037,10 +2169,104 @@ class ScreenerService:
             {
                 "template_code": "growth_breakout",
                 "name": "成长突破策略",
-                "description": "净利润增长、布林带压缩与成交量放大。",
+                "description": growth_description,
+                "style": "offensive",
+                "holding_period": "20—60日",
+                "core_evidence": ["冻结量价形态", "20日动量", "LightGBM"],
+                "gate_summary": "形态只缩小观察池，市场状态不自动改变排名。",
+                "availability": growth_availability,
+                "operational_stage": "live_observation",
+                "factors": growth_factors,
+                "filters": base_filters,
+                "boundary": growth_boundary,
+            },
+            {
+                "template_code": "quality_value",
+                "name": "质量价值策略",
+                "description": "以财务质量和行业估值为核心的中长期研究框架。",
+                "style": "core",
+                "holding_period": "60—250日",
+                "core_evidence": ["财务质量", "行业估值", "现金流"],
+                "gate_summary": "ROE、经营现金流与行业估值尚未完成标准化和IC验收。",
                 "availability": "blocked",
+                "operational_stage": "evidence_accumulated",
+                "factors": [],
+                "filters": {**base_filters, "maximum_pe_ttm": 35},
+                "boundary": (
+                    "研究未放行：权威财务数据可读取，但ROE稳定性、现金流质量和行业内估值"
+                    "尚未形成同一历史时点的标准化因子、样本外检验与成本后回测。"
+                ),
+            },
+            {
+                "template_code": "trend_momentum",
+                "name": "趋势动量策略",
+                "description": "20日动量与低波约束组合，LightGBM负责池内主排序。",
+                "style": "offensive",
+                "holding_period": "10—60日",
+                "core_evidence": ["20日动量", "20日低波", "LightGBM"],
+                "gate_summary": "仅作人工实战观察，不启用动态市场门禁或自动交易。",
+                "availability": "research_only",
+                "operational_stage": "live_observation",
+                "factors": [
+                    {"factor_code": "momentum_20", "weight": 70, "orientation": "high"},
+                    {"factor_code": "volatility_20", "weight": 30, "orientation": "low"},
+                ],
+                "filters": base_filters,
+                "boundary": (
+                    "20日动量已有横截面数据与预处理口径，但历史方向存在阶段性；"
+                    "当前只允许人工实战观察，LightGBM继续主排序，不生成或提交订单。"
+                ),
+            },
+            {
+                "template_code": "industry_leader",
+                "name": "行业龙头策略",
+                "description": "在行业内部比较规模、质量与流动性的核心持仓框架。",
+                "style": "core",
+                "holding_period": "60—250日",
+                "core_evidence": ["行业内排序", "规模质量", "流动性"],
+                "gate_summary": industry_gate_summary,
+                "availability": industry_availability,
+                "operational_stage": industry_stage,
+                "factors": [],
+                "filters": {**base_filters, "minimum_amount_yi": 1},
+                "boundary": industry_boundary,
+            },
+            {
+                "template_code": "earnings_improvement",
+                "name": "盈利改善策略",
+                "description": earnings_description,
+                "style": "balanced",
+                "holding_period": "20—120日",
+                "core_evidence": ["利润改善", "营收改善", "现金流"],
+                "gate_summary": earnings_gate_summary,
+                "availability": earnings_availability,
+                "operational_stage": earnings_stage,
                 "factors": [],
                 "filters": base_filters,
-                "boundary": "净利润增长和标准化突破因子数据契约尚未验收，禁止运行。",
+                "boundary": earnings_boundary,
             },
         ]
+        release_plan: dict[str, tuple[int, str]] = {
+            "reversal_low_vol": (1, "released"),
+            "industry_leader": (2, industry_release_plan),
+            "small_low_vol": (10, "queued"),
+            "low_vol_dividend_watch": (20, "queued"),
+            "growth_breakout": (30, "queued"),
+            "trend_momentum": (40, "queued"),
+            "earnings_improvement": (50, "queued"),
+            "quality_value": (99, "final"),
+        }
+        governed_templates: list[dict[str, Any]] = []
+        for template in templates:
+            sequence, plan = release_plan[str(template["template_code"])]
+            governed_templates.append(
+                {
+                    **template,
+                    "release_sequence": sequence,
+                    "release_plan": plan,
+                }
+            )
+        return sorted(
+            governed_templates,
+            key=lambda item: (int(item["release_sequence"]), str(item["template_code"])),
+        )

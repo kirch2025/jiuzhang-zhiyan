@@ -174,6 +174,10 @@ def build_factor_diagnostics(
         "horizon_days": horizon_days,
         "as_of": as_of,
         "calculation_version": "factor-diagnostics-v1.0",
+        "diagnostic_mode": "daily_factor",
+        "observation_unit": "trading_day",
+        "supported_horizons": [5, 10, 20],
+        "candidate_evidence": None,
         "factor_trade_date_start": (ordered_rows[0]["trade_date"] if ordered_rows else None),
         "factor_trade_date_end": (ordered_rows[-1]["trade_date"] if ordered_rows else None),
         "evaluation_available_date_end": (
@@ -192,5 +196,95 @@ def build_factor_diagnostics(
         "evidence_boundary": (
             "仅使用结果可用日不晚于as_of的历史未来收益标签；分组收益存在重叠持有期，"
             "不得直接复合为组合净值，也不代表未来表现。"
+        ),
+    }
+
+
+def build_candidate_factor_diagnostics(
+    *,
+    factor_code: str,
+    factor_name: str,
+    prior_direction: str,
+    as_of: date,
+    evidence: Mapping[str, Any],
+) -> dict[str, Any]:
+    observation_periods = int(
+        evidence.get("available_periods")
+        or evidence.get("observation_periods")
+        or 0
+    )
+    evidence_status = str(evidence.get("evidence_status") or "not_ready")
+    reasons = [str(reason) for reason in (evidence.get("reasons") or [])]
+    return {
+        "factor_code": factor_code,
+        "factor_name": factor_name,
+        "prior_direction": prior_direction,
+        "horizon_days": 20,
+        "as_of": as_of,
+        "calculation_version": "pit-candidate-diagnostics-v1.0",
+        "diagnostic_mode": "pit_candidate",
+        "observation_unit": "month_end",
+        "supported_horizons": [20],
+        "factor_trade_date_start": evidence.get("factor_trade_date_start"),
+        "factor_trade_date_end": evidence.get("factor_trade_date_end"),
+        "evaluation_available_date_end": evidence.get(
+            "evaluation_available_date_end"
+        ),
+        "observation_count": observation_periods,
+        "quintiles": [],
+        "monotonicity_correlation": None,
+        "monotonicity_state": "unavailable",
+        "yearly": [],
+        "quarterly": [],
+        "ic_distribution": [],
+        "candidate_evidence": {
+            "research_frequency": "monthly",
+            "lifecycle_status": str(
+                evidence.get("lifecycle_status") or "standardized_candidate"
+            ),
+            "candidate_version": str(evidence.get("candidate_version") or ""),
+            "preprocessing_version": str(
+                evidence.get("preprocessing_contract") or ""
+            ),
+            "backtest_version": (
+                str(evidence["backtest_version"])
+                if evidence.get("backtest_version") is not None
+                else None
+            ),
+            "standardized_snapshot_count": int(
+                evidence.get("standardized_snapshot_count") or 0
+            ),
+            "observation_periods": observation_periods,
+            "gross_compound_return": _decimal(
+                evidence.get("gross_compound_return")
+            ),
+            "net_compound_return": _decimal(evidence.get("net_compound_return")),
+            "maximum_drawdown": _decimal(evidence.get("maximum_drawdown")),
+            "average_turnover": _decimal(evidence.get("average_turnover")),
+            "total_transaction_cost_cny": _decimal(
+                evidence.get("total_transaction_cost_cny")
+            ),
+            "positive_net_period_ratio": _decimal(
+                evidence.get("positive_net_period_ratio")
+            ),
+            "point_in_time_violation_count": int(
+                evidence.get("point_in_time_violation_count") or 0
+            ),
+            "lineage_gap_count": int(evidence.get("lineage_gap_count") or 0),
+            "evidence_status": evidence_status,
+            "reasons": reasons,
+            "production_weight": _decimal(evidence.get("production_weight"))
+            or Decimal(0),
+            "production_ranking_enabled": bool(
+                evidence.get("production_ranking_enabled")
+            ),
+            "automatic_execution_allowed": bool(
+                evidence.get("automatic_execution_allowed")
+            ),
+        },
+        "evidence_boundary": (
+            "PIT候选仅展示月末横截面Top50独立成本回测证据；当前尚未生成"
+            "通用日频RankIC、五分组单调性或IC分布，不得以空图替代，也不改变"
+            "LightGBM、智能选股排名或自动交易边界。"
         ),
     }

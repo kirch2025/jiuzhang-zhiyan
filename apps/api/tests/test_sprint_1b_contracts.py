@@ -366,6 +366,9 @@ def test_dev_service_manager_detaches_and_reclaims_processes() -> None:
     assert "health check timed out" in manager
     assert "terminate_managed(service, metadata)" in manager
     assert "JIUZHANG_TUSHARE_ENDPOINT" in manager
+    assert "report_worker_external_http_readiness" not in manager
+    assert '"--sources-only"' not in manager
+    assert "no managed service was started" not in manager
     assert "env=os.environ | (environment or {})" in manager
     assert "managed_process_wrapper.py" in manager
     assert "web_watchdog.py" in manager
@@ -616,6 +619,12 @@ def test_broker_execution_is_frozen_account_level_and_auditable() -> None:
     assert "'model_parameter_change', false" in service
     assert "'lightgbm_upgrade', false" in service
     assert "'broker_statement_claim_forbidden', true" in service
+    assert "'simulation_only', true" in service
+    assert "'automatic_signal_generation', true" in service
+    assert "'automatic_simulated_execution', true" in service
+    assert "'automatic_performance_attribution', true" in service
+    assert "'broker_adapter_enabled', false" in service
+    assert "'broker_order_submission_enabled', false" in service
     assert "STAMP_CHANGE_DATE = date(2023, 8, 28)" in service
     assert "set statement_timeout = '60s'" in service
     assert "Decimal" in service

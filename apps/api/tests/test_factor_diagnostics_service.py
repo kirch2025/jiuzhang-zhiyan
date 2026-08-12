@@ -1,7 +1,10 @@
 from datetime import date
 from decimal import Decimal
 
-from app.factor_diagnostics_service import build_factor_diagnostics
+from app.factor_diagnostics_service import (
+    build_candidate_factor_diagnostics,
+    build_factor_diagnostics,
+)
 
 
 def _row(
@@ -98,3 +101,48 @@ def test_histogram_includes_edges_and_missing_values() -> None:
     assert sum(item["share"] for item in result["ic_distribution"]) == Decimal("1")
     assert result["ic_distribution"][1]["observation_count"] == 1
     assert result["ic_distribution"][-1]["observation_count"] == 2
+
+
+def test_builds_truthful_pit_candidate_diagnostics() -> None:
+    result = build_candidate_factor_diagnostics(
+        factor_code="profit_growth_acceleration_pit",
+        factor_name="归母净利润同比加速度（PIT候选）",
+        prior_direction="positive",
+        as_of=date(2026, 8, 11),
+        evidence={
+            "lifecycle_status": "cost_evaluated",
+            "candidate_version": "jz-factor-fundamental-v1.0.0-candidate",
+            "preprocessing_contract": "jz-fundamental-mad-zscore-sw2021-v1.0.0",
+            "backtest_version": "jz-fundamental-cost-top50-v1.0.0",
+            "factor_trade_date_start": date(2022, 4, 29),
+            "factor_trade_date_end": date(2026, 6, 30),
+            "evaluation_available_date_end": date(2026, 7, 28),
+            "standardized_snapshot_count": 254_313,
+            "available_periods": 51,
+            "gross_compound_return": "0.1946596298",
+            "net_compound_return": "0.1342218588",
+            "maximum_drawdown": "-0.3676528067",
+            "average_turnover": "0.3454901961",
+            "total_transaction_cost_cny": "52860.0000",
+            "positive_net_period_ratio": "0.5294117647",
+            "point_in_time_violation_count": 0,
+            "lineage_gap_count": 0,
+            "evidence_status": "evidence_ready",
+            "reasons": [],
+            "production_weight": "0",
+            "production_ranking_enabled": False,
+            "automatic_execution_allowed": False,
+        },
+    )
+
+    assert result["diagnostic_mode"] == "pit_candidate"
+    assert result["observation_unit"] == "month_end"
+    assert result["supported_horizons"] == [20]
+    assert result["observation_count"] == 51
+    assert result["quintiles"] == []
+    assert result["yearly"] == []
+    assert result["candidate_evidence"]["standardized_snapshot_count"] == 254_313
+    assert result["candidate_evidence"]["net_compound_return"] == Decimal(
+        "0.1342218588"
+    )
+    assert result["candidate_evidence"]["production_weight"] == Decimal(0)

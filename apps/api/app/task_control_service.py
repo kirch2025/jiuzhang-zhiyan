@@ -1,13 +1,30 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import psycopg
 
 from .runtime_policy import RUNTIME_REFRESH_POLICIES
 
 TASK_CATALOG: tuple[dict[str, str], ...] = (
+    {
+        "code": "workflow.midday-snapshot",
+        "name": "午间轻量快照",
+        "category": "日内工作流",
+        "trigger_modes": "自动 / 手动",
+        "execution_plane": "PostgreSQL持久化父任务",
+        "migration_state": "已统一",
+    },
+    {
+        "code": "workflow.post-close-closeout",
+        "name": "盘后完整收口",
+        "category": "盘后工作流",
+        "trigger_modes": "自动 / 手动",
+        "execution_plane": "PostgreSQL持久化父任务",
+        "migration_state": "已统一",
+    },
     {
         "code": "data.foundation.daily-close",
         "name": "交易日盘后基础同步",
@@ -109,6 +126,12 @@ def _schedule_state(*, enabled: bool, running: bool, error: Any) -> str:
 
 def _run_name(job_type: str, parameters: dict[str, Any]) -> str:
     datasets = {str(item) for item in parameters.get("datasets") or []}
+    if job_type == "daily_workflow":
+        return (
+            "午间轻量快照"
+            if parameters.get("workflow_type") == "midday_snapshot"
+            else "盘后完整收口"
+        )
     if job_type == "foundation_sync":
         return "基础数据同步与研究推进"
     if job_type == "model_research_challenge":
@@ -141,7 +164,7 @@ def _run_name(job_type: str, parameters: dict[str, Any]) -> str:
 def _run_scope(parameters: dict[str, Any]) -> str:
     start = parameters.get("start_date")
     end = parameters.get("end_date")
-    trade_date = parameters.get("daily_trade_date")
+    trade_date = parameters.get("daily_trade_date") or parameters.get("target_trade_date")
     date_scope = str(trade_date or end or start or "未声明日期")
     if start and end and start != end:
         date_scope = f"{start} — {end}"
@@ -155,8 +178,19 @@ def _run_operational_key(
     job_type: str, parameters: dict[str, Any]
 ) -> tuple[str, str, str, str]:
     datasets = ",".join(sorted(str(item) for item in parameters.get("datasets") or []))
-    start = str(parameters.get("start_date") or parameters.get("daily_trade_date") or "")
-    end = str(parameters.get("end_date") or parameters.get("daily_trade_date") or "")
+    workflow_date = parameters.get("target_trade_date")
+    start = str(
+        parameters.get("start_date")
+        or parameters.get("daily_trade_date")
+        or workflow_date
+        or ""
+    )
+    end = str(
+        parameters.get("end_date")
+        or parameters.get("daily_trade_date")
+        or workflow_date
+        or ""
+    )
     return job_type, datasets, start, end
 
 
@@ -211,7 +245,7 @@ def load_task_control_state(
     ).fetchone() or {}
     rows = connection.execute(
         """
-        select job.id, job.job_type, job.status, job.parameters,
+        select job.id, job.job_type, job.status, job.parameters, job.result,
                job.error_message, job.requested_at, job.started_at,
                job.completed_at,
                extract(epoch from (
@@ -291,6 +325,13 @@ def load_task_control_state(
              where is_open
                and cal_date < (clock_timestamp() at time zone 'Asia/Shanghai')::date)
                 as previous_open_date,
+            exists(select 1 from trade_calendar
+                   where cal_date=(clock_timestamp() at time zone 'Asia/Shanghai')::date
+                     and is_open) as today_is_open,
+            (select max(cal_date) from trade_calendar
+             where is_open
+               and cal_date <= (clock_timestamp() at time zone 'Asia/Shanghai')::date)
+                as latest_open_date,
             (select max(trade_date) from security_moneyflow_daily) as moneyflow_date,
             (select max(trade_date) from market_industry_moneyflow_daily)
                 as industry_moneyflow_date,
@@ -324,6 +365,17 @@ def load_task_control_state(
             ) as linkage_running
         """
     ).fetchone() or {}
+    workflow_rows = connection.execute(
+        """
+        select distinct on (parameters->>'workflow_type')
+               id, status, parameters, result, error_message,
+               requested_at, started_at, completed_at
+        from sync_job
+        where job_type='daily_workflow'
+          and requested_at >= clock_timestamp() - interval '14 days'
+        order by parameters->>'workflow_type', requested_at desc, id desc
+        """
+    ).fetchall()
     latest_by_scope: dict[tuple[str, str, str, str], tuple[str, int]] = {}
     for row in rows:
         parameters = dict(row.get("parameters") or {})
@@ -348,6 +400,11 @@ def load_task_control_state(
             latest_scope_status=latest_scope_status,
             latest_scope_accepted_count=latest_scope_accepted_count,
         )
+        workflow_state = str((row.get("result") or {}).get("workflow_state") or "")
+        if str(row["job_type"]) == "daily_workflow" and workflow_state == "waiting_source":
+            operational_status = "in_progress"
+            operational_label = "等待供应商"
+            business_usable = False
         recent_runs.append(
             {
                 "id": row["id"],
@@ -394,8 +451,27 @@ def load_task_control_state(
     scheduler_running = bool(automation.get("scheduler_running"))
     scheduler_items = [
         {
+            "code": "midday-snapshot",
+            "name": "午间轻量快照",
+            "schedule": (
+                f"开放交易日 {automation.get('midday_time', '11:35')}；"
+                "仅一次，不做午间重试"
+            ),
+            "enabled": automation_enabled and bool(automation.get("midday_enabled", True)),
+            "running": scheduler_running,
+            "state": _schedule_state(
+                enabled=automation_enabled and bool(automation.get("midday_enabled", True)),
+                running=scheduler_running,
+                error=automation.get("midday_last_error"),
+            ),
+            "last_check_at": automation.get("last_check_at"),
+            "next_check_at": automation.get("midday_next_check_at"),
+            "last_decision": automation.get("midday_last_decision"),
+            "last_error": automation.get("midday_last_error"),
+        },
+        {
             "code": "daily-close",
-            "name": "交易日盘后基础同步",
+            "name": "交易日盘后完整收口",
             "schedule": (
                 f"交易日 {automation.get('primary_time', '17:30')}；"
                 f"{automation.get('retry_time', '19:00')} 有界补偿"
@@ -610,6 +686,120 @@ def load_task_control_state(
         )
     )
 
+    shanghai_now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today = shanghai_now.date()
+    local_time = shanghai_now.timetz().replace(tzinfo=None)
+    today_is_open = bool(evidence_freshness.get("today_is_open"))
+    latest_open_date = evidence_freshness.get("latest_open_date")
+    workflow_by_type = {
+        str((row.get("parameters") or {}).get("workflow_type")): row
+        for row in workflow_rows
+    }
+
+    def workflow_item(
+        workflow_type: str,
+        *,
+        name: str,
+        description: str,
+        target_date: date | None,
+        available: bool,
+        availability_boundary: str,
+    ) -> dict[str, Any]:
+        row = workflow_by_type.get(workflow_type)
+        row_target = str((row.get("parameters") or {}).get("target_trade_date")) if row else ""
+        if row is None or row_target != str(target_date):
+            return {
+                "code": workflow_type,
+                "name": name,
+                "description": description,
+                "target_date": target_date,
+                "status": "ready" if available else "unavailable",
+                "progress_percent": 0,
+                "stage": "ready" if available else "outside_window",
+                "message": "可以创建受控工作流" if available else availability_boundary,
+                "enabled": available,
+                "job_id": None,
+                "trigger_type": None,
+                "next_action_at": None,
+                "updated_at": None,
+                "checkpoints": [],
+                "availability_boundary": availability_boundary,
+            }
+        result = dict(row.get("result") or {})
+        raw_status = str(row["status"])
+        workflow_state = str(result.get("workflow_state") or raw_status)
+        status_map = {
+            "queued": "queued",
+            "running": "running",
+            "waiting_source": "waiting_source",
+            "succeeded": "succeeded",
+            "partial": "partial",
+            "failed": "failed",
+        }
+        state = status_map.get(workflow_state, status_map.get(raw_status, "failed"))
+        next_action_raw = result.get("next_action_at")
+        next_action_at = (
+            datetime.fromisoformat(str(next_action_raw)) if next_action_raw else None
+        )
+        can_resume = bool(
+            available
+            and state in {"partial", "failed", "waiting_source"}
+            and (
+                state != "waiting_source"
+                or next_action_at is None
+                or shanghai_now >= next_action_at.astimezone(ZoneInfo("Asia/Shanghai"))
+            )
+        )
+        return {
+            "code": workflow_type,
+            "name": name,
+            "description": description,
+            "target_date": target_date,
+            "status": state,
+            "progress_percent": int(result.get("progress_percent") or 0),
+            "stage": str(result.get("stage") or raw_status),
+            "message": str(result.get("message") or row.get("error_message") or "等待Worker执行"),
+            "enabled": can_resume,
+            "job_id": row["id"],
+            "trigger_type": str((row.get("parameters") or {}).get("trigger") or "manual"),
+            "next_action_at": next_action_at,
+            "updated_at": (
+                result.get("updated_at")
+                or row.get("completed_at")
+                or row.get("requested_at")
+            ),
+            "checkpoints": list(result.get("checkpoints") or []),
+            "availability_boundary": availability_boundary,
+        }
+
+    midday_target = today if today_is_open else None
+    midday_available = bool(
+        midday_target is not None and time(11, 30) <= local_time < time(13, 0)
+    )
+    close_target = latest_open_date
+    close_available = bool(
+        close_target is not None
+        and (close_target < today or (close_target == today and local_time >= time(17, 0)))
+    )
+    daily_workflows = [
+        workflow_item(
+            "midday_snapshot",
+            name="午间轻量快照",
+            description="冻结午间最后一笔合格全市场快照，更新驾驶舱、持仓与候选叠加观察。",
+            target_date=midday_target,
+            available=midday_available,
+            availability_boundary="仅开放交易日11:30–13:00；不写权威日线、不训练模型、不改候选排名。",
+        ),
+        workflow_item(
+            "post_close_closeout",
+            name="盘后完整收口",
+            description="同步权威日线与研究输入，并按供应商窗口对齐龙虎榜和资金证据。",
+            target_date=close_target,
+            available=close_available,
+            availability_boundary="当日17:00后可启动；18:00/18:15前显示等待供应商，次晨两融独立补齐。",
+        ),
+    ]
+
     def action_state(*, running: bool, current: bool, available: bool) -> str:
         if running:
             return "running"
@@ -704,6 +894,7 @@ def load_task_control_state(
         "catalog": list(TASK_CATALOG),
         "refresh_policies": [dict(item) for item in RUNTIME_REFRESH_POLICIES],
         "recent_runs": recent_runs,
+        "daily_workflows": daily_workflows,
         "manual_actions": manual_actions,
         "phase2_readiness": {
             "ready": phase2_ready,

@@ -522,7 +522,7 @@ export function DataGovernanceWorkspace() {
           }
         />
 
-        <nav className="dg-local-nav" aria-label="数据治理工作区导航">
+        <nav className="dg-local-nav workspace-local-nav" aria-label="数据治理工作区导航">
           <a href="#governance-overview"><span>01</span><strong>态势与阻断</strong></a>
           <a href="#sync-operations"><span>02</span><strong>任务与批次</strong></a>
           <a href="#quality-control"><span>03</span><strong>质量处置</strong></a>

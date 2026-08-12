@@ -59,3 +59,46 @@ def test_snapshot_id_changes_when_an_input_watermark_changes() -> None:
         build_research_snapshot(base)["snapshot_id"]
         != build_research_snapshot(advanced)["snapshot_id"]
     )
+
+
+def test_snapshot_id_ignores_source_watermark_beyond_research_cutoff() -> None:
+    base = {
+        "latest_input_date": date(2026, 8, 10),
+        "price_date": date(2026, 8, 10),
+        "metric_date": date(2026, 8, 10),
+        "adjustment_date": date(2026, 8, 10),
+        "halt_batch_date": date(2026, 8, 10),
+        "price_limit_batch_date": date(2026, 8, 10),
+        "st_batch_date": date(2026, 8, 10),
+        "factor_date": date(2026, 8, 10),
+        "processed_date": date(2026, 8, 10),
+        "score_date": date(2026, 8, 10),
+        "tradeability_date": date(2026, 8, 10),
+        "advancement_date": date(2026, 8, 10),
+        "risk_date": date(2026, 8, 10),
+        "strategy_date": date(2026, 8, 10),
+        "base_linear_model_run_id": UUID("00000000-0000-4000-8000-000000000001"),
+        "frozen_weight_fingerprint": "weights-v1",
+    }
+    ahead = {**base, "price_date": date(2026, 8, 11)}
+
+    base_snapshot = build_research_snapshot(base)
+    ahead_snapshot = build_research_snapshot(ahead)
+
+    assert ahead_snapshot["dates"]["price_date"] == date(2026, 8, 11)
+    assert ahead_snapshot["as_of_date"] == date(2026, 8, 10)
+    assert ahead_snapshot["snapshot_id"] == base_snapshot["snapshot_id"]
+
+
+def test_snapshot_id_changes_for_watermark_within_research_cutoff() -> None:
+    base = {
+        "latest_input_date": date(2026, 8, 10),
+        "price_date": date(2026, 8, 11),
+        "risk_date": date(2026, 8, 8),
+    }
+    advanced = {**base, "risk_date": date(2026, 8, 10)}
+
+    assert (
+        build_research_snapshot(base)["snapshot_id"]
+        != build_research_snapshot(advanced)["snapshot_id"]
+    )

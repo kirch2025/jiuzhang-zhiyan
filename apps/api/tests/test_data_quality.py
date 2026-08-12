@@ -1,5 +1,6 @@
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
+from uuid import UUID
 
 from app.data_quality import (
     QualityIssue,
@@ -13,7 +14,12 @@ from app.data_quality import (
     normalize_trade_calendar,
     normalize_trading_halt,
 )
-from app.data_repository import quality_issue_disposition
+from app.data_repository import (
+    _json_safe,
+    quality_issue_disposition,
+    quality_issues_are_quarantined,
+)
+from app.data_sync import FoundationSyncService
 
 
 def test_quality_issue_disposition_separates_phase_one_scope() -> None:
@@ -58,6 +64,48 @@ def test_quality_issue_disposition_scopes_supplier_semantics_without_silent_repa
     assert quality_issue_disposition(
         "market_concept_membership", "885540.TI|885540.TI", malformed_membership
     ) == ("review_required", "SUPPLIER_MEMBERSHIP_ANOMALY_QUARANTINED")
+
+
+def test_quarantined_supplier_identifier_does_not_block_batch_completion() -> None:
+    assert FoundationSyncService._batch_completion_status(1, 1) == ("succeeded", 0)
+    assert FoundationSyncService._batch_completion_status(2, 1) == ("partial", 1)
+
+
+def test_only_fully_quarantined_rejected_row_is_non_blocking() -> None:
+    quarantined = QualityIssue("INVALID_TS_CODE", "error", {"ts_code": "T600018.SH"})
+    blocking = QualityIssue("MISSING_NAME", "error", {"ts_code": "T600018.SH"})
+
+    assert quality_issues_are_quarantined(
+        "security_master", "T600018.SH", [quarantined]
+    )
+    assert not quality_issues_are_quarantined(
+        "security_master", "T600018.SH", [quarantined, blocking]
+    )
+
+
+def test_repository_json_boundary_preserves_dates_decimals_and_identifiers() -> None:
+    payload = _json_safe(
+        {
+            "trade_date": date(2026, 8, 10),
+            "completed_at": datetime(2026, 8, 10, 17, 0, tzinfo=UTC),
+            "amount": Decimal("123.4500"),
+            "job_id": UUID("00000000-0000-0000-0000-000000000001"),
+            "datasets": ("daily_bar", "daily_basic"),
+        }
+    )
+
+    assert payload == {
+        "trade_date": "2026-08-10",
+        "completed_at": "2026-08-10T17:00:00+00:00",
+        "amount": "123.4500",
+        "job_id": "00000000-0000-0000-0000-000000000001",
+        "datasets": ["daily_bar", "daily_basic"],
+    }
+
+
+def test_foundation_result_serializes_research_freshness_date() -> None:
+    assert FoundationSyncService._json_safe_date(date(2026, 8, 10)) == "2026-08-10"
+    assert FoundationSyncService._json_safe_date("2026-08-10") == "2026-08-10"
 
 
 def test_daily_bar_normalization_preserves_decimal_and_converts_units() -> None:

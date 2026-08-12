@@ -165,6 +165,12 @@ export type ManualAccountOverview = {
     mark_trade_date: string | null;
     mark_price: string | null;
     market_value: string | null;
+    average_cost: string | null;
+    unrealized_pnl: string | null;
+    unrealized_return: string | null;
+    observed_trade_days: number;
+    maximum_favorable_excursion: string | null;
+    maximum_adverse_excursion: string | null;
   }>;
   position_count: number;
   equity_market_value_cny: string;
@@ -208,6 +214,16 @@ export type ManualAccountOverview = {
     }>;
     conclusion: string;
   } | null;
+  performance_policy: {
+    release_stage: "live_observation";
+    profitability_required_for_manual_release: false;
+    monitoring_mode: "continuous_mark_to_market";
+    stage_checkpoints_trade_days: number[];
+    day_20_role: "research_comparison_only";
+    final_review_trigger: "full_exit";
+    automatic_order_allowed: false;
+    conclusion: string;
+  };
   action_items: Array<{
     action_code: "BUY_REVIEW" | "SELL_REVIEW";
     priority: number;
@@ -260,6 +276,12 @@ type ManualPrecheck = {
   quant_rating_label: string | null;
   quant_rating_score: string | null;
   quant_rating_signal_available_date: string | null;
+  market_regime: {
+    status: "ready" | "unavailable";
+    trade_date?: string;
+    regime_label?: string;
+    affects_ranking: false;
+  };
 };
 
 type ManualFeeQuote = {
@@ -460,11 +482,17 @@ export function ManualTradeWorkbench({
   expandedByDefault = false,
   initialTsCode = "",
   initialSide = "BUY",
+  researchContext,
 }: {
   onUpdated: () => void;
   expandedByDefault?: boolean;
   initialTsCode?: string;
   initialSide?: "BUY" | "SELL";
+  researchContext?: {
+    templateCode: "industry_leader";
+    observationRunId: string;
+    label: string;
+  };
 }) {
   const [tsCode, setTsCode] = useState(initialTsCode);
   const [side, setSide] = useState<"BUY" | "SELL">(initialSide);
@@ -541,6 +569,8 @@ export function ManualTradeWorkbench({
           trade_date: localDateInput(),
           share_quantity: Number(shares),
           reference_price: referencePrice,
+          research_template_code: researchContext?.templateCode ?? null,
+          research_observation_run_id: researchContext?.observationRunId ?? null,
         }),
       });
       const payload: unknown = await response.json().catch(() => null);
@@ -608,6 +638,13 @@ export function ManualTradeWorkbench({
     <details className="manual-trade-workbench" open={expandedByDefault || undefined}>
       <summary>人工实操工作台</summary>
       <p>先执行门禁，再到券商端人工限价下单；这里只录入已经成交的回报。</p>
+      {researchContext ? (
+        <div className="manual-rating-evidence">
+          <span>研究血缘</span>
+          <strong>{researchContext.label}</strong>
+          <em>成交回报将归入对应观察批次绩效；不改变门禁，不产生自动订单</em>
+        </div>
+      ) : null}
       <form onSubmit={runPrecheck}>
         <label>
           证券代码
@@ -659,6 +696,13 @@ export function ManualTradeWorkbench({
               : "—"}
             {` · 信号可用 ${precheck.quant_rating_signal_available_date ?? "—"}`}
           </em>
+        </div>
+      )}
+      {precheck?.market_regime.status === "ready" && (
+        <div className="manual-rating-evidence">
+          <span>冻结市场状态</span>
+          <strong>{precheck.market_regime.regime_label}</strong>
+          <em>{precheck.market_regime.trade_date} · 只作实战分组观察，不改变门禁与订单</em>
         </div>
       )}
       {precheck?.allowed && (
@@ -1023,8 +1067,8 @@ export function MarketOperationsPanel({
                     {manualAccount?.positions.slice(0, 3).map((position) => (
                       <p key={position.ts_code}>
                         <strong>{position.name}</strong>
-                        <em>{position.ts_code} · {Number(position.shares).toLocaleString("zh-CN")} 股</em>
-                        <b>{money(position.market_value)}</b>
+                        <em>{position.ts_code} · {Number(position.shares).toLocaleString("zh-CN")} 股 · 已观察{position.observed_trade_days}日</em>
+                        <b className={tone(position.unrealized_return)}>{percent(position.unrealized_return)}</b>
                       </p>
                     ))}
                     {manualAccount && manualAccount.positions.length === 0 && (
@@ -1073,12 +1117,25 @@ export function MarketOperationsPanel({
           {manualAccountTab === "performance" && (
             <div className="manual-account-tab-panel" role="tabpanel">
               <div className="manual-performance-grid">
-                <article><span>当前策略</span><strong>{activeManualStrategy?.strategy_name ?? "等待策略绑定"}</strong><em>{activeManualStrategy ? `${activeManualStrategy.version} · ${activeManualStrategy.configuration.holding_trade_days ?? 20}交易日` : "—"}</em></article>
+                <article><span>当前策略</span><strong>{activeManualStrategy?.strategy_name ?? "等待策略绑定"}</strong><em>{activeManualStrategy ? `${activeManualStrategy.version} · 持仓期间持续观察` : "—"}</em></article>
                 <article><span>成交回报</span><strong>{manualAccount?.fill_count ?? 0}</strong><em>只统计人工录入真实成交</em></article>
                 <article><span>闭合交易周期</span><strong>{manualAccount?.closed_episode_count ?? 0}</strong><em>单券卖清后闭合</em></article>
                 <article><span>自动卖后复盘</span><strong>{manualAccount?.completed_review_count ?? 0}</strong><em>冻结参数同区间回放</em></article>
               </div>
-              <p>绩效主口径为人工实操账户；充值与取现作为外部资金流剔除，不把入金误计为收益。</p>
+              <p>{manualAccount?.performance_policy.conclusion ?? "绩效主口径为人工实操账户；充值与取现作为外部资金流剔除，不把入金误计为收益。"}</p>
+              {!!manualAccount?.positions.length && (
+                <div className="manual-live-performance-list">
+                  {manualAccount.positions.map((position) => (
+                    <article key={position.ts_code}>
+                      <span>{position.name} · {position.ts_code}</span>
+                      <strong className={tone(position.unrealized_return)}>{percent(position.unrealized_return)}</strong>
+                      <em>
+                        已观察{position.observed_trade_days}个交易日 · MFE {percent(position.maximum_favorable_excursion)} · MAE {percent(position.maximum_adverse_excursion)}
+                      </em>
+                    </article>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

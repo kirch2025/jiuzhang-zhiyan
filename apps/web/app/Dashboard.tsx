@@ -29,7 +29,7 @@ export function Dashboard() {
           }
         />
         <section className="cockpit-command-center cockpit-command-navigation" aria-label="市场驾驶舱控制平面">
-          <nav className="cockpit-view-nav" aria-label="驾驶舱视图定位">
+          <nav className="cockpit-view-nav workspace-local-nav" aria-label="驾驶舱视图定位">
             {cockpitViews.map(([eyebrow, label, href]) => (
               <a href={href} key={href}>
                 <span>{eyebrow}</span>

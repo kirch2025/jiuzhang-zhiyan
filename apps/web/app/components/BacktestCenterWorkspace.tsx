@@ -8,7 +8,57 @@ import { ResearchDecisionBar } from "./ResearchDecisionBar";
 import { TradeabilityWorkspace } from "./TradeabilityWorkspace";
 
 type Horizon = "short" | "medium" | "long";
-type Tab = "overview" | "profiles" | "tradeability";
+type Tab = "overview" | "assets" | "profiles" | "tradeability";
+
+type ResearchAssetGovernance = {
+  status: "ready";
+  registry_version: string;
+  summary: {
+    total_assets: number;
+    pending_review_count: number;
+    observing_count: number;
+    mixed_count: number;
+    rejected_count: number;
+    released_count: number;
+    frozen_count: number;
+    production_pointer_count: number;
+    lineage_edge_count: number;
+  };
+  production_releases: Array<{
+    release_slot: string;
+    release_version: string;
+    effective_from: string;
+    asset_name: string;
+    asset_version: string;
+    lifecycle_status: string;
+    automatic_promotion: false;
+    automatic_execution_allowed: false;
+  }>;
+  assets: Array<{
+    id: string;
+    asset_type: string;
+    asset_name: string;
+    asset_version: string;
+    lifecycle_status: string;
+    conclusion_summary: string;
+    data_cutoff: string | null;
+    evidence_fingerprint: string | null;
+    production_impact: boolean;
+    automatic_schedule_allowed: boolean;
+    reevaluation_condition: Record<string, unknown>;
+    source_table: string | null;
+    parent_count: number;
+    child_count: number;
+    updated_at: string;
+  }>;
+  governance: {
+    frozen_statuses: string[];
+    automatic_promotion_allowed: false;
+    automatic_execution_allowed: false;
+    cold_archive_started: false;
+    source_evidence_copied: false;
+  };
+};
 
 type Profile = {
   id: string;
@@ -176,6 +226,293 @@ type Readiness = {
         point_in_time_violation_count: number;
         accounting_identity_break_count: number;
       }>;
+      portfolio_attribution: null | {
+        diagnostic_version: string;
+        status: "evidence_ready" | "rejected";
+        evidence_fingerprint: string;
+        calculated_at: string;
+        diagnostic: {
+          comparison: {
+            best_active_signal_source: "linear_factor" | "lightgbm_lambdarank" | "xgboost_ranker";
+            lightgbm_active_improvement_vs_linear: string;
+            xgboost_active_improvement_vs_linear: string;
+          };
+          items: Array<{
+            signal_source: "linear_factor" | "lightgbm_lambdarank" | "xgboost_ranker";
+            return_transmission: {
+              net_total_return: string;
+              benchmark_return: string;
+              active_return: string;
+              gross_active_static_proxy: string;
+            };
+            market_beta: {
+              beta: string | null;
+              aligned_day_count: number;
+              market_state_evidence: Array<{
+                state: "market_up" | "market_balanced" | "market_down";
+                days: number;
+                mean_active_return: string;
+              }>;
+            };
+            portfolio_construction: {
+              average_position_count: string;
+              underfilled_day_count: number;
+              average_cash_weight: string;
+              maximum_cash_weight: string;
+              industry_concentration: {
+                coverage_ratio: string;
+                average_top_industry_weight: string;
+                maximum_top_industry_weight: string;
+                average_hhi: string;
+                effective_industry_count: string;
+                top_industries: Array<{
+                  industry_name: string;
+                  average_portfolio_weight: string;
+                  maximum_portfolio_weight: string;
+                }>;
+              };
+            };
+            turnover_and_cost: {
+              total_turnover: string;
+              average_turnover_per_rebalance: string;
+              transaction_cost_cny: string;
+              cost_share_of_initial_capital: string;
+              unexecuted_order_ratio: string;
+            };
+            evidence_findings: string[];
+          }>;
+          next_research_step: string;
+        };
+      };
+    };
+    latest_port_beta_comparison: null | {
+      id: string;
+      comparison_version: string;
+      assessment: "promising" | "mixed" | "invalid";
+      evaluation_start: string;
+      evaluation_end: string;
+      evidence_fingerprint: string;
+      model_parameter_changed: false;
+      ranking_changed: false;
+      automatic_execution_allowed: false;
+      completed_at: string;
+      summary: {
+        rule_code: "PORT-BETA-R1";
+        assessment: "promising" | "mixed" | "invalid";
+        positive_return_required: false;
+        evidence: {
+          baseline: {
+            active_return: string;
+            total_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+            realized_internal_beta: string | null;
+          };
+          candidate: {
+            active_return: string;
+            total_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+            realized_internal_beta: string | null;
+          };
+          delta: {
+            active_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+          };
+          constraint_audit: {
+            rebalance_count: number;
+            satisfied_count: number;
+            all_rebalances_satisfied: boolean;
+            average_replacements: string;
+            maximum_replacements: number;
+            average_baseline_target_beta: string;
+            average_constrained_target_beta: string;
+            minimum_evidence_security_count: number;
+          };
+          integrity_ready: boolean;
+          model_parameters_changed: false;
+          raw_model_ranking_changed: false;
+          same_tradeability_run: boolean;
+        };
+      };
+    };
+    latest_port_beta_exposure_diagnostic: null | {
+      id: string;
+      diagnostic_version: string;
+      status: "succeeded";
+      signal_date_count: number;
+      evidence_fingerprint: string;
+      model_parameter_changed: false;
+      ranking_changed: false;
+      automatic_execution_allowed: false;
+      completed_at: string;
+      diagnostic: {
+        aggregate: {
+          feasible_rebalances: {
+            top60: number;
+            top120: number;
+            full: number;
+          };
+          mean_rank_beta_pearson: string | null;
+          findings: string[];
+        };
+        boundaries: {
+          read_only_diagnostic: true;
+          model_parameter_changed: false;
+          raw_score_changed: false;
+          ranking_changed: false;
+          portfolio_membership_changed: false;
+          automatic_execution_allowed: false;
+        };
+      };
+    };
+    latest_port_beta_factor_attribution: null | {
+      id: string;
+      attribution_version: string;
+      status: "succeeded";
+      signal_date_count: number;
+      evidence_fingerprint: string;
+      model_parameter_changed: false;
+      raw_score_changed: false;
+      ranking_changed: false;
+      portfolio_membership_changed: false;
+      automatic_execution_allowed: false;
+      completed_at: string;
+      attribution: {
+        aggregate: {
+          mean_model_score_beta_pearson: string | null;
+          low_beta_drivers: string[];
+          findings: string[];
+          factors: Array<{
+            feature: string;
+            label: string;
+            mean_raw_beta_pearson: string | null;
+            mean_feature_score_pearson: string | null;
+            mean_shap_beta_pearson: string | null;
+            mean_shap_beta_spearman: string | null;
+            mean_importance_share: string | null;
+            low_beta_date_count: number;
+            high_beta_date_count: number;
+            neutral_date_count: number;
+          }>;
+        };
+        boundaries: {
+          association_not_causation: true;
+          read_only_diagnostic: true;
+          model_parameter_changed: false;
+          raw_score_changed: false;
+          ranking_changed: false;
+          portfolio_membership_changed: false;
+          automatic_execution_allowed: false;
+        };
+      };
+    };
+    latest_lightgbm_ablation: null | {
+      id: string;
+      protocol_version: string;
+      status: "succeeded";
+      candidate_count: number;
+      evidence_fingerprint: string;
+      parameter_search_performed: false;
+      sealed_test_used_for_selection: false;
+      model_promotion_authorized: false;
+      production_ranking_changed: false;
+      automatic_execution_allowed: false;
+      completed_at: string;
+      summary: {
+        future_observation_candidates: string[];
+        items: Array<{
+          candidate_code: string;
+          removed_feature: string;
+          best_tree_count: number;
+          validation_deltas: {
+            mean_rank_ic: string;
+            mean_ndcg_at_20: string;
+            mean_top20_return_after_cost_proxy: string;
+            positive_rank_ic_ratio: string;
+          };
+          sealed_test_deltas: {
+            mean_rank_ic: string;
+            mean_ndcg_at_20: string;
+            mean_top20_return_after_cost_proxy: string;
+            positive_rank_ic_ratio: string;
+          };
+          beta_diagnostic: {
+            baseline_mean_model_score_beta_pearson: string | null;
+            candidate_mean_model_score_beta_pearson: string | null;
+            change_toward_higher_beta: string | null;
+            used_for_selection: false;
+          };
+          validation_gate_passed: boolean;
+          assessment: "future_observation_candidate" | "validation_rejected";
+          sealed_test_used_for_selection: false;
+          post_hoc_beta_used_for_selection: false;
+        }>;
+        boundaries: {
+          diagnostic_ablation_only: true;
+          parameter_search_performed: false;
+          sealed_test_used_for_selection: false;
+          post_hoc_beta_used_for_selection: false;
+          model_promotion_authorized: false;
+          production_ranking_changed: false;
+          automatic_execution_allowed: false;
+        };
+      };
+    };
+    latest_port_beta_soft_adjustment: null | {
+      id: string;
+      comparison_version: string;
+      status: "succeeded";
+      assessment: "promising" | "mixed" | "rejected" | "invalid";
+      evidence_fingerprint: string;
+      parameter_search_performed: false;
+      automatic_execution_allowed: false;
+      completed_at: string;
+      summary: {
+        rule_code: "PORT-BETA-SOFT-R1";
+        assessment: "promising" | "mixed" | "rejected" | "invalid";
+        single_candidate: string;
+        evidence: {
+          baseline: {
+            realized_internal_beta: string | null;
+            active_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+          };
+          candidate: {
+            realized_internal_beta: string | null;
+            active_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+          };
+          delta: {
+            realized_internal_beta: string;
+            average_target_beta: string | null;
+            active_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+            transaction_cost_ratio: string | null;
+          };
+          soft_adjustment_audit: {
+            rebalance_count: number;
+            beta_complete_rebalance_count: number;
+            minimum_evidence_security_count: number;
+            average_replacements: string;
+            minimum_overlap: number;
+          };
+          integrity_ready: boolean;
+          candidate_pool_expanded: false;
+          parameter_search_performed: false;
+          automatic_execution: false;
+        };
+      };
     };
     latest_model_stability: null | {
       id: string;
@@ -300,6 +637,7 @@ type Readiness = {
       };
     };
     research_proposals: ResearchProposal[];
+    research_asset_governance: ResearchAssetGovernance;
     latest_turnover_comparison: null | {
       id: string;
       comparison_version: string;
@@ -397,6 +735,7 @@ type Readiness = {
 type ModelResearchOperations = {
   control: {
     trigger_mode: "manual" | "automatic";
+    schedule_frequency: "weekly" | "monthly";
     weekly_day: number;
     scheduled_time: string;
     algorithms: string[];
@@ -407,6 +746,7 @@ type ModelResearchOperations = {
     daily_inference_enabled: boolean;
     daily_inference_time: string;
     automatic_execution_allowed: false;
+    quarterly_manual_review_required: true;
   };
   latest_run: null | {
     id: string;
@@ -443,8 +783,47 @@ type ModelResearchOperations = {
     status: "succeeded" | "failed";
     verdict: "promising" | "mixed" | "weak" | null;
     metrics: {
+      horizon_days?: number;
+      parameter_search?: {
+        protocol_version: string;
+        bounded: boolean;
+        trial_budget: number;
+        selection_set: "validation";
+        test_used_for_selection: false;
+        selected_trial_code: string;
+      };
       validation?: Record<string, number>;
       test?: Record<string, number>;
+      training?: {
+        protocol_version: string;
+        optimization_metric: string;
+        evaluation_set: "validation";
+        test_used_for_training: false;
+        early_stopping_rounds: number;
+        maximum_iterations: number;
+        iterations_evaluated: number;
+        best_tree_count: number;
+        best_validation_score: number;
+        stopped_early: boolean;
+        early_stop_diagnosis?: {
+          version: string;
+          diagnosis_code: string;
+          next_action: string;
+          automatic_parameter_change_allowed: false;
+          best_iteration_ratio: number;
+          first_validation_score: number;
+          best_history_score: number;
+          last_validation_score: number;
+          score_range: number;
+          score_std: number;
+          post_best_score_change: number;
+        };
+        split_fingerprints: {
+          train: string;
+          validation: string;
+          test: string;
+        };
+      };
     };
     performance_scorecard: {
       prediction_quality?: number;
@@ -486,6 +865,36 @@ type ModelResearchOperations = {
   boundary: string;
 };
 
+type ModelHorizonStability = {
+  id: string;
+  source_model_run_id: string;
+  stability_version: string;
+  status: "running" | "succeeded" | "failed";
+  window_trade_days: number;
+  window_count: number;
+  evidence_fingerprint: string | null;
+  error_message: string | null;
+  summary: {
+    assessment?: "cross_horizon_stable" | "mixed_but_observable" | "horizon_divergence";
+    parameter_frozen?: boolean;
+    test_used_for_tuning?: false;
+    ranking_policy_changed?: false;
+    boundary?: string;
+    horizons?: Array<{
+      algorithm_code: string;
+      horizon_days: number;
+      window_count: number;
+      positive_rank_ic_windows: number;
+      positive_cost_proxy_windows: number;
+      median_rank_ic: number;
+      worst_rank_ic: number;
+      best_rank_ic: number;
+      median_ndcg_at_20: number;
+      assessment: "stable_positive" | "mixed" | "weak";
+    }>;
+  };
+};
+
 const profileLabels: Record<Horizon, { code: string; label: string; description: string }> = {
   short: { code: "SHORT", label: "短期", description: "5日持有 · 5日调仓 · 量价确认" },
   medium: { code: "MEDIUM", label: "中期", description: "20日持有 · 10日调仓 · 多因子轮动" },
@@ -525,6 +934,36 @@ function shortFingerprint(value: string) {
   return `${value.slice(0, 10)}…${value.slice(-8)}`;
 }
 
+function researchModelLabel(algorithmCode: string) {
+  if (algorithmCode === "lightgbm_lambdarank_5d") return "LightGBM LambdaRank · 5日";
+  if (algorithmCode === "lightgbm_lambdarank") return "LightGBM LambdaRank · 20日主模型";
+  if (algorithmCode === "lightgbm_lambdarank_60d") return "LightGBM LambdaRank · 60日";
+  if (algorithmCode === "xgboost_ranker") return "XGBoost Ranker · 20日辅助";
+  return algorithmCode;
+}
+
+function earlyStopDiagnosisLabel(code: string | undefined) {
+  if (code === "early_peak_then_degradation") return "极早见顶，后续加树退化";
+  if (code === "early_validation_plateau") return "极早进入验证平台";
+  if (code === "ordinary_early_stopping") return "正常早停";
+  if (code === "iteration_budget_reached") return "触及预注册树数上限";
+  return "等待新制品诊断";
+}
+
+function attributionFindingLabel(code: string) {
+  const labels: Record<string, string> = {
+    selection_or_exposure_gap: "选股或暴露传导缺口",
+    cost_dominant_gap: "交易成本主导缺口",
+    market_participation_gap: "上涨参与度不足",
+    industry_concentration: "行业集中偏高",
+    low_industry_diversification: "行业分散不足",
+    cash_drag: "现金拖累",
+    material_cost_drag: "成本拖累显著",
+    no_single_dominant_gap: "未发现单一主导缺口",
+  };
+  return labels[code] ?? code;
+}
+
 function percent(value: string | number | boolean | undefined) {
   if (typeof value === "boolean" || value === undefined) return "—";
   const numeric = Number(value);
@@ -551,6 +990,7 @@ function acceptanceText(item: ResearchProposal["acceptance_criteria"][number]) {
 export function BacktestCenterWorkspace() {
   const [state, setState] = useState<Readiness>();
   const [modelOperations, setModelOperations] = useState<ModelResearchOperations>();
+  const [horizonStability, setHorizonStability] = useState<ModelHorizonStability | null>();
   const [tab, setTab] = useState<Tab>("overview");
   const [message, setMessage] = useState("正在核验回测输入与策略版本");
   const [busy, setBusy] = useState(false);
@@ -559,17 +999,21 @@ export function BacktestCenterWorkspace() {
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const [response, operationResponse] = await Promise.all([
+      const [response, operationResponse, stabilityResponse] = await Promise.all([
         fetch("/api/v1/backtests/readiness", { cache: "no-store" }),
         fetch("/api/v1/backtests/model-research", { cache: "no-store" }),
+        fetch("/api/v1/backtests/model-horizon-stability", { cache: "no-store" }),
       ]);
       const body = (await response.json().catch(() => ({}))) as Readiness | { detail?: string };
       const operationBody = (await operationResponse.json().catch(() => ({}))) as ModelResearchOperations | { detail?: string };
+      const stabilityBody = (await stabilityResponse.json().catch(() => null)) as ModelHorizonStability | { detail?: string } | null;
       if (!response.ok) throw new Error("detail" in body ? body.detail : "回测中心就绪度读取失败");
       if (!operationResponse.ok) throw new Error("detail" in operationBody ? operationBody.detail : "模型研究状态读取失败");
+      if (!stabilityResponse.ok) throw new Error(stabilityBody && "detail" in stabilityBody ? stabilityBody.detail : "多周期稳定性读取失败");
       const next = body as Readiness;
       setState(next);
       setModelOperations(operationBody as ModelResearchOperations);
+      setHorizonStability(stabilityBody && "status" in stabilityBody ? stabilityBody : null);
       const latestRule = next.evidence.latest_turnover_comparison?.summary.approved_rule_code;
       setMessage(latestRule === "TURN-R1B" ? "TURN-R1B证据已记录 · 研究继续开放，暂不替换基线" : next.evidence.latest_stability ? "固定窗口复核完成 · 研究继续开放" : next.evidence.latest_diagnostic ? "负收益诊断已冻结 · 可继续挑战模型" : next.generic_execution_enabled ? "短期撮合证据已通过 · 可研究、可回测" : next.input_ready ? "权威输入已通过 · 通用撮合待首轮验证" : "权威输入存在阻断");
     } catch (error: unknown) {
@@ -625,11 +1069,32 @@ export function BacktestCenterWorkspace() {
     }
   }, [load]);
 
+  const reviewFrozenHorizons = useCallback(async () => {
+    setOperationBusy(true);
+    try {
+      const response = await authFetch("/api/v1/backtests/model-horizon-stability", { method: "POST" });
+      const body = (await response.json().catch(() => ({}))) as ModelHorizonStability | { detail?: string };
+      if (!response.ok) throw new Error("detail" in body ? body.detail : "冻结窗口复核失败");
+      setHorizonStability(body as ModelHorizonStability);
+      setMessage("5日、20日、60日冻结制品已完成非重叠窗口复核 · 主排序未改变");
+    } catch (error: unknown) {
+      setMessage(error instanceof Error ? error.message : "冻结窗口复核失败");
+    } finally {
+      setOperationBusy(false);
+    }
+  }, []);
+
   const evidence = state?.evidence;
   const reference = evidence?.latest_reference_account;
   const baseline = evidence?.latest_baseline;
   const medium = evidence?.latest_medium;
   const fairComparison = evidence?.latest_model_comparison;
+  const portfolioAttribution = fairComparison?.portfolio_attribution?.diagnostic;
+  const portBetaComparison = evidence?.latest_port_beta_comparison?.summary;
+  const portBetaDiagnostic = evidence?.latest_port_beta_exposure_diagnostic;
+  const portBetaAttribution = evidence?.latest_port_beta_factor_attribution;
+  const lightgbmAblation = evidence?.latest_lightgbm_ablation;
+  const portBetaSoftAdjustment = evidence?.latest_port_beta_soft_adjustment?.summary;
   const modelStability = evidence?.latest_model_stability?.summary;
   const diagnostic = evidence?.latest_diagnostic?.diagnostic;
   const stability = evidence?.latest_stability?.summary;
@@ -646,6 +1111,7 @@ export function BacktestCenterWorkspace() {
   };
   const turnoverComparison = evidence?.latest_turnover_comparison?.summary;
   const turnoverDiagnostic = evidence?.latest_turnover_diagnostic;
+  const researchAssets = evidence?.research_asset_governance;
 
   return (
     <AppShell active="回测中心">
@@ -659,8 +1125,9 @@ export function BacktestCenterWorkspace() {
           action={<button className="header-inline-refresh" type="button" onClick={() => void load()} disabled={busy}>{busy ? "核验中" : "刷新证据"}</button>}
         />
 
-        <nav className="backtest-center-tabs" aria-label="回测中心功能">
+        <nav className="backtest-center-tabs workspace-local-nav" aria-label="回测中心功能">
           <button type="button" className={tab === "overview" ? "is-active" : ""} onClick={() => setTab("overview")}>回测总览</button>
+          <button type="button" className={tab === "assets" ? "is-active" : ""} onClick={() => setTab("assets")}>研究资产台账</button>
           <button type="button" className={tab === "profiles" ? "is-active" : ""} onClick={() => setTab("profiles")}>三周期策略</button>
           <button type="button" className={tab === "tradeability" ? "is-active" : ""} onClick={() => setTab("tradeability")}>可交易性门禁</button>
         </nav>
@@ -674,7 +1141,7 @@ export function BacktestCenterWorkspace() {
           items={[
             {
               label: "当前工作区",
-              value: tab === "overview" ? "回测总览" : tab === "profiles" ? "三周期策略" : "可交易性门禁",
+              value: tab === "overview" ? "回测总览" : tab === "assets" ? "研究资产台账" : tab === "profiles" ? "三周期策略" : "可交易性门禁",
               detail: state?.engine_version ?? "等待引擎契约",
               tone: "accent",
             },
@@ -706,6 +1173,38 @@ export function BacktestCenterWorkspace() {
         />
 
         {tab === "tradeability" ? <TradeabilityWorkspace embedded /> : null}
+
+        {tab === "assets" ? <section className="research-asset-workspace">
+          <header>
+            <div><span>RESEARCH ASSET REGISTRY</span><h2>研究资产生命周期与生产隔离</h2></div>
+            <p>失败不删除、混合不重跑、历史不进入生产热路径</p>
+          </header>
+          <div className="research-asset-kpis">
+            <article><span>资产总数</span><strong>{integer(researchAssets?.summary.total_assets)}</strong><em>引用现有权威批次，不复制明细</em></article>
+            <article><span>待人工复核</span><strong>{integer(researchAssets?.summary.pending_review_count)}</strong><em>仅提示，不阻断后续研究</em></article>
+            <article><span>已冻结调度</span><strong>{integer(researchAssets?.summary.frozen_count)}</strong><em>混合、拒绝、替代、过期与归档</em></article>
+            <article><span>生产发布指针</span><strong>{integer(researchAssets?.summary.production_pointer_count)}</strong><em>生产不按“最新批次”自动切换</em></article>
+            <article><span>血缘关系</span><strong>{integer(researchAssets?.summary.lineage_edge_count)}</strong><em>可追溯来源、诊断与派生研究</em></article>
+          </div>
+          <div className="research-asset-release">
+            <header><div><span>PRODUCTION POINTER</span><h3>唯一生产发布口径</h3></div><b>自动晋级关闭 · 自动交易关闭</b></header>
+            {(researchAssets?.production_releases ?? []).map((release) => <article key={release.release_slot}>
+              <div><span>{release.release_slot}</span><strong>{release.asset_name}</strong></div>
+              <p><b>{release.release_version}</b><em>生效 {release.effective_from.slice(0, 10)}</em></p>
+              <strong>已发布</strong>
+            </article>)}
+          </div>
+          <div className="research-asset-list">
+            <header><span>研究资产</span><span>生命周期</span><span>结论与复核条件</span><span>数据与血缘</span></header>
+            {(researchAssets?.assets ?? []).map((asset) => <article key={asset.id}>
+              <div><strong>{asset.asset_name}</strong><em>{asset.asset_type} · {asset.asset_version}</em></div>
+              <div><b data-state={asset.lifecycle_status}>{asset.lifecycle_status === "pending_review" ? "待复核" : asset.lifecycle_status === "observing" ? "观察中" : asset.lifecycle_status === "mixed" ? "证据混合" : asset.lifecycle_status === "rejected" ? "已拒绝" : asset.lifecycle_status === "released" ? "已发布" : asset.lifecycle_status === "superseded" ? "已替代" : asset.lifecycle_status === "stale" ? "已过期" : asset.lifecycle_status === "archived" ? "已归档" : "草稿"}</b><em>{asset.automatic_schedule_allowed ? "允许有界自动研究" : "自动调度冻结"}</em></div>
+              <div><strong>{asset.conclusion_summary}</strong><em>{asset.production_impact ? "影响生产" : "不影响生产"} · 仅在新证据或人工复核后重启</em></div>
+              <div><strong>{asset.data_cutoff ?? "未绑定截止日"}</strong><em>{asset.parent_count}个来源 / {asset.child_count}个下游 · {asset.evidence_fingerprint ? shortFingerprint(asset.evidence_fingerprint) : "无指纹"}</em></div>
+            </article>)}
+          </div>
+          <footer>当前只完成热路径隔离与生命周期治理；未迁移、未删除任何历史证据，冷归档将在容量门槛触发后另行实施。</footer>
+        </section> : null}
 
         {tab === "overview" ? <>
           <section className={`backtest-boundary is-${state?.status ?? "blocked"}`}>
@@ -747,10 +1246,11 @@ export function BacktestCenterWorkspace() {
                 <button type="button" className={modelOperations?.control.trigger_mode === "automatic" ? "is-active" : ""} onClick={() => void updateResearchMode("automatic")} disabled={operationBusy}>自动研究</button>
               </div>
               <div className="backtest-ml-schedule">
-                <strong>{modelOperations?.control.trigger_mode === "automatic" ? "每周六 09:30 自动评估新截止日" : "仅在人工点击后运行"}</strong>
-                <span>最多 {integer(modelOperations?.control.max_rows)} 行 · {modelOperations?.control.max_trade_days ?? 420}交易日 · 硬超时 {Math.round((modelOperations?.control.hard_timeout_seconds ?? 900) / 60)}分钟</span>
+                <strong>{modelOperations?.control.trigger_mode === "automatic" ? (modelOperations.control.schedule_frequency === "monthly" ? "每月首个周六 09:30 训练候选版本" : "每周六 09:30 训练候选版本") : "仅在人工点击后运行"}</strong>
+                <span>最多 {integer(modelOperations?.control.max_rows)} 行 · {modelOperations?.control.max_trade_days ?? 1400}交易日 · 硬超时 {Math.round((modelOperations?.control.hard_timeout_seconds ?? 3600) / 60)}分钟</span>
               </div>
               <button className="backtest-ml-run" type="button" onClick={() => void startResearch()} disabled={operationBusy || ["queued", "running"].includes(modelOperations?.latest_run?.status ?? "")}>{operationBusy ? "提交中" : "立即运行一次"}</button>
+              <button className="backtest-ml-run is-secondary" type="button" onClick={() => void reviewFrozenHorizons()} disabled={operationBusy || !modelOperations?.latest_run || modelOperations.latest_run.status !== "succeeded"}>复核冻结窗口</button>
               <div className="backtest-ml-trade-lock"><span>交易执行</span><strong>全面禁止自动买卖</strong><em>只输出研究证据，由人决定、由人操作</em></div>
             </div>
 
@@ -764,7 +1264,7 @@ export function BacktestCenterWorkspace() {
                 <span>阶段 {modelOperations.latest_run.stage}</span>
                 <span>样本 {integer(modelOperations.latest_run.sample_row_count)} 行</span>
                 <span>训练 / 验证 / 测试 {integer(modelOperations.latest_run.train_row_count)} / {integer(modelOperations.latest_run.validation_row_count)} / {integer(modelOperations.latest_run.test_row_count)}</span>
-                <span>20日隔离带 × 2</span>
+                <span>{modelOperations.latest_run.purge_trade_days}日隔离带 × 2</span>
               </div>
               {modelOperations.latest_run.error_message ? <p>{modelOperations.latest_run.error_message}</p> : null}
             </div> : <p className="backtest-empty">尚未运行真实数据挑战模型。运行时不会改写线性基线，也不会生成交易指令。</p>}
@@ -775,19 +1275,19 @@ export function BacktestCenterWorkspace() {
                 <b>{modelOperations?.latest_inference?.status === "succeeded" ? "评分已形成" : modelOperations?.latest_inference?.status === "running" ? `推理中 ${modelOperations.latest_inference.progress_percent}%` : modelOperations?.latest_inference?.status === "queued" ? "等待工作进程" : modelOperations?.latest_inference?.status === "failed" ? "推理失败" : "等待首轮推理"}</b>
               </header>
               <div className="backtest-ml-clock-grid">
-                <div><span>历史测试成熟截止</span><strong>{modelOperations?.latest_run?.test_end ?? "—"}</strong><em>需要已实现的20日未来收益标签</em></div>
+                <div><span>历史测试成熟截止</span><strong>{modelOperations?.latest_run?.test_end ?? "—"}</strong><em>5/20/60日标签共同成熟口径</em></div>
                 <div><span>最新因子评分日</span><strong>{modelOperations?.latest_inference?.factor_trade_date ?? "—"}</strong><em>不等待未来收益即可推理</em></div>
                 <div><span>信号可用日</span><strong>{modelOperations?.latest_inference?.signal_available_date ?? "—"}</strong><em>用于下一交易日人工研判</em></div>
                 <div><span>评分覆盖</span><strong>{modelOperations?.latest_inference ? `${integer(modelOperations.latest_inference.security_count)}只 / ${integer(modelOperations.latest_inference.score_row_count)}行` : "—"}</strong><em>{modelOperations?.latest_inference ? `${Number(modelOperations.latest_inference.coverage_ratio).toFixed(1)}% · ${modelOperations.latest_inference.algorithm_count}个模型` : "等待可重载模型制品"}</em></div>
               </div>
-              {modelOperations?.latest_score_summaries?.length ? <div className="backtest-ml-inference-models">{modelOperations.latest_score_summaries.map((item) => <span key={item.algorithm_code}><b>{item.algorithm_code === "lightgbm_lambdarank" ? "LightGBM" : "XGBoost"}</b>{item.security_count}只 · {item.model_version}</span>)}</div> : null}
+              {modelOperations?.latest_score_summaries?.length ? <div className="backtest-ml-inference-models">{modelOperations.latest_score_summaries.map((item) => <span key={item.algorithm_code}><b>{researchModelLabel(item.algorithm_code)}</b>{item.security_count}只 · {item.model_version}</span>)}</div> : null}
               <p>测试成熟日与最新评分日是两只时钟：前者检验过去是否有效，后者保证每天使用最新可用数据；二者混用会产生未来数据泄露。</p>
               {modelOperations?.latest_inference?.error_message ? <em className="backtest-ml-inference-error">{modelOperations.latest_inference.error_message}</em> : null}
             </div>
 
             {modelOperations?.latest_results?.length ? <div className="backtest-ml-results">
               {modelOperations.latest_results.map((result) => <article key={result.algorithm_code} data-verdict={result.verdict ?? "failed"}>
-                <header><div><span>{result.algorithm_code === "lightgbm_lambdarank" ? "PRIMARY" : "AUXILIARY"}</span><h3>{result.algorithm_code === "lightgbm_lambdarank" ? "LightGBM LambdaRank" : "XGBoost Ranker"}</h3></div><b>{result.status === "failed" ? "训练失败" : result.verdict === "promising" ? "值得继续" : result.verdict === "mixed" ? "混合证据" : "较弱证据"}</b></header>
+                <header><div><span>{result.algorithm_code === "lightgbm_lambdarank" ? "PRIMARY · 20D" : "AUXILIARY RESEARCH"}</span><h3>{researchModelLabel(result.algorithm_code)}</h3></div><b>{result.status === "failed" ? "训练失败" : result.verdict === "promising" ? "值得继续" : result.verdict === "mixed" ? "混合证据" : "较弱证据"}</b></header>
                 {result.status === "succeeded" ? <>
                   <div className="backtest-ml-scorecard">
                     <div><span>预测质量</span><strong>{result.performance_scorecard.prediction_quality ?? 0}</strong></div>
@@ -799,11 +1299,34 @@ export function BacktestCenterWorkspace() {
                   <div className="backtest-ml-metrics">
                     <p><span>验证 RankIC</span><b>{percent(result.metrics.validation?.mean_rank_ic)}</b><span>测试 RankIC</span><b>{percent(result.metrics.test?.mean_rank_ic)}</b></p>
                     <p><span>验证成本后代理</span><b>{percent(result.metrics.validation?.mean_top20_return_after_cost_proxy)}</b><span>测试成本后代理</span><b>{percent(result.metrics.test?.mean_top20_return_after_cost_proxy)}</b></p>
+                    <p><span>验证集 Early Stopping</span><b>{result.metrics.training ? `${result.metrics.training.best_tree_count}/${result.metrics.training.maximum_iterations} 棵` : "旧制品未记录"}</b><span>验证 NDCG@20</span><b>{result.metrics.training ? Number(result.metrics.training.best_validation_score).toFixed(4) : "—"}</b></p>
+                    <p><span>早停轨迹诊断</span><b>{earlyStopDiagnosisLabel(result.metrics.training?.early_stop_diagnosis?.diagnosis_code)}</b><span>自动调参</span><b>禁止</b></p>
+                    <p><span>预测周期</span><b>{result.metrics.horizon_days ? `${result.metrics.horizon_days}日` : "20日"}</b><span>有限选参</span><b>{result.metrics.parameter_search ? `${result.metrics.parameter_search.selected_trial_code} / ${result.metrics.parameter_search.trial_budget}组` : "固定参数"}</b></p>
                   </div>
-                  <footer>{result.algorithm_code === "lightgbm_lambdarank" ? "主模型仅负责研究排序" : "辅助模型仅提供交叉核验"} · 不授权交易 · 指纹 {result.artifact_checksum ? shortFingerprint(result.artifact_checksum) : "—"}</footer>
+                  <footer>{result.algorithm_code === "lightgbm_lambdarank" ? "20日主模型负责候选池排序" : "辅助周期仅提供交叉核验"} · 验证集选参 / 测试集封存 · 不授权交易 · 指纹 {result.artifact_checksum ? shortFingerprint(result.artifact_checksum) : "—"}</footer>
                 </> : <p>{result.error_message ?? "未生成模型证据"}</p>}
               </article>)}
             </div> : null}
+            {horizonStability?.status === "succeeded" ? <section className="backtest-fair-comparison backtest-horizon-stability">
+              <header>
+                <div><span>FROZEN 5D / 20D / 60D · NON-OVERLAP</span><h3>多周期LightGBM稳定性复核</h3></div>
+                <b>{horizonStability.window_count}个窗口 · {horizonStability.summary.assessment === "cross_horizon_stable" ? "跨周期稳定" : horizonStability.summary.assessment === "horizon_divergence" ? "周期存在分歧" : "混合但可观察"}</b>
+              </header>
+              <div className="backtest-fair-grid">
+                {(horizonStability.summary.horizons ?? []).map((item) => <article key={item.algorithm_code}>
+                  <span>{item.horizon_days}日冻结模型 · {item.assessment === "stable_positive" ? "多数窗口同向" : item.assessment === "weak" ? "弱证据" : "混合证据"}</span>
+                  <strong className={item.median_rank_ic >= 0 ? "is-positive" : "is-negative"}>{percent(item.median_rank_ic)}</strong>
+                  <dl>
+                    <div><dt>RankIC为正</dt><dd>{item.positive_rank_ic_windows}/{item.window_count}</dd></div>
+                    <div><dt>成本代理为正</dt><dd>{item.positive_cost_proxy_windows}/{item.window_count}</dd></div>
+                    <div><dt>最差RankIC</dt><dd>{percent(item.worst_rank_ic)}</dd></div>
+                    <div><dt>NDCG@20中位</dt><dd>{item.median_ndcg_at_20.toFixed(4)}</dd></div>
+                  </dl>
+                  <em>固定参数 · 测试集未参与选参</em>
+                </article>)}
+              </div>
+              <footer>{horizonStability.summary.boundary} · 指纹 {horizonStability.evidence_fingerprint ? shortFingerprint(horizonStability.evidence_fingerprint) : "—"}</footer>
+            </section> : null}
             {fairComparison ? <section className="backtest-fair-comparison">
               <header>
                 <div><span>SAME DATE · SAME GATE · SAME COST</span><h3>中期20日三模型公平回测</h3></div>
@@ -826,6 +1349,180 @@ export function BacktestCenterWorkspace() {
                 })}
               </div>
               <footer>只替换评分来源；不自动替换Champion，不授权调仓或买卖。</footer>
+            </section> : null}
+            {portfolioAttribution ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
+              <header>
+                <div><span>RANKING → PORTFOLIO · IMMUTABLE EVIDENCE</span><h3>排序到组合的传导归因</h3></div>
+                <b>同一183日窗口 · 不改模型与排名</b>
+              </header>
+              <div className="backtest-fair-grid">
+                {portfolioAttribution.items.map((item) => {
+                  const modelLabel = item.signal_source === "linear_factor" ? "线性基线" : item.signal_source === "lightgbm_lambdarank" ? "LightGBM主模型" : "XGBoost辅助";
+                  const upState = item.market_beta.market_state_evidence.find((state) => state.state === "market_up");
+                  const industry = item.portfolio_construction.industry_concentration;
+                  return <article key={item.signal_source}>
+                    <span>{modelLabel} · 证据分类</span>
+                    <strong className={Number(item.return_transmission.active_return) >= 0 ? "is-positive" : "is-negative"}>{percent(item.return_transmission.active_return)}</strong>
+                    <dl>
+                      <div><dt>市场Beta</dt><dd>{item.market_beta.beta === null ? "—" : Number(item.market_beta.beta).toFixed(2)}</dd></div>
+                      <div><dt>上涨日平均主动</dt><dd>{percent(upState?.mean_active_return)}</dd></div>
+                      <div><dt>平均现金</dt><dd>{percent(item.portfolio_construction.average_cash_weight)}</dd></div>
+                      <div><dt>平均第一行业</dt><dd>{percent(industry.average_top_industry_weight)}</dd></div>
+                      <div><dt>行业有效数</dt><dd>{Number(industry.effective_industry_count).toFixed(1)}</dd></div>
+                      <div><dt>成本/初始资金</dt><dd>{percent(item.turnover_and_cost.cost_share_of_initial_capital)}</dd></div>
+                    </dl>
+                    <em>{item.evidence_findings.map(attributionFindingLabel).join(" · ")}</em>
+                  </article>;
+                })}
+              </div>
+              <footer>{portfolioAttribution.next_research_step}</footer>
+            </section> : null}
+            {portBetaComparison ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
+              <header>
+                <div><span>PORT-BETA-R1 · SINGLE VARIABLE</span><h3>上涨参与约束对照</h3></div>
+                <b>{portBetaComparison.assessment === "promising" ? "相对证据改善" : portBetaComparison.assessment === "mixed" ? "证据混合" : "证据无效"}</b>
+              </header>
+              <div className="backtest-fair-grid">
+                <article>
+                  <span>原始 LightGBM Top30</span>
+                  <strong>{portBetaComparison.evidence.baseline.realized_internal_beta === null ? "—" : Number(portBetaComparison.evidence.baseline.realized_internal_beta).toFixed(2)}</strong>
+                  <dl>
+                    <div><dt>主动收益</dt><dd>{percent(portBetaComparison.evidence.baseline.active_return)}</dd></div>
+                    <div><dt>最大回撤</dt><dd>{percent(portBetaComparison.evidence.baseline.maximum_drawdown)}</dd></div>
+                    <div><dt>累计换手</dt><dd>{Number(portBetaComparison.evidence.baseline.turnover).toFixed(2)}×</dd></div>
+                    <div><dt>交易成本</dt><dd>¥{Number(portBetaComparison.evidence.baseline.transaction_cost_cny).toLocaleString("zh-CN")}</dd></div>
+                  </dl>
+                  <em>冻结模型、原始分数与原始排名</em>
+                </article>
+                <article>
+                  <span>Top60内最少Beta替换</span>
+                  <strong>{portBetaComparison.evidence.candidate.realized_internal_beta === null ? "—" : Number(portBetaComparison.evidence.candidate.realized_internal_beta).toFixed(2)}</strong>
+                  <dl>
+                    <div><dt>主动收益变化</dt><dd>{percent(portBetaComparison.evidence.delta.active_return)}</dd></div>
+                    <div><dt>回撤变化</dt><dd>{percent(portBetaComparison.evidence.delta.maximum_drawdown)}</dd></div>
+                    <div><dt>平均替换</dt><dd>{Number(portBetaComparison.evidence.constraint_audit.average_replacements).toFixed(1)}只</dd></div>
+                    <div><dt>约束覆盖</dt><dd>{portBetaComparison.evidence.constraint_audit.satisfied_count}/{portBetaComparison.evidence.constraint_audit.rebalance_count}</dd></div>
+                  </dl>
+                  <em>目标Beta 0.80 · 最低证据覆盖 {portBetaComparison.evidence.constraint_audit.minimum_evidence_security_count}只</em>
+                </article>
+              </div>
+              <footer>只改变组合形成约束，不改LightGBM参数和原始排名；不要求收益为正，不授权自动交易。</footer>
+            </section> : null}
+            {portBetaDiagnostic ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
+              <header>
+                <div><span>PORT-BETA · READ-ONLY DIAGNOSTIC</span><h3>上涨参与暴露分布诊断</h3></div>
+                <b>{portBetaDiagnostic.signal_date_count} 个真实调仓日</b>
+              </header>
+              <div className="backtest-fair-grid">
+                <article>
+                  <span>Beta 0.80 容量可达次数</span>
+                  <strong>{portBetaDiagnostic.diagnostic.aggregate.feasible_rebalances.top60}/{portBetaDiagnostic.signal_date_count}</strong>
+                  <dl>
+                    <div><dt>Top60</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.feasible_rebalances.top60}</dd></div>
+                    <div><dt>Top120</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.feasible_rebalances.top120}</dd></div>
+                    <div><dt>完整合格集</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.feasible_rebalances.full}</dd></div>
+                    <div><dt>排名-Beta相关</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.mean_rank_beta_pearson === null ? "—" : Number(portBetaDiagnostic.diagnostic.aggregate.mean_rank_beta_pearson).toFixed(3)}</dd></div>
+                  </dl>
+                  <em>正相关表示高Beta证券更常出现在靠后名次</em>
+                </article>
+                <article>
+                  <span>诊断结论</span>
+                  <strong>{portBetaDiagnostic.diagnostic.aggregate.findings.includes("market_universe_capacity_gap") ? "市场容量不足" : portBetaDiagnostic.diagnostic.aggregate.findings.includes("top60_truncation_gap") ? "Top60存在截断" : portBetaDiagnostic.diagnostic.aggregate.findings.includes("model_ranking_beta_tilt") ? "排序存在Beta倾斜" : "无单一主导缺口"}</strong>
+                  <dl>
+                    <div><dt>市场容量</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.findings.includes("market_universe_capacity_gap") ? "存在缺口" : "非主因"}</dd></div>
+                    <div><dt>Top60截断</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.findings.includes("top60_truncation_gap") ? "存在" : "未确认"}</dd></div>
+                    <div><dt>Top120截断</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.findings.includes("top120_truncation_gap") ? "存在" : "未确认"}</dd></div>
+                    <div><dt>模型排序倾斜</dt><dd>{portBetaDiagnostic.diagnostic.aggregate.findings.includes("model_ranking_beta_tilt") ? "存在" : "未确认"}</dd></div>
+                  </dl>
+                  <em>证据指纹 {shortFingerprint(portBetaDiagnostic.evidence_fingerprint)}</em>
+                </article>
+              </div>
+              <footer>只读诊断：不改参数、分数、排名和组合成员；Top120与完整候选集仅用于解释失败原因，不授权扩池或自动交易。</footer>
+            </section> : null}
+            {portBetaAttribution ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
+              <header>
+                <div><span>FROZEN LIGHTGBM · BETA ATTRIBUTION</span><h3>低Beta倾向因子归因</h3></div>
+                <b>{portBetaAttribution.signal_date_count} 个真实调仓日</b>
+              </header>
+              <div className="backtest-fair-grid">
+                <article>
+                  <span>模型分数与Beta平均相关</span>
+                  <strong>{portBetaAttribution.attribution.aggregate.mean_model_score_beta_pearson === null ? "—" : Number(portBetaAttribution.attribution.aggregate.mean_model_score_beta_pearson).toFixed(3)}</strong>
+                  <dl>
+                    {portBetaAttribution.attribution.aggregate.factors.slice(0, 3).map((factor) => <div key={factor.feature}>
+                      <dt>{factor.label}</dt>
+                      <dd>{factor.mean_shap_beta_pearson === null ? "—" : Number(factor.mean_shap_beta_pearson).toFixed(3)}</dd>
+                    </div>)}
+                  </dl>
+                  <em>负值表示该模型贡献更偏向低Beta证券</em>
+                </article>
+                <article>
+                  <span>持续传导线索</span>
+                  <strong>{portBetaAttribution.attribution.aggregate.low_beta_drivers.length} 项</strong>
+                  <dl>
+                    {portBetaAttribution.attribution.aggregate.factors.map((factor) => <div key={factor.feature}>
+                      <dt>{factor.label}</dt>
+                      <dd>{factor.low_beta_date_count}/{portBetaAttribution.signal_date_count} · {factor.mean_importance_share === null ? "—" : percent(factor.mean_importance_share)}</dd>
+                    </div>)}
+                  </dl>
+                  <em>次数为低Beta方向窗口；百分比为模型平均绝对贡献占比</em>
+                </article>
+              </div>
+              <footer>SHAP与相关性仅用于解释冻结模型，不等于因果；本诊断不调参、不改分数、排名、候选池或组合，自动交易仍关闭。</footer>
+            </section> : null}
+            {lightgbmAblation ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
+              <header>
+                <div><span>PREREGISTERED ABLATION · VALIDATION ONLY</span><h3>LightGBM单变量消融复核</h3></div>
+                <b>{lightgbmAblation.summary.future_observation_candidates.length}/{lightgbmAblation.candidate_count} 通过验证门槛</b>
+              </header>
+              <div className="backtest-fair-grid">
+                {lightgbmAblation.summary.items.map((item) => {
+                  const featureLabel = item.removed_feature === "liquidity_20_neutralized" ? "移除20日流动性" : "移除对数总市值";
+                  return <article key={item.candidate_code}>
+                    <span>{item.candidate_code} · {featureLabel}</span>
+                    <strong className={item.validation_gate_passed ? "is-positive" : "is-negative"}>{item.validation_gate_passed ? "可进入未来观察" : "验证拒绝"}</strong>
+                    <dl>
+                      <div><dt>验证RankIC变化</dt><dd>{Number(item.validation_deltas.mean_rank_ic) >= 0 ? "+" : ""}{Number(item.validation_deltas.mean_rank_ic).toFixed(4)}</dd></div>
+                      <div><dt>验证NDCG变化</dt><dd>{Number(item.validation_deltas.mean_ndcg_at_20) >= 0 ? "+" : ""}{Number(item.validation_deltas.mean_ndcg_at_20).toFixed(4)}</dd></div>
+                      <div><dt>成本后代理变化</dt><dd>{percent(item.validation_deltas.mean_top20_return_after_cost_proxy)}</dd></div>
+                      <div><dt>Beta倾向变化</dt><dd>{item.beta_diagnostic.change_toward_higher_beta === null ? "—" : `${Number(item.beta_diagnostic.change_toward_higher_beta) >= 0 ? "+" : ""}${Number(item.beta_diagnostic.change_toward_higher_beta).toFixed(3)}`}</dd></div>
+                    </dl>
+                    <em>固定参数 · Early Stopping {item.best_tree_count}棵 · 测试与Beta诊断不参与选择</em>
+                  </article>;
+                })}
+              </div>
+              <footer>两个直接删因子候选均未获放行；现有LightGBM主模型、特征、分数和生产排名保持不变，自动交易继续关闭。</footer>
+            </section> : null}
+            {portBetaSoftAdjustment ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
+              <header>
+                <div><span>PORT-BETA-SOFT-R1 · FIXED 90/10 BLEND</span><h3>温和Beta软校正公平对照</h3></div>
+                <b>{portBetaSoftAdjustment.assessment === "promising" ? "达到预注册门槛" : portBetaSoftAdjustment.assessment === "mixed" ? "方向有效，幅度不足" : portBetaSoftAdjustment.assessment === "rejected" ? "未改善Beta" : "证据无效"}</b>
+              </header>
+              <div className="backtest-fair-grid">
+                <article>
+                  <span>冻结 LightGBM Top30</span>
+                  <strong>{portBetaSoftAdjustment.evidence.baseline.realized_internal_beta === null ? "—" : Number(portBetaSoftAdjustment.evidence.baseline.realized_internal_beta).toFixed(3)}</strong>
+                  <dl>
+                    <div><dt>主动收益</dt><dd>{percent(portBetaSoftAdjustment.evidence.baseline.active_return)}</dd></div>
+                    <div><dt>最大回撤</dt><dd>{percent(portBetaSoftAdjustment.evidence.baseline.maximum_drawdown)}</dd></div>
+                    <div><dt>累计换手</dt><dd>{Number(portBetaSoftAdjustment.evidence.baseline.turnover).toFixed(2)}×</dd></div>
+                    <div><dt>交易成本</dt><dd>¥{Number(portBetaSoftAdjustment.evidence.baseline.transaction_cost_cny).toLocaleString("zh-CN")}</dd></div>
+                  </dl>
+                  <em>原始模型参数、分数、排名和Top60范围均冻结</em>
+                </article>
+                <article>
+                  <span>90%模型分位 + 10%历史Beta分位</span>
+                  <strong>{portBetaSoftAdjustment.evidence.candidate.realized_internal_beta === null ? "—" : Number(portBetaSoftAdjustment.evidence.candidate.realized_internal_beta).toFixed(3)}</strong>
+                  <dl>
+                    <div><dt>实现Beta变化</dt><dd>{Number(portBetaSoftAdjustment.evidence.delta.realized_internal_beta) >= 0 ? "+" : ""}{Number(portBetaSoftAdjustment.evidence.delta.realized_internal_beta).toFixed(3)}</dd></div>
+                    <div><dt>主动收益变化</dt><dd>{percent(portBetaSoftAdjustment.evidence.delta.active_return)}</dd></div>
+                    <div><dt>回撤变化</dt><dd>{percent(portBetaSoftAdjustment.evidence.delta.maximum_drawdown)}</dd></div>
+                    <div><dt>平均替换</dt><dd>{Number(portBetaSoftAdjustment.evidence.soft_adjustment_audit.average_replacements).toFixed(1)}只</dd></div>
+                  </dl>
+                  <em>12次调仓 · 最低证据覆盖 {portBetaSoftAdjustment.evidence.soft_adjustment_audit.minimum_evidence_security_count}只 · 未搜索权重</em>
+                </article>
+              </div>
+              <footer>真实结果仅为 mixed：Beta方向改善但未达到 +0.05 预注册底线；不事后加大权重，不改主模型，不授权自动交易。</footer>
             </section> : null}
             {modelStability ? <section className="backtest-fair-comparison">
               <header>

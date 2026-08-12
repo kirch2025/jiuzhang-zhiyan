@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import platform
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from importlib.metadata import version as package_version
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -14,6 +16,10 @@ from .config_store import EncryptedBootstrapStore
 from .database import open_database
 from .migrations import apply_migrations
 from .model_research_runtime import runtime_available
+from .research_asset_governance_service import (
+    FROZEN_LIFECYCLE_STATUSES,
+    canonical_fingerprint,
+)
 
 FEATURE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("momentum_20", "momentum_20_neutralized"),
@@ -22,10 +28,31 @@ FEATURE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("liquidity_20", "liquidity_20_neutralized"),
     ("size_log_mv", "size_log_mv_neutralized"),
 )
-ALGORITHMS = ("lightgbm_lambdarank", "xgboost_ranker")
+LIGHTGBM_ALGORITHMS = (
+    "lightgbm_lambdarank_5d",
+    "lightgbm_lambdarank",
+    "lightgbm_lambdarank_60d",
+)
+ALGORITHMS = (*LIGHTGBM_ALGORITHMS, "xgboost_ranker")
+ALGORITHM_HORIZONS = {
+    "lightgbm_lambdarank_5d": 5,
+    "lightgbm_lambdarank": 20,
+    "lightgbm_lambdarank_60d": 60,
+    "xgboost_ranker": 20,
+}
+LABEL_COLUMNS = {
+    5: ("forward_return_5", "label_5_available_date"),
+    20: ("forward_return_20", "label_20_available_date"),
+    60: ("forward_return_60", "label_60_available_date"),
+}
 RESEARCH_SEED = 20260808
 MINIMUM_AMOUNT_CNY = 20_000_000
 ROUND_TRIP_COST_BPS = 30.0
+EARLY_STOPPING_ROUNDS = 20
+RANKING_EVAL_METRIC = "ndcg@20"
+TRAINING_PROTOCOL_VERSION = "jz-ranker-validation-early-stop-v2.0"
+EARLY_STOP_DIAGNOSIS_VERSION = "jz-early-stop-diagnosis-v1.0"
+LONG_WINDOW_PROFILE_VERSION = "jz-long-window-3y-train-v1.0"
 LIGHTGBM_PARAMETERS: dict[str, Any] = {
     "objective": "lambdarank",
     "n_estimators": 180,
@@ -36,12 +63,49 @@ LIGHTGBM_PARAMETERS: dict[str, Any] = {
     "subsample": 0.80,
     "colsample_bytree": 0.80,
     "reg_lambda": 1.0,
+    "lambdarank_truncation_level": 23,
     "random_state": RESEARCH_SEED,
     "n_jobs": 4,
     "verbosity": -1,
 }
+LIGHTGBM_PARAMETER_TRIALS: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("P0_BASELINE", {}),
+    (
+        "P1_COMPACT_REGULARIZED",
+        {
+            "num_leaves": 15,
+            "max_depth": 4,
+            "min_child_samples": 120,
+            "reg_lambda": 2.0,
+        },
+    ),
+    (
+        "P2_BALANCED_SLOW",
+        {
+            "n_estimators": 260,
+            "learning_rate": 0.03,
+            "num_leaves": 31,
+            "max_depth": 6,
+            "min_child_samples": 80,
+            "reg_lambda": 2.0,
+        },
+    ),
+    (
+        "P3_SHALLOW_DIVERSIFIED",
+        {
+            "num_leaves": 23,
+            "max_depth": 5,
+            "min_child_samples": 100,
+            "subsample": 0.90,
+            "colsample_bytree": 0.70,
+            "reg_lambda": 3.0,
+        },
+    ),
+)
+PARAMETER_SEARCH_PROTOCOL_VERSION = "jz-lgbm-preregistered-grid-v1.0"
 XGBOOST_PARAMETERS: dict[str, Any] = {
     "objective": "rank:ndcg",
+    "eval_metric": RANKING_EVAL_METRIC,
     "n_estimators": 180,
     "learning_rate": 0.05,
     "max_depth": 6,
@@ -49,6 +113,9 @@ XGBOOST_PARAMETERS: dict[str, Any] = {
     "subsample": 0.80,
     "colsample_bytree": 0.80,
     "reg_lambda": 1.0,
+    "lambdarank_pair_method": "topk",
+    "lambdarank_num_pair_per_sample": 23,
+    "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
     "tree_method": "hist",
     "random_state": RESEARCH_SEED,
     "n_jobs": 4,
@@ -195,7 +262,10 @@ class ModelResearchService:
                 "latest_inference": dict(latest_inference) if latest_inference else None,
                 "latest_score_summaries": score_summaries,
                 "boundary": (
-                    "历史测试只使用已成熟20日标签；最新因子日由冻结制品独立推理。"
+                    "5日、20日、60日LightGBM使用同一历史时点切分和各自已成熟标签；"
+                    "每周期仅运行预注册固定参数预算，以验证集选优，封存测试集不参与选参。"
+                    "20日LightGBM仍是候选池正式主排序，5日与60日仅作多周期研究证据；"
+                    "最新因子日由冻结制品独立推理。"
                     "自动模式仅允许排队训练、推理和绩效评估；"
                     "模型晋级、组合调仓、买入、卖出和下单全部必须人工决定并在系统外人工执行。"
                 ),
@@ -240,15 +310,19 @@ class ModelResearchService:
                 raise ModelResearchError("已有模型研究任务排队或运行，请勿重复启动")
             cutoff = connection.execute(
                 """
-                select max(label_20_available_date) as data_cutoff
+                select max(label_60_available_date) as data_cutoff
                 from daily_forward_return_label
-                where forward_return_20 is not null
+                where forward_return_5 is not null
+                  and forward_return_20 is not null
+                  and forward_return_60 is not null
+                  and label_5_available_date is not null
                   and label_20_available_date is not null
+                  and label_60_available_date is not null
                 """
             ).fetchone()
             data_cutoff = cutoff["data_cutoff"] if cutoff else None
             if not isinstance(data_cutoff, date):
-                raise ModelResearchError("尚无可用于20日标签研究的真实数据")
+                raise ModelResearchError("尚无可用于5日、20日、60日共同研究的成熟真实标签")
             if trigger_mode == "automatic":
                 exists = connection.execute(
                     """
@@ -269,6 +343,7 @@ class ModelResearchService:
                 raise ModelResearchError("LightGBM与XGBoost研究运行时均不可用")
             job_id = uuid4()
             run_id = uuid4()
+            purge_trade_days = 60
             parameters = {
                 "trigger_mode": trigger_mode,
                 "algorithms": algorithms,
@@ -277,12 +352,66 @@ class ModelResearchService:
                 "per_day_cap": int(control["per_day_cap"]),
                 "hard_timeout_seconds": int(control["hard_timeout_seconds"]),
                 "data_cutoff": data_cutoff.isoformat(),
-                "purge_trade_days": 20,
+                "horizons": [5, 20, 60],
+                "common_split": True,
+                "purge_trade_days": purge_trade_days,
+                "parameter_search_protocol": PARAMETER_SEARCH_PROTOCOL_VERSION,
+                "training_profile_version": LONG_WINDOW_PROFILE_VERSION,
+                "lightgbm_trial_codes": [code for code, _ in LIGHTGBM_PARAMETER_TRIALS],
+                "lightgbm_trial_budget_per_horizon": len(LIGHTGBM_PARAMETER_TRIALS),
+                "parameter_selection_set": "validation",
+                "sealed_test_used_for_selection": False,
                 "minimum_amount_cny": MINIMUM_AMOUNT_CNY,
                 "round_trip_cost_bps": ROUND_TRIP_COST_BPS,
                 "seed": RESEARCH_SEED,
                 "automatic_execution_allowed": False,
             }
+            if trigger_mode == "automatic":
+                program = connection.execute(
+                    """
+                    select id, lifecycle_status, automatic_schedule_allowed
+                    from research_asset
+                    where asset_key='program:model-research-challenge'
+                    order by updated_at desc
+                    limit 1
+                    """
+                ).fetchone()
+                if program is None:
+                    raise ModelResearchError("模型研究计划尚未登记，自动调度已冻结")
+                if (
+                    str(program["lifecycle_status"]) in FROZEN_LIFECYCLE_STATUSES
+                    or not program["automatic_schedule_allowed"]
+                ):
+                    raise ModelResearchError("模型研究计划当前不允许自动调度")
+                execution_fingerprint = canonical_fingerprint(
+                    {
+                        "program": "model_research_challenge",
+                        "data_cutoff": data_cutoff,
+                        "algorithms": algorithms,
+                        "parameters": parameters,
+                    }
+                )
+                claim_id = uuid4()
+                claimed = connection.execute(
+                    """
+                    insert into research_execution_claim(
+                        id, asset_id, execution_kind, evidence_fingerprint,
+                        claim_status, requested_by
+                    ) values (%s, %s, 'bounded_model_training', %s,
+                              'claimed', %s)
+                    on conflict(asset_id, execution_kind, evidence_fingerprint)
+                    do nothing
+                    returning id
+                    """,
+                    (
+                        claim_id,
+                        program["id"],
+                        execution_fingerprint,
+                        requested_by,
+                    ),
+                ).fetchone()
+                if claimed is None:
+                    raise ModelResearchError("相同证据指纹的自动模型研究已经登记")
             connection.execute(
                 """
                 insert into sync_job(id, job_type, status, parameters)
@@ -294,15 +423,32 @@ class ModelResearchService:
                 """
                 insert into model_research_run(
                     id, job_id, trigger_mode, status, stage, progress_percent,
-                    data_cutoff, parameters, requested_by,
+                    data_cutoff, purge_trade_days, parameters, requested_by,
                     live_trade_authorized, automatic_execution_allowed
                 ) values (
                     %s, %s, %s, 'queued', 'waiting_for_worker', 0,
-                    %s, %s, %s, false, false
+                    %s, %s, %s, %s, false, false
                 )
                 """,
-                (run_id, job_id, trigger_mode, data_cutoff, Jsonb(parameters), requested_by),
+                (
+                    run_id,
+                    job_id,
+                    trigger_mode,
+                    data_cutoff,
+                    purge_trade_days,
+                    Jsonb(parameters),
+                    requested_by,
+                ),
             )
+            if trigger_mode == "automatic":
+                connection.execute(
+                    """
+                    update research_execution_claim
+                    set claim_status='queued', source_execution_id=%s
+                    where id=%s
+                    """,
+                    (str(run_id), claim_id),
+                )
             connection.commit()
             return run_id
 
@@ -312,6 +458,9 @@ class ModelResearchService:
             return None
         scheduled = _as_time(state.get("scheduled_time") or "09:30")
         if checked_at.weekday() != int(state.get("weekly_day", 5)):
+            return None
+        schedule_frequency = str(state.get("schedule_frequency") or "weekly")
+        if schedule_frequency == "monthly" and checked_at.day > 7:
             return None
         if checked_at.timetz().replace(tzinfo=None) < scheduled:
             return None
@@ -646,18 +795,41 @@ class ModelResearchService:
         features: np.ndarray[Any, np.dtype[np.float64]],
     ) -> np.ndarray[Any, np.dtype[np.float64]]:
         payload = bytes(artifact["artifact_payload"])
+        stored_parameters = dict(artifact.get("hyperparameters") or {})
+        training = dict(stored_parameters.get("_training") or {})
+        best_tree_count = int(training.get("best_tree_count") or 0)
         if artifact["artifact_format"] == "lightgbm_text":
             from lightgbm import Booster as LightGBMBooster
 
             lightgbm_model = LightGBMBooster(model_str=payload.decode("utf-8"))
-            return np.asarray(lightgbm_model.predict(features), dtype=np.float64)
+            if best_tree_count > 0:
+                predictions = lightgbm_model.predict(
+                    features,
+                    num_iteration=best_tree_count,
+                )
+            else:
+                predictions = lightgbm_model.predict(features)
+            return np.asarray(
+                predictions,
+                dtype=np.float64,
+            )
         if artifact["artifact_format"] == "xgboost_ubj":
             from xgboost import Booster as XGBoostBooster
             from xgboost import DMatrix
 
             xgboost_model = XGBoostBooster()
             xgboost_model.load_model(bytearray(payload))
-            return np.asarray(xgboost_model.predict(DMatrix(features)), dtype=np.float64)
+            if best_tree_count > 0:
+                predictions = xgboost_model.predict(
+                    DMatrix(features),
+                    iteration_range=(0, best_tree_count),
+                )
+            else:
+                predictions = xgboost_model.predict(DMatrix(features))
+            return np.asarray(
+                predictions,
+                dtype=np.float64,
+            )
         raise ModelResearchError(f"未知模型制品格式：{artifact['artifact_format']}")
 
     def run_job(self, job_id: UUID) -> None:
@@ -684,16 +856,38 @@ class ModelResearchService:
                 connection.commit()
                 dates, split = self._select_dates(connection, parameters)
                 self._progress(connection, job_id, "loading_bounded_real_data", 12)
-                dataset = self._load_dataset(connection, dates, parameters)
-                train, validation, test = self._split_dataset(dataset, split)
-                self._record_split(connection, job_id, dataset, train, validation, test)
+                datasets: dict[int, ResearchDataset] = {
+                    20: self._load_dataset(connection, dates, parameters, 20)
+                }
+                reference_train, reference_validation, reference_test = self._split_dataset(
+                    datasets[20], split
+                )
+                self._record_split(
+                    connection,
+                    job_id,
+                    datasets[20],
+                    reference_train,
+                    reference_validation,
+                    reference_test,
+                )
                 algorithms = list(parameters.get("algorithms") or [])
                 assessments: list[str] = []
                 succeeded = 0
                 for index, algorithm_code in enumerate(algorithms):
-                    progress = 30 + index * 30
+                    progress = 25 + int(index * 60 / max(1, len(algorithms)))
                     self._progress(connection, job_id, f"training_{algorithm_code}", progress)
                     try:
+                        horizon_days = ALGORITHM_HORIZONS[algorithm_code]
+                        if horizon_days not in datasets:
+                            datasets[horizon_days] = self._load_dataset(
+                                connection,
+                                dates,
+                                parameters,
+                                horizon_days,
+                            )
+                        train, validation, test = self._split_dataset(
+                            datasets[horizon_days], split
+                        )
                         result = self._train_and_evaluate(
                             algorithm_code,
                             train,
@@ -749,6 +943,16 @@ class ModelResearchService:
                         ),
                         job_id,
                     ),
+                )
+                connection.execute(
+                    """
+                    update research_execution_claim
+                    set claim_status='succeeded', completed_at=clock_timestamp()
+                    where execution_kind='bounded_model_training'
+                      and source_execution_id=%s
+                      and claim_status in ('claimed', 'queued', 'running')
+                    """,
+                    (str(run["id"]),),
                 )
                 connection.commit()
             try:
@@ -822,6 +1026,16 @@ class ModelResearchService:
                     run["job_id"],
                 ),
             )
+            connection.execute(
+                """
+                update research_execution_claim
+                set claim_status='succeeded', completed_at=clock_timestamp()
+                where execution_kind='bounded_model_training'
+                  and source_execution_id=%s
+                  and claim_status in ('claimed', 'queued', 'running')
+                """,
+                (str(run_id),),
+            )
             connection.commit()
             return True
 
@@ -834,14 +1048,22 @@ class ModelResearchService:
             """
             select distinct factor_trade_date
             from daily_forward_return_label
-            where forward_return_20 is not null
+            where forward_return_5 is not null
+              and forward_return_20 is not null
+              and forward_return_60 is not null
+              and label_5_available_date is not null
               and label_20_available_date is not null
+              and label_60_available_date is not null
+              and label_5_available_date <= %s
               and label_20_available_date <= %s
+              and label_60_available_date <= %s
               and factor_trade_date <= %s
             order by factor_trade_date desc
             limit %s
             """,
             (
+                parameters["data_cutoff"],
+                parameters["data_cutoff"],
                 parameters["data_cutoff"],
                 parameters["data_cutoff"],
                 int(parameters["max_trade_days"]),
@@ -873,10 +1095,14 @@ class ModelResearchService:
         connection: psycopg.Connection[dict[str, Any]],
         dates: list[date],
         parameters: dict[str, Any],
+        horizon_days: int = 20,
     ) -> ResearchDataset:
+        if horizon_days not in LABEL_COLUMNS:
+            raise ModelResearchError(f"不支持的未来收益周期：{horizon_days}日")
+        return_column, available_column = LABEL_COLUMNS[horizon_days]
         connection.execute("select set_config(%s, %s, true)", ("statement_timeout", "120000"))
         rows = connection.execute(
-            """
+            f"""
             with eligible as (
                 select processed.ts_code, processed.trade_date,
                        processed.momentum_20_neutralized,
@@ -884,7 +1110,7 @@ class ModelResearchService:
                        processed.volatility_20_neutralized,
                        processed.liquidity_20_neutralized,
                        processed.size_log_mv_neutralized,
-                       label.forward_return_20,
+                       label.{return_column} as target_return,
                        row_number() over (
                            partition by processed.trade_date
                            order by bar.amount desc, processed.ts_code
@@ -898,8 +1124,14 @@ class ModelResearchService:
                  and bar.trade_date=processed.trade_date
                 where processed.trade_date = any(%s)
                   and processed.signal_available_date <= label.entry_date
+                  and label.label_5_available_date <= %s
                   and label.label_20_available_date <= %s
+                  and label.label_60_available_date <= %s
+                  and label.{available_column} <= %s
+                  and label.forward_return_5 is not null
                   and label.forward_return_20 is not null
+                  and label.forward_return_60 is not null
+                  and label.{return_column} is not null
                   and bar.amount >= %s
                   and processed.momentum_20_neutralized is not null
                   and processed.reversal_5_neutralized is not null
@@ -915,6 +1147,9 @@ class ModelResearchService:
             (
                 dates,
                 parameters["data_cutoff"],
+                parameters["data_cutoff"],
+                parameters["data_cutoff"],
+                parameters["data_cutoff"],
                 int(parameters["minimum_amount_cny"]),
                 int(parameters["per_day_cap"]),
                 int(parameters["max_rows"]),
@@ -927,7 +1162,7 @@ class ModelResearchService:
             [[float(row[column]) for column in feature_names] for row in rows],
             dtype=np.float64,
         )
-        returns = np.asarray([float(row["forward_return_20"]) for row in rows], dtype=np.float64)
+        returns = np.asarray([float(row["target_return"]) for row in rows], dtype=np.float64)
         ordered_dates = sorted({row["trade_date"] for row in rows})
         date_to_qid = {item: index for index, item in enumerate(ordered_dates)}
         qids = np.asarray([date_to_qid[row["trade_date"]] for row in rows], dtype=np.int64)
@@ -1021,31 +1256,120 @@ class ModelResearchService:
         per_day_cap: int,
     ) -> dict[str, Any]:
         train_groups = np.bincount(train.qids).tolist()
-        if algorithm_code == "lightgbm_lambdarank":
+        parameter_trials: list[dict[str, Any]] = []
+        if algorithm_code in LIGHTGBM_ALGORITHMS:
             from lightgbm import LGBMRanker, early_stopping
 
-            hyperparameters = LIGHTGBM_PARAMETERS
-            model: Any = LGBMRanker(**hyperparameters)
-            model.fit(
-                train.features,
-                train.relevance,
-                group=train_groups,
-                eval_set=[(validation.features, validation.relevance)],
-                eval_group=[np.bincount(validation.qids).tolist()],
-                eval_at=[20],
-                callbacks=[early_stopping(20, verbose=False)],
-            )
+            model = None
+            hyperparameters: dict[str, Any] = {}
+            selected_score = float("-inf")
+            selected_trial_code = ""
+            for trial_order, (trial_code, overrides) in enumerate(
+                LIGHTGBM_PARAMETER_TRIALS,
+                start=1,
+            ):
+                trial_parameters = {**LIGHTGBM_PARAMETERS, **overrides}
+                try:
+                    candidate: Any = LGBMRanker(**trial_parameters)
+                    candidate.fit(
+                        train.features,
+                        train.relevance,
+                        group=train_groups,
+                        eval_X=validation.features,
+                        eval_y=validation.relevance,
+                        eval_group=[np.bincount(validation.qids).tolist()],
+                        eval_at=[20, 50],
+                        callbacks=[
+                            early_stopping(
+                                EARLY_STOPPING_ROUNDS,
+                                first_metric_only=True,
+                                verbose=False,
+                            )
+                        ],
+                    )
+                    validation_score = float(
+                        candidate.best_score_.get("valid_0", {}).get(
+                            RANKING_EVAL_METRIC,
+                            0.0,
+                        )
+                    )
+                    best_tree_count = int(candidate.best_iteration_)
+                    parameter_trials.append(
+                        {
+                            "trial_code": trial_code,
+                            "trial_order": trial_order,
+                            "parameters": trial_parameters,
+                            "optimization_metric": RANKING_EVAL_METRIC,
+                            "validation_score": round(validation_score, 10),
+                            "best_tree_count": best_tree_count,
+                            "selected": False,
+                            "test_used_for_selection": False,
+                            "status": "succeeded",
+                        }
+                    )
+                    if validation_score > selected_score:
+                        selected_score = validation_score
+                        selected_trial_code = trial_code
+                        hyperparameters = trial_parameters
+                        model = candidate
+                except Exception as exc:
+                    parameter_trials.append(
+                        {
+                            "trial_code": trial_code,
+                            "trial_order": trial_order,
+                            "parameters": trial_parameters,
+                            "optimization_metric": RANKING_EVAL_METRIC,
+                            "validation_score": None,
+                            "best_tree_count": None,
+                            "selected": False,
+                            "test_used_for_selection": False,
+                            "status": "failed",
+                            "error_message": str(exc)[:1000],
+                        }
+                    )
+            if model is None:
+                raise ModelResearchError(
+                    f"{algorithm_code}的预注册有限参数试验全部失败"
+                )
+            for trial in parameter_trials:
+                trial["selected"] = trial["trial_code"] == selected_trial_code
         elif algorithm_code == "xgboost_ranker":
             from xgboost import XGBRanker
 
             hyperparameters = XGBOOST_PARAMETERS
             model = XGBRanker(**hyperparameters)
-            model.fit(train.features, train.relevance, qid=train.qids, verbose=False)
+            model.fit(
+                train.features,
+                train.relevance,
+                qid=train.qids,
+                eval_set=[(validation.features, validation.relevance)],
+                eval_qid=[validation.qids],
+                verbose=False,
+            )
         else:
             raise ModelResearchError(f"不支持的研究算法：{algorithm_code}")
 
-        validation_scores = np.asarray(model.predict(validation.features), dtype=np.float64)
-        test_scores = np.asarray(model.predict(test.features), dtype=np.float64)
+        training = self._training_diagnostics(
+            algorithm_code,
+            model,
+            train,
+            validation,
+            test,
+            hyperparameters,
+        )
+        best_tree_count = int(training["best_tree_count"])
+        if algorithm_code in LIGHTGBM_ALGORITHMS:
+            prediction_arguments: dict[str, Any] = {"num_iteration": best_tree_count}
+        else:
+            prediction_arguments = {"iteration_range": (0, best_tree_count)}
+        validation_scores = np.asarray(
+            model.predict(validation.features, **prediction_arguments),
+            dtype=np.float64,
+        )
+        test_scores = np.asarray(
+            model.predict(test.features, **prediction_arguments),
+            dtype=np.float64,
+        )
         validation_metrics = self._evaluate_period(validation, validation_scores, per_day_cap)
         test_metrics = self._evaluate_period(test, test_scores, per_day_cap)
         scorecard = self._scorecard(validation_metrics, test_metrics)
@@ -1059,15 +1383,30 @@ class ModelResearchService:
         ]
         payload = {
             "algorithm_code": algorithm_code,
+            "horizon_days": ALGORITHM_HORIZONS[algorithm_code],
             "seed": RESEARCH_SEED,
             "feature_set": [factor for factor, _ in FEATURE_COLUMNS],
             "validation": validation_metrics,
             "test": test_metrics,
+            "training": training,
             "scorecard": scorecard,
             "verdict": verdict,
             "importance": importance,
+            "parameter_search": {
+                "protocol_version": PARAMETER_SEARCH_PROTOCOL_VERSION,
+                "bounded": True,
+                "trial_budget": len(LIGHTGBM_PARAMETER_TRIALS)
+                if algorithm_code in LIGHTGBM_ALGORITHMS
+                else 1,
+                "selection_set": "validation",
+                "test_used_for_selection": False,
+                "selected_trial_code": selected_trial_code
+                if algorithm_code in LIGHTGBM_ALGORITHMS
+                else "XGB_FIXED",
+                "trials": parameter_trials,
+            },
         }
-        if algorithm_code == "lightgbm_lambdarank":
+        if algorithm_code in LIGHTGBM_ALGORITHMS:
             artifact_format = "lightgbm_text"
             artifact_payload = model.booster_.model_to_string().encode("utf-8")
         else:
@@ -1079,7 +1418,147 @@ class ModelResearchService:
             "artifact_checksum": checksum,
             "artifact_format": artifact_format,
             "artifact_payload": artifact_payload,
-            "hyperparameters": hyperparameters,
+            "hyperparameters": {
+                **hyperparameters,
+                "_training": training,
+            },
+        }
+
+    @staticmethod
+    def _dataset_fingerprint(dataset: ResearchDataset) -> str:
+        digest = hashlib.sha256()
+        digest.update(str(dataset.features.shape).encode("ascii"))
+        for trade_date, security, qid in zip(
+            dataset.dates,
+            dataset.securities,
+            dataset.qids,
+            strict=True,
+        ):
+            digest.update(
+                f"{trade_date.isoformat()}|{security}|{int(qid)}\n".encode()
+            )
+        return digest.hexdigest()
+
+    @classmethod
+    def _training_diagnostics(
+        cls,
+        algorithm_code: str,
+        model: Any,
+        train: ResearchDataset,
+        validation: ResearchDataset,
+        test: ResearchDataset,
+        hyperparameters: dict[str, Any],
+    ) -> dict[str, Any]:
+        if algorithm_code in LIGHTGBM_ALGORITHMS:
+            history = list(
+                model.evals_result_.get("valid_0", {}).get(RANKING_EVAL_METRIC, [])
+            )
+            native_best_iteration = int(model.best_iteration_)
+            best_tree_count = native_best_iteration
+            best_score = float(
+                model.best_score_.get("valid_0", {}).get(RANKING_EVAL_METRIC, 0.0)
+            )
+            maximum_iterations = int(hyperparameters["n_estimators"])
+            iteration_origin = "one_based"
+        elif algorithm_code == "xgboost_ranker":
+            history = list(
+                model.evals_result().get("validation_0", {}).get(RANKING_EVAL_METRIC, [])
+            )
+            native_best_iteration = int(model.best_iteration)
+            best_tree_count = native_best_iteration + 1
+            best_score = float(model.best_score)
+            maximum_iterations = int(XGBOOST_PARAMETERS["n_estimators"])
+            iteration_origin = "zero_based"
+        else:
+            raise ModelResearchError(f"不支持的研究算法：{algorithm_code}")
+        if not history or best_tree_count <= 0:
+            raise ModelResearchError(f"{algorithm_code}未生成可审计的验证集早停轨迹")
+        history_values = np.asarray(history, dtype=np.float64)
+        best_history_index = min(max(best_tree_count - 1, 0), len(history_values) - 1)
+        first_score = float(history_values[0])
+        last_score = float(history_values[-1])
+        best_history_score = float(history_values[best_history_index])
+        score_range = float(np.ptp(history_values))
+        score_std = float(np.std(history_values))
+        best_iteration_ratio = best_tree_count / max(1, maximum_iterations)
+        if best_tree_count <= 2 and last_score < best_history_score:
+            diagnosis_code = "early_peak_then_degradation"
+            next_action = "expand_history_before_model_complexity"
+        elif best_tree_count <= 2:
+            diagnosis_code = "early_validation_plateau"
+            next_action = "expand_history_and_review_label_signal"
+        elif len(history_values) < maximum_iterations:
+            diagnosis_code = "ordinary_early_stopping"
+            next_action = "retain_bounded_parameter_protocol"
+        else:
+            diagnosis_code = "iteration_budget_reached"
+            next_action = "preregister_iteration_budget_review"
+        early_stop_diagnosis = {
+            "version": EARLY_STOP_DIAGNOSIS_VERSION,
+            "diagnosis_code": diagnosis_code,
+            "next_action": next_action,
+            "automatic_parameter_change_allowed": False,
+            "best_iteration_ratio": round(best_iteration_ratio, 8),
+            "first_validation_score": round(first_score, 10),
+            "best_history_score": round(best_history_score, 10),
+            "last_validation_score": round(last_score, 10),
+            "score_range": round(score_range, 10),
+            "score_std": round(score_std, 10),
+            "post_best_score_change": round(last_score - best_history_score, 10),
+            "train_target_std": round(float(np.std(train.returns)), 10),
+            "validation_target_std": round(float(np.std(validation.returns)), 10),
+            "train_relevance_levels": int(len(np.unique(train.relevance))),
+            "validation_relevance_levels": int(len(np.unique(validation.relevance))),
+            "interpretation_boundary": (
+                "This diagnosis describes the validation trajectory only. "
+                "It does not prove a single cause and cannot trigger tuning, promotion, or trading."
+            ),
+        }
+        runtime_package = (
+            "lightgbm" if algorithm_code in LIGHTGBM_ALGORITHMS else "xgboost"
+        )
+        return {
+            "protocol_version": TRAINING_PROTOCOL_VERSION,
+            "optimization_metric": RANKING_EVAL_METRIC,
+            "evaluation_set": "validation",
+            "validation_api": (
+                "eval_X_eval_y"
+                if algorithm_code in LIGHTGBM_ALGORITHMS
+                else "eval_set_eval_qid"
+            ),
+            "test_used_for_training": False,
+            "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
+            "maximum_iterations": maximum_iterations,
+            "iterations_evaluated": len(history),
+            "native_best_iteration": native_best_iteration,
+            "native_iteration_origin": iteration_origin,
+            "best_tree_count": best_tree_count,
+            "best_validation_score": round(best_score, 10),
+            "stopped_early": len(history) < maximum_iterations,
+            "early_stop_diagnosis": early_stop_diagnosis,
+            "train_rows": len(train.features),
+            "validation_rows": len(validation.features),
+            "test_rows": len(test.features),
+            "train_groups": len(np.unique(train.qids)),
+            "validation_groups": len(np.unique(validation.qids)),
+            "test_groups": len(np.unique(test.qids)),
+            "runtime": {
+                "python_version": platform.python_version(),
+                "numpy_version": np.__version__,
+                "library": runtime_package,
+                "library_version": package_version(runtime_package),
+            },
+            "train_start": min(train.dates).isoformat(),
+            "train_end": max(train.dates).isoformat(),
+            "validation_start": min(validation.dates).isoformat(),
+            "validation_end": max(validation.dates).isoformat(),
+            "test_start": min(test.dates).isoformat(),
+            "test_end": max(test.dates).isoformat(),
+            "split_fingerprints": {
+                "train": cls._dataset_fingerprint(train),
+                "validation": cls._dataset_fingerprint(validation),
+                "test": cls._dataset_fingerprint(test),
+            },
         }
 
     def _evaluate_period(
@@ -1202,9 +1681,17 @@ class ModelResearchService:
             (
                 run_id,
                 algorithm_code,
-                f"jz-{algorithm_code}-research-v1.1",
+                f"jz-{algorithm_code}-research-v1.3",
                 result["verdict"],
-                Jsonb({"validation": result["validation"], "test": result["test"]}),
+                Jsonb(
+                    {
+                        "validation": result["validation"],
+                        "test": result["test"],
+                        "training": result["training"],
+                        "horizon_days": result["horizon_days"],
+                        "parameter_search": result["parameter_search"],
+                    }
+                ),
                 Jsonb(result["scorecard"]),
                 Jsonb(result["importance"]),
                 result["artifact_checksum"],
@@ -1237,7 +1724,7 @@ class ModelResearchService:
             (
                 run_id,
                 algorithm_code,
-                f"jz-{algorithm_code}-research-v1.1",
+                f"jz-{algorithm_code}-research-v1.3",
                 result["artifact_format"],
                 result["artifact_payload"],
                 result["artifact_checksum"],
@@ -1251,6 +1738,41 @@ class ModelResearchService:
                 run_id,
             ),
         )
+        connection.execute(
+            """
+            delete from model_research_parameter_trial
+            where run_id=%s and algorithm_code=%s
+            """,
+            (run_id, algorithm_code),
+        )
+        for trial in result["parameter_search"]["trials"]:
+            connection.execute(
+                """
+                insert into model_research_parameter_trial(
+                    run_id, algorithm_code, horizon_days, trial_code,
+                    trial_order, parameters, optimization_metric,
+                    validation_score, best_tree_count, selected,
+                    test_used_for_selection, status, error_message
+                ) values (
+                    %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, false, %s, %s
+                )
+                """,
+                (
+                    run_id,
+                    algorithm_code,
+                    result["horizon_days"],
+                    trial["trial_code"],
+                    trial["trial_order"],
+                    Jsonb(trial["parameters"]),
+                    trial["optimization_metric"],
+                    trial.get("validation_score"),
+                    trial.get("best_tree_count"),
+                    bool(trial.get("selected")),
+                    trial["status"],
+                    trial.get("error_message"),
+                ),
+            )
         connection.commit()
 
     @staticmethod
@@ -1313,6 +1835,18 @@ class ModelResearchService:
                     where id=%s
                     """,
                     (message[:2000], job_id),
+                )
+                connection.execute(
+                    """
+                    update research_execution_claim claim
+                    set claim_status='failed', completed_at=clock_timestamp()
+                    from model_research_run run
+                    where run.job_id=%s
+                      and claim.execution_kind='bounded_model_training'
+                      and claim.source_execution_id=run.id::text
+                      and claim.claim_status in ('claimed', 'queued', 'running')
+                    """,
+                    (job_id,),
                 )
                 connection.commit()
         except Exception:

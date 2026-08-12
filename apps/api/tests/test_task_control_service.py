@@ -108,8 +108,8 @@ def test_task_control_state_aggregates_existing_planes_without_mutation() -> Non
     assert state["summary"]["operational_usable"] == 1
     assert state["summary"]["operational_degraded"] == 0
     assert state["summary"]["operational_blocked"] == 0
-    assert len(state["schedulers"]) == 7
-    assert len(state["catalog"]) == 11
+    assert len(state["schedulers"]) == 8
+    assert len(state["catalog"]) == 13
     assert len(state["refresh_policies"]) == 6
     assert state["refresh_policies"][1]["source_refresh_seconds"] == 60
     assert state["recent_runs"][0]["name"] == "龙虎榜与席位同步"
@@ -123,6 +123,7 @@ def test_task_control_state_aggregates_existing_planes_without_mutation() -> Non
     assert state["phase2_readiness"]["observation_days"] == 0
     assert state["phase2_readiness"]["items"][-1]["status"] == "waiting"
     assert len(state["manual_actions"]) == 3
+    assert len(state["daily_workflows"]) == 2
     assert state["manual_actions"][0]["state"] == "ready"
     assert state["manual_actions"][1]["target_date"] == date(2026, 8, 3)
     assert "受控" in state["evidence_boundary"]

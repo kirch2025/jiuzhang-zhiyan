@@ -232,6 +232,18 @@ export function SettingsPage() {
     () => Object.values(health).filter((state) => state === "ready").length,
     [health],
   );
+  const activeTabMeta = useMemo(
+    () => tabGroups
+      .flatMap((group) => group.tabs.map((tab) => ({ ...tab, group: group.label })))
+      .find((tab) => tab.id === activeTab)!,
+    [activeTab],
+  );
+  const coreHealthByTab = useMemo<Partial<Record<SettingsTab, HealthState>>>(() => ({
+    database: health.database,
+    data: health.data,
+    automation: health.automation,
+    ai: health.ai,
+  }), [health]);
   const loadingHealth = Object.values(health).some((state) => state === "loading");
   const updateDataHealth = useCallback((state: Exclude<HealthState, "loading">) => {
     setHealth((current) => ({ ...current, data: state }));
@@ -247,6 +259,14 @@ export function SettingsPage() {
     setThemeMode(mode);
     window.localStorage.setItem("jiuzhang-display-mode", mode);
     window.dispatchEvent(new CustomEvent<ThemeMode>("jiuzhang-theme-change", { detail: mode }));
+  };
+
+  const selectSettingsTab = (tab: SettingsTab) => {
+    setActiveTab(tab);
+    const url = new URL(window.location.href);
+    if (tab === "overview") url.searchParams.delete("tab");
+    else url.searchParams.set("tab", tab);
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
   };
 
   const updateDatabase = (field: keyof DatabaseForm, value: string) => {
@@ -332,28 +352,60 @@ export function SettingsPage() {
         />
 
         <div className="settings-layout">
-          <nav className="settings-tabs" aria-label="设置分类" role="tablist">
-            {tabGroups.map((group) => (
-              <section className="settings-tab-group" key={group.label}>
-                <strong>{group.label}</strong>
-                {group.tabs.map((tab) => (
-                  <button
-                    className={`settings-tab ${activeTab === tab.id ? "active" : ""}`}
-                    type="button"
-                    role="tab"
-                    key={tab.id}
-                    onClick={() => setActiveTab(tab.id)}
-                    aria-selected={activeTab === tab.id}
-                  >
-                    <span className="settings-tab-symbol" aria-hidden="true">{tab.symbol}</span>
-                    <span className="settings-tab-copy"><b>{tab.label}</b><small>{tab.note}</small></span>
-                  </button>
-                ))}
-              </section>
-            ))}
-          </nav>
+          <aside className="settings-sidebar">
+            <div className="settings-sidebar-heading">
+              <span>CONFIGURATION MAP</span>
+              <strong>设置导航</strong>
+              <p>按环境、计算、账户与治理分区，核心状态来自真实接口。</p>
+            </div>
+            <nav className="settings-tabs" aria-label="设置分类" role="tablist">
+              {tabGroups.map((group) => (
+                <section className="settings-tab-group" key={group.label}>
+                  <strong>{group.label}</strong>
+                  {group.tabs.map((tab) => {
+                    const tabHealth = coreHealthByTab[tab.id];
+                    return (
+                      <button
+                        className={`settings-tab ${activeTab === tab.id ? "active" : ""}`}
+                        data-health={tabHealth ?? undefined}
+                        type="button"
+                        role="tab"
+                        id={`settings-tab-${tab.id}`}
+                        key={tab.id}
+                        onClick={() => selectSettingsTab(tab.id)}
+                        aria-controls={`settings-panel-${tab.id}`}
+                        aria-selected={activeTab === tab.id}
+                        tabIndex={activeTab === tab.id ? 0 : -1}
+                      >
+                        <span className="settings-tab-symbol" aria-hidden="true">{tab.symbol}</span>
+                        <span className="settings-tab-copy"><b>{tab.label}</b><small>{tab.note}</small></span>
+                        {tabHealth ? <i className="settings-tab-health" aria-label={healthText[tabHealth]} /> : null}
+                      </button>
+                    );
+                  })}
+                </section>
+              ))}
+            </nav>
+            <div className="settings-sidebar-summary">
+              <div><span>核心配置</span><strong>{loadingHealth ? "核验中" : `${readyCount}/4`}</strong></div>
+              <div className="settings-sidebar-progress" aria-label={`核心配置就绪 ${readyCount}/4`}>
+                <i style={{ width: `${readyCount * 25}%` }} />
+              </div>
+              <p>敏感凭据只允许覆盖写入，任何页面均不回显明文。</p>
+            </div>
+          </aside>
 
-          <section className="settings-content">
+          <section
+            className="settings-content"
+            id={`settings-panel-${activeTab}`}
+            role="tabpanel"
+            aria-labelledby={`settings-tab-${activeTab}`}
+          >
+            <div className="settings-context-bar">
+              <span>{activeTabMeta.group}</span>
+              <strong>{activeTabMeta.label}</strong>
+              <em>{activeTabMeta.note}</em>
+            </div>
             {activeTab === "overview" && (
               <SettingsOverview
                 health={health}
@@ -361,7 +413,7 @@ export function SettingsPage() {
                 dataDetail={overviewDetail.data}
                 automationDetail={overviewDetail.automation}
                 aiDetail={overviewDetail.ai}
-                onOpen={setActiveTab}
+                onOpen={selectSettingsTab}
               />
             )}
             {activeTab === "appearance" && (
@@ -372,24 +424,55 @@ export function SettingsPage() {
                     <p>设置工作台主题。更改立即生效，并保存在当前设备。</p>
                   </div>
                 </div>
-                <div className="settings-card">
-                  <h3>显示模式</h3>
-                  <div className="theme-options">
-                    {themeOptions.map((option) => (
-                      <button
-                        className="theme-option"
-                        data-testid={`theme-${option.value}`}
-                        type="button"
-                        key={option.value}
-                        aria-pressed={themeMode === option.value}
-                        onClick={() => selectTheme(option.value)}
-                      >
-                        <div className={`theme-preview ${option.value}`} aria-hidden="true" />
-                        <strong>{option.label}</strong>
-                        <span>{option.note}</span>
-                      </button>
-                    ))}
-                  </div>
+                <div className="settings-appearance-layout">
+                  <section className="settings-card">
+                    <div className="settings-section-label"><span>DISPLAY MODE</span><strong>工作台主题</strong></div>
+                    <div className="theme-options">
+                      {themeOptions.map((option) => (
+                        <button
+                          className="theme-option"
+                          data-testid={`theme-${option.value}`}
+                          type="button"
+                          key={option.value}
+                          aria-pressed={themeMode === option.value}
+                          onClick={() => selectTheme(option.value)}
+                        >
+                          <div className={`theme-preview ${option.value}`} aria-hidden="true">
+                            <i className="theme-preview-rail" />
+                            <div className="theme-preview-canvas">
+                              <i className="theme-preview-toolbar" />
+                              <div className="theme-preview-panels"><i /><i /><i /></div>
+                            </div>
+                          </div>
+                          <div className="theme-option-copy">
+                            <strong>{option.label}</strong>
+                            <span>{option.note}</span>
+                          </div>
+                          <em>{themeMode === option.value ? "当前使用" : "选择主题"}</em>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                  <aside className="settings-card settings-display-preview">
+                    <div className="settings-section-label"><span>LIVE PREVIEW</span><strong>当前设备效果</strong></div>
+                    <div className={`display-preview-window ${themeMode}`} aria-hidden="true">
+                      <div className="display-preview-toolbar"><b>九</b><i /><i /></div>
+                      <div className="display-preview-body">
+                        <span />
+                        <div className="display-preview-content">
+                          <strong>九章智研</strong>
+                          <i />
+                          <div><b /><b /><b /></div>
+                        </div>
+                      </div>
+                    </div>
+                    <dl>
+                      <div><dt>当前模式</dt><dd>{themeOptions.find((option) => option.value === themeMode)?.label}</dd></div>
+                      <div><dt>保存范围</dt><dd>当前设备</dd></div>
+                      <div><dt>切换方式</dt><dd>立即生效</dd></div>
+                    </dl>
+                    <p>字号、间距和信息密度遵循系统统一规范，不在单个页面创建独立视觉口径。</p>
+                  </aside>
                 </div>
               </>
             )}

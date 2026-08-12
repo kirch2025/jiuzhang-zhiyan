@@ -53,7 +53,7 @@ export function LoginPage() {
   };
 
   return (
-    <main className="login-page">
+    <main className="login-page" data-ui-standard="jz-research-v3">
       <section className="login-brand-panel">
         <div className="login-brand-lockup">
           <span className="brand-mark" aria-hidden="true"><span className="brand-mark-glyph">九</span></span>
@@ -82,7 +82,10 @@ export function LoginPage() {
           <div className="field"><label htmlFor="login-username">用户名</label><input id="login-username" name="username" value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" required autoFocus /></div>
           <div className="field"><label htmlFor="login-password">密码</label><div className="password-field"><input id="login-password" name="password" type={showPassword ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required /><button type="button" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? "隐藏密码" : "显示密码"}>{showPassword ? "隐藏" : "显示"}</button></div></div>
           <button className="login-submit" type="submit" disabled={submitting}>{submitting ? "登录中…" : "进入九章智研"}</button>
-          <div className={`login-message ${message.includes("错误") || message.includes("失败") || message.includes("不可用") ? "error" : ""}`} role="status">{message}</div>
+          <div className={`login-message ${message.includes("错误") || message.includes("失败") || message.includes("不可用") ? "error" : ""}`} role="status" aria-live="polite">{message}</div>
+          <div className="login-access-boundary" aria-label="登录后的系统边界">
+            <span>研究环境</span><span>人工决策</span><span>自动交易关闭</span>
+          </div>
           <aside><strong>登录安全</strong><p>会话有效期8小时；连续失败将临时锁定。系统不会在页面、日志或API中回传密码。</p></aside>
         </form>
       </section>

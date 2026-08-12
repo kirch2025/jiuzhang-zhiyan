@@ -44,6 +44,22 @@ def test_intraday_market_shadow_contract_is_bounded() -> None:
     ).read_text("utf-8")
     assert "ADD COLUMN IF NOT EXISTS open" in security_migration
     assert "must never be backfilled from the current price" in security_migration
+    verification_migration = (
+        migration_directory() / "0085_intraday_snapshot_manual_verification.sql"
+    ).read_text("utf-8")
+    assert "intraday_security_snapshot_verification" in verification_migration
+    assert "verifier_user_id" in verification_migration
+    assert "promotes the snapshot to authoritative daily data" in verification_migration
+    assert "DELETE" not in verification_migration.upper()
+    batch_verification_migration = (
+        migration_directory() / "0086_intraday_snapshot_batch_verification.sql"
+    ).read_text("utf-8")
+    assert "intraday_snapshot_verification_batch" in batch_verification_migration
+    assert (
+        "failed rows are counted but never marked confirmed"
+        in batch_verification_migration.lower()
+    )
+    assert "passed_count + failed_count = eligible_count" in batch_verification_migration
 
 
 def test_tdx_shadow_quote_uses_current_candle_and_batch_time() -> None:
@@ -116,13 +132,36 @@ def test_intraday_security_shadow_discloses_provisional_vwap_and_staleness() -> 
         scheduler,
         datetime(2026, 8, 3, 10, 5, tzinfo=SHANGHAI),
     )
+    closed = build_intraday_security_payload(
+        raw,
+        {"market_session": "closed", "refresh_seconds": 60},
+        datetime(2026, 8, 3, 19, 49, tzinfo=SHANGHAI),
+    )
 
     assert ready["status"] == "ready"
     assert ready["vwap"] == Decimal("10.500000")
     assert ready["ohlc_complete"] is True
     assert stale["status"] == "stale"
+    assert closed["status"] == "ready"
+    assert closed["session"] == "closed"
+    assert ready["manual_verification_status"] == "not_applicable"
+    assert closed["manual_verification_status"] == "pending"
+    assert "收盘快照待权威日线核验" in closed["evidence_boundary"]
     assert "不参与因子、回测或估值" in ready["evidence_boundary"]
     assert "只用于人工执行核验" in ready["evidence_boundary"]
+
+    confirmed = build_intraday_security_payload(
+        {
+            **raw,
+            "manual_verification_status": "confirmed",
+            "manual_verified_at": datetime(2026, 8, 3, 19, 50, tzinfo=SHANGHAI),
+            "manual_verified_by": "admin",
+        },
+        {"market_session": "closed", "refresh_seconds": 60},
+        datetime(2026, 8, 3, 19, 51, tzinfo=SHANGHAI),
+    )
+    assert confirmed["manual_verification_status"] == "confirmed"
+    assert confirmed["manual_verified_by"] == "admin"
 
 
 def test_intraday_temperature_discloses_partial_coverage() -> None:

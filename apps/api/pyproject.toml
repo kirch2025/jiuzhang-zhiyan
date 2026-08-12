@@ -21,13 +21,14 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "httpx>=0.28,<1",
+  "httpx2>=2.7,<3",
   "mypy>=1.14,<2",
   "pytest>=8.3,<9",
   "pytest-cov>=6,<7",
   "ruff>=0.9,<1",
 ]
 ml-research = [
-  "lightgbm>=4.6,<5",
+  "lightgbm>=4.7,<4.8",
   "numpy>=2,<3",
   "xgboost>=3,<4",
   "scikit-learn>=1.7,<2",
@@ -39,6 +40,9 @@ include = ["app*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+  "error::starlette.exceptions.StarletteDeprecationWarning",
+]
 
 [tool.ruff]
 target-version = "py312"

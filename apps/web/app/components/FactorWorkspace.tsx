@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "./AppShell";
 import {
   FactorIcDistributionChart,
@@ -182,7 +182,12 @@ type FactorDiagnostics = {
   prior_direction: "positive" | "negative" | "research";
   horizon_days: 5 | 10 | 20;
   as_of: string;
-  calculation_version: "factor-diagnostics-v1.0";
+  calculation_version:
+    | "factor-diagnostics-v1.0"
+    | "pit-candidate-diagnostics-v1.0";
+  diagnostic_mode: "daily_factor" | "pit_candidate";
+  observation_unit: "trading_day" | "month_end";
+  supported_horizons: Array<5 | 10 | 20>;
   factor_trade_date_start: string | null;
   factor_trade_date_end: string | null;
   evaluation_available_date_end: string | null;
@@ -202,6 +207,28 @@ type FactorDiagnostics = {
     observation_count: number;
     share: number;
   }>;
+  candidate_evidence: {
+    research_frequency: "monthly";
+    lifecycle_status: string;
+    candidate_version: string;
+    preprocessing_version: string;
+    backtest_version: string | null;
+    standardized_snapshot_count: number;
+    observation_periods: number;
+    gross_compound_return: string | number | null;
+    net_compound_return: string | number | null;
+    maximum_drawdown: string | number | null;
+    average_turnover: string | number | null;
+    total_transaction_cost_cny: string | number | null;
+    positive_net_period_ratio: string | number | null;
+    point_in_time_violation_count: number;
+    lineage_gap_count: number;
+    evidence_status: "not_ready" | "evidence_ready";
+    reasons: string[];
+    production_weight: string | number;
+    production_ranking_enabled: boolean;
+    automatic_execution_allowed: boolean;
+  } | null;
   evidence_boundary: string;
 };
 
@@ -229,6 +256,36 @@ function percentText(value: number | null, digits = 2): string {
 function ratioText(value: number | null, digits = 1): string {
   if (value === null || !Number.isFinite(value)) return "—";
   return `${(value * 100).toFixed(digits)}%`;
+}
+
+function evidencePercentText(
+  value: string | number | null | undefined,
+  digits = 2,
+): string {
+  if (value === null || value === undefined) return "—";
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? percentText(parsed, digits) : "—";
+}
+
+function evidenceMoneyText(
+  value: string | number | null | undefined,
+): string {
+  if (value === null || value === undefined) return "—";
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    ? `${parsed.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}元`
+    : "—";
+}
+
+function isPitCandidateDefinition(
+  definition: FactorDefinition | undefined,
+): boolean {
+  return Boolean(
+    definition
+    && definition.status === "draft"
+    && definition.factor_code.endsWith("_pit")
+    && definition.version.includes("candidate"),
+  );
 }
 
 function fundamentalReasonText(reason: string): string {
@@ -266,6 +323,8 @@ export function FactorWorkspace() {
   >("laboratory");
   const [researchMessage, setResearchMessage] = useState("正在读取横截面研究结果");
   const [busy, setBusy] = useState(false);
+  const diagnosticsRequestSerial = useRef(0);
+  const evaluationRequestSerial = useRef(0);
 
   const loadOverview = useCallback(async () => {
     const [overviewResponse, definitionsResponse] = await Promise.all([
@@ -293,6 +352,7 @@ export function FactorWorkspace() {
 
   const loadEvaluationSeries = useCallback(
     async (factorCode: string, horizon: 5 | 10 | 20) => {
+      const requestSerial = ++evaluationRequestSerial.current;
       const response = await fetch(
         `${API_BASE}/factors/research/evaluations/${encodeURIComponent(
           factorCode,
@@ -300,20 +360,26 @@ export function FactorWorkspace() {
       );
       if (!response.ok) throw new Error("factor evaluation series unavailable");
       const payload = (await response.json()) as { items: EvaluationSeriesItem[] };
-      setEvaluationSeries(payload.items);
+      if (requestSerial === evaluationRequestSerial.current) {
+        setEvaluationSeries(payload.items);
+      }
     },
     [],
   );
 
   const loadDiagnostics = useCallback(
     async (factorCode: string, horizon: 5 | 10 | 20) => {
+      const requestSerial = ++diagnosticsRequestSerial.current;
       const response = await fetch(
         `${API_BASE}/factors/research/diagnostics/${encodeURIComponent(
           factorCode,
         )}?horizon_days=${horizon}`,
       );
       if (!response.ok) throw new Error("factor diagnostics unavailable");
-      setDiagnostics((await response.json()) as FactorDiagnostics);
+      const payload = (await response.json()) as FactorDiagnostics;
+      if (requestSerial === diagnosticsRequestSerial.current) {
+        setDiagnostics(payload);
+      }
     },
     [],
   );
@@ -347,10 +413,6 @@ export function FactorWorkspace() {
     setShareholderResearch(
       (await shareholderResponse.json()) as ShareholderFactorReadiness,
     );
-    await Promise.all([
-      loadEvaluationSeries("momentum_20", 20),
-      loadDiagnostics("momentum_20", 20),
-    ]);
     if (researchOverview.latest_run_status === "running") {
       setResearchMessage(
         `全量研究计算进行中：${researchOverview.latest_run_stage ?? "prepared"} · ${
@@ -360,7 +422,7 @@ export function FactorWorkspace() {
     } else {
       setResearchMessage("预处理、标签与有效性检验已从 PostgreSQL 更新");
     }
-  }, [loadDiagnostics, loadEvaluationSeries]);
+  }, []);
 
   useEffect(() => {
     // State changes occur only after the external requests resolve.
@@ -371,7 +433,13 @@ export function FactorWorkspace() {
     void loadResearch().catch(() => {
       setResearchMessage("横截面研究结果尚未完成或接口暂不可用");
     });
-  }, [loadOverview, loadResearch, loadSecurity]);
+    void Promise.all([
+      loadEvaluationSeries("momentum_20", 20),
+      loadDiagnostics("momentum_20", 20),
+    ]).catch(() => {
+      setResearchMessage("横截面研究结果尚未完成或接口暂不可用");
+    });
+  }, [loadDiagnostics, loadEvaluationSeries, loadOverview, loadResearch, loadSecurity]);
 
   async function querySecurity(event: FormEvent) {
     event.preventDefault();
@@ -394,13 +462,21 @@ export function FactorWorkspace() {
     factorCode: string,
     horizon: 5 | 10 | 20,
   ) {
+    const definition = definitions.find((item) => item.factor_code === factorCode);
+    const effectiveHorizon = isPitCandidateDefinition(definition) ? 20 : horizon;
     setSelectedFactor(factorCode);
-    setSelectedHorizon(horizon);
+    setSelectedHorizon(effectiveHorizon);
     try {
-      await Promise.all([
-        loadEvaluationSeries(factorCode, horizon),
-        loadDiagnostics(factorCode, horizon),
-      ]);
+      if (isPitCandidateDefinition(definition)) {
+        evaluationRequestSerial.current += 1;
+        setEvaluationSeries([]);
+        await loadDiagnostics(factorCode, effectiveHorizon);
+      } else {
+        await Promise.all([
+          loadEvaluationSeries(factorCode, effectiveHorizon),
+          loadDiagnostics(factorCode, effectiveHorizon),
+        ]);
+      }
     } catch {
       setResearchMessage("无法读取所选因子的稳定性序列");
     }
@@ -424,6 +500,16 @@ export function FactorWorkspace() {
   const selectedDefinition = definitions.find(
     (item) => item.factor_code === selectedFactor,
   );
+  const selectedIsPitCandidate = isPitCandidateDefinition(selectedDefinition);
+  const diagnosticsMatchesSelection = Boolean(
+    diagnostics
+    && diagnostics.factor_code === selectedFactor
+    && diagnostics.horizon_days === selectedHorizon,
+  );
+  const candidateEvidence = diagnosticsMatchesSelection
+    ? diagnostics?.candidate_evidence
+    : undefined;
+  const candidateEvidenceLoading = selectedIsPitCandidate && !diagnosticsMatchesSelection;
   const latestEvaluation = evaluationSeries[0];
   const empiricalDirection =
     selectedEvaluation?.mean_rank_ic === null || selectedEvaluation?.mean_rank_ic === undefined
@@ -491,7 +577,7 @@ export function FactorWorkspace() {
           ]}
         />
 
-        <nav className="factor-local-nav" aria-label="因子研究工作区">
+        <nav className="factor-local-nav workspace-local-nav" aria-label="因子研究工作区">
           {[
             ["laboratory", "研究诊断", "单因子深度证据"],
             ["universe", "因子全景", "横向有效性比较"],
@@ -549,7 +635,10 @@ export function FactorWorkspace() {
                   key={factor.factor_code}
                   className={selectedFactor === factor.factor_code ? "active" : ""}
                   onClick={() =>
-                    void changeEvaluationSelection(factor.factor_code, selectedHorizon)
+                    void changeEvaluationSelection(
+                      factor.factor_code,
+                      isPitCandidateDefinition(factor) ? 20 : selectedHorizon,
+                    )
                   }
                 >
                   {factor.factor_name}
@@ -564,6 +653,12 @@ export function FactorWorkspace() {
                 type="button"
                 key={horizon}
                 className={selectedHorizon === horizon ? "active" : ""}
+                disabled={selectedIsPitCandidate && horizon !== 20}
+                title={
+                  selectedIsPitCandidate && horizon !== 20
+                    ? "PIT候选当前仅完成20日月末横截面研究"
+                    : undefined
+                }
                 onClick={() =>
                   void changeEvaluationSelection(
                     selectedFactor,
@@ -677,14 +772,18 @@ export function FactorWorkspace() {
 
         {activeView === "laboratory" && <section className="factor-date-ledger" aria-label="因子证据日期账本">
           <article>
-            <span>基础因子数据截止</span>
-            <strong>{research?.latest_trade_date ?? "—"}</strong>
-            <em>预处理输入</em>
+            <span>{selectedIsPitCandidate ? "PIT候选起始截面" : "基础因子数据截止"}</span>
+            <strong>
+              {selectedIsPitCandidate
+                ? diagnostics?.factor_trade_date_start ?? "—"
+                : research?.latest_trade_date ?? "—"}
+            </strong>
+            <em>{selectedIsPitCandidate ? "月末历史时点" : "预处理输入"}</em>
           </article>
           <article>
-            <span>标签对应因子日截止</span>
+            <span>{selectedIsPitCandidate ? "PIT候选截面截止" : "标签对应因子日截止"}</span>
             <strong>{diagnostics?.factor_trade_date_end ?? "—"}</strong>
-            <em>{selectedHorizon}日标签自然滞后</em>
+            <em>{selectedIsPitCandidate ? "标准化月末截面" : `${selectedHorizon}日标签自然滞后`}</em>
           </article>
           <article>
             <span>标签可评估截止</span>
@@ -692,13 +791,51 @@ export function FactorWorkspace() {
             <em>已通过历史时点门禁</em>
           </article>
           <article>
-            <span>有效日度观察</span>
+            <span>{selectedIsPitCandidate ? "有效月末观察" : "有效日度观察"}</span>
             <strong>{valueText(diagnostics?.observation_count)}</strong>
             <em>{diagnostics?.calculation_version ?? "等待诊断"}</em>
           </article>
         </section>}
 
-        {activeView === "laboratory" && <section className="factor-decision-strip" aria-label="所选因子研究摘要">
+        {activeView === "laboratory" && selectedIsPitCandidate && <section className="factor-decision-strip factor-candidate-decision" aria-label="PIT候选研究摘要">
+          <article>
+            <span>当前研究对象</span>
+            <strong>{diagnostics?.factor_name ?? selectedFactor}</strong>
+            <em>月末横截面 · 20日收益标签</em>
+          </article>
+          <article>
+            <span>候选证据状态</span>
+            <strong>
+              {candidateEvidenceLoading
+                ? "正在读取研究证据"
+                : candidateEvidence?.evidence_status === "evidence_ready"
+                ? "研究证据已就绪"
+                : "研究证据未就绪"}
+            </strong>
+            <em>
+              {candidateEvidenceLoading
+                ? "正在对齐当前因子与20日月末证据"
+                : candidateEvidence?.lifecycle_status ?? "等待候选计算"}
+            </em>
+          </article>
+          <article>
+            <span>成本前复合收益</span>
+            <strong>{evidencePercentText(candidateEvidence?.gross_compound_return)}</strong>
+            <em>Top50等权研究代理</em>
+          </article>
+          <article>
+            <span>成本后复合收益</span>
+            <strong>{evidencePercentText(candidateEvidence?.net_compound_return)}</strong>
+            <em>含30bp往返成本代理</em>
+          </article>
+          <article>
+            <span>历史最大回撤</span>
+            <strong>{evidencePercentText(candidateEvidence?.maximum_drawdown)}</strong>
+            <em>不代表未来风险上限</em>
+          </article>
+        </section>}
+
+        {activeView === "laboratory" && !selectedIsPitCandidate && <section className="factor-decision-strip" aria-label="所选因子研究摘要">
           <article>
             <span>当前研究对象</span>
             <strong>{diagnostics?.factor_name ?? selectedFactor}</strong>
@@ -726,7 +863,61 @@ export function FactorWorkspace() {
           </article>
         </section>}
 
-        {activeView === "laboratory" && <section className="factor-lab-grid">
+        {activeView === "laboratory" && selectedIsPitCandidate && <section className="factor-candidate-grid" aria-label="PIT候选独立成本回测证据">
+          <article className="terminal-panel factor-candidate-panel factor-candidate-panel-primary">
+            <div className="module-panel-header">
+              <div>
+                <span>PIT CANDIDATE · MONTH-END EVIDENCE</span>
+                <h2>月末候选与成本回测</h2>
+              </div>
+              <strong className={candidateEvidence?.evidence_status === "evidence_ready" ? "is-ready" : "is-watch"}>
+                {candidateEvidence?.evidence_status === "evidence_ready" ? "证据已就绪" : "等待证据"}
+              </strong>
+            </div>
+            <div className="factor-candidate-metrics">
+              <div><span>标准化快照</span><strong>{valueText(candidateEvidence?.standardized_snapshot_count)}</strong><em>MAD · Z-Score · SW2021</em></div>
+              <div><span>有效月末期数</span><strong>{valueText(candidateEvidence?.observation_periods)}</strong><em>仅20日标签</em></div>
+              <div><span>成本前复合收益</span><strong>{evidencePercentText(candidateEvidence?.gross_compound_return)}</strong><em>研究代理</em></div>
+              <div><span>成本后复合收益</span><strong>{evidencePercentText(candidateEvidence?.net_compound_return)}</strong><em>扣除交易成本</em></div>
+              <div><span>平均单边换手</span><strong>{evidencePercentText(candidateEvidence?.average_turnover)}</strong><em>月末Top50</em></div>
+              <div><span>正收益期占比</span><strong>{evidencePercentText(candidateEvidence?.positive_net_period_ratio, 1)}</strong><em>不等同胜率承诺</em></div>
+            </div>
+          </article>
+
+          <article className="terminal-panel factor-candidate-panel">
+            <div className="module-panel-header">
+              <div>
+                <span>LINEAGE &amp; COST CONTROL</span>
+                <h2>时点、血缘与成本核验</h2>
+              </div>
+            </div>
+            <div className="factor-candidate-audit">
+              <div><span>PIT违规</span><strong>{candidateEvidence?.point_in_time_violation_count ?? 0}</strong><em>必须为0</em></div>
+              <div><span>血缘缺口</span><strong>{candidateEvidence?.lineage_gap_count ?? 0}</strong><em>必须为0</em></div>
+              <div><span>累计成本代理</span><strong>{evidenceMoneyText(candidateEvidence?.total_transaction_cost_cny)}</strong><em>100万元参考名义本金</em></div>
+              <div><span>历史最大回撤</span><strong>{evidencePercentText(candidateEvidence?.maximum_drawdown)}</strong><em>历史研究结果</em></div>
+            </div>
+          </article>
+
+          <article className="terminal-panel factor-candidate-panel">
+            <div className="module-panel-header">
+              <div>
+                <span>RESEARCH BOUNDARY</span>
+                <h2>版本与执行隔离</h2>
+              </div>
+            </div>
+            <dl className="factor-candidate-versions">
+              <div><dt>候选版本</dt><dd>{candidateEvidence?.candidate_version || "—"}</dd></div>
+              <div><dt>预处理版本</dt><dd>{candidateEvidence?.preprocessing_version || "—"}</dd></div>
+              <div><dt>回测版本</dt><dd>{candidateEvidence?.backtest_version || "—"}</dd></div>
+              <div><dt>生产权重</dt><dd>{evidencePercentText(candidateEvidence?.production_weight)}</dd></div>
+              <div><dt>生产排序</dt><dd>{candidateEvidence?.production_ranking_enabled ? "已启用" : "未启用"}</dd></div>
+              <div><dt>自动交易</dt><dd>{candidateEvidence?.automatic_execution_allowed ? "已允许" : "永久关闭"}</dd></div>
+            </dl>
+          </article>
+        </section>}
+
+        {activeView === "laboratory" && !selectedIsPitCandidate && <section className="factor-lab-grid">
           <article className="terminal-panel factor-lab-panel">
             <div className="module-panel-header">
               <div>

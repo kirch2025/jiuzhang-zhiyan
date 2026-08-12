@@ -272,6 +272,13 @@ export function JiuzhangAiWorkspace() {
           ]}
         />
 
+        <nav className="ai-local-nav workspace-local-nav" aria-label="九章AI工作区导航">
+          <a href="#ai-sessions"><span>01</span><strong>研究会话</strong></a>
+          <a href="#ai-workbench"><span>02</span><strong>研究助手</strong></a>
+          <a href="#ai-lineage"><span>03</span><strong>证据血缘</strong></a>
+          <a href="#ai-boundaries"><span>04</span><strong>能力边界</strong></a>
+        </nav>
+
         <section className="ai-readiness-strip">
           <div><span>INITIALIZATION</span><strong>{configuredCount}/3</strong><em>初始化进度</em></div>
           <article className={database?.configured ? "is-ready" : "is-blocked"}><i /><span>PostgreSQL</span><strong>{database?.configured ? "已配置" : "未配置"}</strong></article>
@@ -280,7 +287,7 @@ export function JiuzhangAiWorkspace() {
           <Link href="/settings">打开配置向导</Link>
         </section>
 
-        <section className="ai-command-grid">
+        <section className="ai-command-grid" id="ai-sessions">
           <aside className="ai-session-panel">
             <div className="ai-panel-title"><div><span>RESEARCH SESSIONS</span><h2>受控研究会话</h2></div><em>{sessionCount}/6 已生成</em></div>
             <div className="ai-session-list">
@@ -328,14 +335,14 @@ export function JiuzhangAiWorkspace() {
           </aside>
         </section>
 
-        <section className="ai-workbench-grid">
+        <section className="ai-workbench-grid" id="ai-workbench">
           <article><span>01 · RESEARCH QA</span><h3>研究问答</h3><p>通过六类结构化任务保留上下文、数据截止和证据引用。</p><button type="button" onClick={() => selectScope("overview")}>进入研究总览</button></article>
           <article><span>02 · STRATEGY ASSISTANT</span><h3>策略助手</h3><p>解释执行、前瞻、风险和稳定性，不自动调参或创建订单。</p><button type="button" onClick={() => selectScope("forward")}>诊断前瞻推进</button></article>
           <article className="is-partial"><span>03 · REPORT COLLABORATION</span><h3>报告协作</h3><p>当前结构化摘要可作为受控草稿；AI与人工版本差异尚未建立持久化契约。</p><button type="button" disabled>版本对比 · 待接入</button></article>
           <article className="is-locked"><span>04 · CODE INTERPRETER</span><h3>代码解释器</h3><p>尚未部署隔离的Python执行沙箱、资源配额和产物审计，不执行模型生成代码。</p><button type="button" disabled>沙箱未验收</button></article>
         </section>
 
-        <section className="ai-lineage-panel">
+        <section className="ai-lineage-panel" id="ai-lineage">
           <div className="ai-panel-title"><div><span>INTERACTIVE LINEAGE</span><h2>{selectedEvidence.length ? "所选结论的证据路径" : "当前会话完整证据血缘"}</h2></div><em>{visibleReferences.length}个证据节点</em></div>
           {active ? <div className="ai-lineage-grid">{visibleReferences.map((reference) => {
             const freshness = !reference.data_cutoff ? "unknown" : reference.data_cutoff === snapshot?.as_of_date ? "current" : "aged";
@@ -344,7 +351,7 @@ export function JiuzhangAiWorkspace() {
           <footer><span>引用完整性替代虚构置信度</span><strong>系统不生成未经校准的“AI置信度百分比”；以证据键覆盖、新鲜度和运行血缘作为可信依据。</strong></footer>
         </section>
 
-        <section className="ai-locked-prompts">
+        <section className="ai-locked-prompts" id="ai-boundaries">
           <div><span>LOCKED PROMPT LIBRARY</span><h2>等待数据工具后解锁的场景</h2></div>
           <article><strong>新能源板块资金流向</strong><p>缺少已验收的大单、主力和北向资金工具，不允许MiMo根据涨跌幅代替。</p><em>资金数据契约待接入</em></article>
           <article><strong>茅台与五粮液财报估值对比</strong><p>需绑定财务披露日、估值截面和证券证据，不能用模型记忆回答。</p><em>财务时点工具待接入</em></article>

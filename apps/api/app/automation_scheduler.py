@@ -6,6 +6,11 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from .config_store import ConfigStoreError, EncryptedBootstrapStore
+from .daily_workflow_service import (
+    MIDDAY_END,
+    DailyWorkflowError,
+    DailyWorkflowService,
+)
 from .data_repository import DataRepository
 from .data_sync import FoundationSyncService
 from .database import DatabaseUnavailableError, open_database
@@ -13,7 +18,7 @@ from .migrations import MigrationError, apply_migrations
 from .schemas import (
     AutomationScheduleInput,
     AutomationScheduleState,
-    FoundationSyncRequest,
+    DailyWorkflowRequest,
     MarketEvidenceDataset,
     MarketEvidenceSyncRequest,
 )
@@ -291,6 +296,11 @@ class DailySyncScheduler:
             "last_target_trade_date": None,
             "next_check_at": None,
             "last_error": None,
+            "midday_last_decision": "午间快照调度尚未启动",
+            "midday_last_job_id": None,
+            "midday_last_target_trade_date": None,
+            "midday_next_check_at": None,
+            "midday_last_error": None,
             "evidence_last_decision": "龙虎榜盘后调度尚未启动",
             "evidence_last_job_id": None,
             "evidence_last_target_trade_date": None,
@@ -430,16 +440,56 @@ class DailySyncScheduler:
                 )
                 is_week_close = today_is_open and not later_open_dates
                 evidence = repository.foundation_sync_automation_state(today)
+                workflow_evidence = connection.execute(
+                    """
+                    select
+                        count(*) filter (where status in ('queued', 'running'))::integer
+                            as active_count,
+                        count(*) filter (where status='succeeded')::integer
+                            as succeeded_count,
+                        count(distinct parameters->>'schedule_attempt') filter (
+                            where parameters->>'trigger'='automatic'
+                        )::integer as automatic_attempt_count,
+                        max(completed_at) filter (
+                            where parameters->>'trigger'='automatic'
+                        ) as last_automatic_completed_at
+                    from sync_job
+                    where job_type='daily_workflow'
+                      and parameters->>'workflow_type'='post_close_closeout'
+                      and parameters->>'target_trade_date'=%s
+                    """,
+                    (today.isoformat(),),
+                ).fetchone() or {}
                 latest_daily_trade_date = repository.latest_daily_trade_date()
             foundation_succeeded = bool(evidence["target_succeeded"])
+            workflow_succeeded = int(workflow_evidence.get("succeeded_count") or 0) > 0
+            self._schedule_midday_workflow(
+                store=store,
+                checked_at=checked_at,
+                today_is_open=today_is_open,
+                config=config,
+            )
             action, reason, attempt, next_check = schedule_decision(
                 now=checked_at,
                 config=config,
                 today_is_open=today_is_open,
-                target_succeeded=foundation_succeeded,
-                active_count=int(evidence["active_count"]),
-                automatic_attempt_count=int(evidence["automatic_attempt_count"]),
-                last_automatic_completed_at=evidence["last_automatic_completed_at"],
+                # The closeout is complete only when its parent workflow has
+                # succeeded. A reusable foundation job alone must not suppress
+                # dragon-tiger and capital evidence stages.
+                target_succeeded=workflow_succeeded,
+                active_count=(
+                    int(evidence["active_count"])
+                    + int(workflow_evidence.get("active_count") or 0)
+                ),
+                automatic_attempt_count=int(
+                    workflow_evidence.get("automatic_attempt_count") or 0
+                ),
+                # Retry accounting is scoped to the parent workflow. Legacy
+                # foundation attempts remain reusable evidence but must not
+                # consume the closeout workflow's bounded retry budget.
+                last_automatic_completed_at=workflow_evidence.get(
+                    "last_automatic_completed_at"
+                ),
             )
             self._update_runtime(
                 last_decision=reason,
@@ -447,29 +497,21 @@ class DailySyncScheduler:
                 next_check_at=next_check,
             )
             if action == "run" and attempt is not None:
-                request = FoundationSyncRequest(
-                    daily_trade_date=today,
-                    advance_research=config.advance_research,
+                request = DailyWorkflowRequest(
+                    workflow_type="post_close_closeout",
+                    target_trade_date=today,
                     trigger="automatic",
                     schedule_attempt=attempt,
+                    advance_research=config.advance_research,
                 )
-                service = FoundationSyncService(store=store)
-                job_id = service.prepare_job(request)
+                service = DailyWorkflowService(store=store)
+                job_id, job_status, _ = service.prepare_job(request, now=checked_at)
                 self._update_runtime(
                     last_job_id=job_id,
-                    last_decision=f"自动同步第{attempt}次尝试运行中",
-                )
-                service.run_job(job_id, request)
-                with open_database(store) as connection:
-                    job = DataRepository(connection).get_job(job_id)
-                job_status = str(job["status"]) if job else "unknown"
-                foundation_succeeded = job_status == "succeeded"
-                self._update_runtime(
                     last_decision=(
-                        "自动同步与研究推进已完成"
-                        if foundation_succeeded
-                        else f"自动同步结果为{job_status}，等待重试或人工处置"
-                    )
+                        f"盘后收口第{attempt}次尝试已"
+                        f"{('入队' if job_status == 'queued' else job_status)}"
+                    ),
                 )
             self._schedule_next_morning_margin(
                 store=store,
@@ -524,6 +566,7 @@ class DailySyncScheduler:
                 is_week_close=is_week_close,
                 enabled=config.enabled,
             )
+            DailyWorkflowService(store=store).reconcile_waiting_workflows()
         except (
             ConfigStoreError,
             DatabaseUnavailableError,
@@ -542,6 +585,79 @@ class DailySyncScheduler:
                 last_decision="自动调度发生未预期错误，已熔断至下次检查",
                 last_error=str(exc),
                 next_check_at=None,
+            )
+
+    def _schedule_midday_workflow(
+        self,
+        *,
+        store: EncryptedBootstrapStore,
+        checked_at: datetime,
+        today_is_open: bool,
+        config: AutomationScheduleInput,
+    ) -> None:
+        midday_time = time.fromisoformat(config.midday_time)
+        current = checked_at.timetz().replace(tzinfo=None)
+        next_check = datetime.combine(checked_at.date(), midday_time, tzinfo=checked_at.tzinfo)
+        if not config.enabled or not config.midday_enabled:
+            self._update_runtime(
+                midday_last_decision="午间快照自动任务已关闭",
+                midday_next_check_at=None,
+            )
+            return
+        if not today_is_open:
+            self._update_runtime(
+                midday_last_decision="今日不是开放交易日，午间快照跳过",
+                midday_last_target_trade_date=None,
+                midday_next_check_at=None,
+            )
+            return
+        if current < midday_time:
+            self._update_runtime(
+                midday_last_decision=f"等待{config.midday_time}午间快照",
+                midday_last_target_trade_date=checked_at.date(),
+                midday_next_check_at=next_check,
+                midday_last_error=None,
+            )
+            return
+        if current >= MIDDAY_END:
+            self._update_runtime(
+                midday_last_decision="午间窗口已结束，保留最后合格快照",
+                midday_last_target_trade_date=checked_at.date(),
+                midday_next_check_at=None,
+            )
+            return
+        try:
+            request = DailyWorkflowRequest(
+                workflow_type="midday_snapshot",
+                target_trade_date=checked_at.date(),
+                trigger="automatic",
+                schedule_attempt=1,
+            )
+            job_id, job_status, reused = DailyWorkflowService(store=store).prepare_job(
+                request,
+                now=checked_at,
+            )
+            labels = {
+                "queued": "已入队",
+                "running": "执行中",
+                "succeeded": "已完成",
+                "partial": "存在缺口",
+            }
+            self._update_runtime(
+                midday_last_job_id=job_id,
+                midday_last_target_trade_date=checked_at.date(),
+                midday_last_decision=(
+                    f"午间快照{labels.get(job_status, job_status)}"
+                    + ("（复用当日任务）" if reused else "")
+                ),
+                midday_next_check_at=None,
+                midday_last_error=None,
+            )
+        except DailyWorkflowError as exc:
+            self._update_runtime(
+                midday_last_decision="午间快照未创建",
+                midday_last_error=str(exc),
+                midday_next_check_at=None,
             )
 
     def _schedule_next_morning_margin(

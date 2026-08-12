@@ -18,6 +18,7 @@ from .database import open_database
 from .migrations import apply_migrations
 
 SOURCE_VERSION = "tushare-pro-financial-v1.3-balance-sheet"
+HISTORICAL_SOURCE_VERSION = "tushare-pro-financial-pit-v1.0"
 COMPLETION_SOURCE_VERSION = "tushare-pro-financial-v1.2-announcement-partition"
 DATASET = "financial_report_metric"
 
@@ -407,6 +408,185 @@ class FinancialReportSyncService:
         self._complete_job(job_id, status, result)
         return {"status": status, "job_id": job_id, **result}
 
+    def sync_historical_period_versions(
+        self,
+        start_period: date,
+        end_period: date,
+    ) -> dict[str, Any]:
+        """Synchronize a bounded range while preserving every disclosed version."""
+        periods = self._historical_periods(start_period, end_period)
+        job_id = uuid4()
+        observation_cutoff = date.today()
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            known_securities = {
+                str(row["ts_code"])
+                for row in connection.execute(
+                    "select ts_code from security_master"
+                ).fetchall()
+            }
+            security_aliases = {
+                str(row["alias_code"]): str(row["canonical_ts_code"])
+                for row in connection.execute(
+                    """
+                    select alias_code, canonical_ts_code
+                    from security_code_alias
+                    """
+                ).fetchall()
+            }
+            if not known_securities:
+                raise FinancialSyncError("证券主数据为空，不能同步历史财报")
+            parameters = {
+                "start_period": start_period.isoformat(),
+                "end_period": end_period.isoformat(),
+                "observation_cutoff": observation_cutoff.isoformat(),
+                "periods": [period.isoformat() for period in periods],
+                "request_limit": len(periods) * 4,
+                "mode": "historical_versioned_period_vip",
+                "point_in_time_versions": True,
+            }
+            connection.execute(
+                """
+                insert into sync_job(id, job_type, status, parameters, started_at)
+                values (%s, 'financial_reports_history', 'running', %s, now())
+                """,
+                (job_id, Jsonb(parameters)),
+            )
+            connection.commit()
+
+        tushare = self.tushare or self._tushare_client()
+        total_raw_rows = 0
+        total_metric_rows = 0
+        failed_periods = 0
+        partial_periods = 0
+        period_results: list[dict[str, Any]] = []
+        active_batch_id: UUID | None = None
+        try:
+            for period in periods:
+                batch_id = uuid4()
+                active_batch_id = batch_id
+                self._start_period_batch(
+                    job_id,
+                    batch_id,
+                    period,
+                    observation_cutoff,
+                    mode="historical_versioned_period_vip",
+                )
+                endpoint_errors: list[dict[str, str]] = []
+                endpoint_rows: dict[str, list[RawRow]] = {}
+                calls = (
+                    ("income", tushare.fetch_income_period),
+                    ("balancesheet", tushare.fetch_balance_sheet_period),
+                    ("cashflow", tushare.fetch_cashflow_period),
+                    ("fina_indicator", tushare.fetch_financial_indicator_period),
+                )
+                for dataset, fetch in calls:
+                    try:
+                        rows = fetch(period)
+                        endpoint_rows[dataset] = rows
+                        if len(rows) >= 10_000:
+                            endpoint_errors.append(
+                                {
+                                    "dataset": dataset,
+                                    "error": "possible_supplier_result_cap_reached",
+                                }
+                            )
+                    except DataSourceError as exc:
+                        endpoint_rows[dataset] = []
+                        endpoint_errors.append(
+                            {"dataset": dataset, "error": str(exc)}
+                        )
+                raw_records = [
+                    (dataset, row)
+                    for dataset, rows in endpoint_rows.items()
+                    for row in rows
+                ]
+                metrics, unknown_security_count = (
+                    self._merge_market_period_versions(
+                        period,
+                        endpoint_rows.get("income", []),
+                        endpoint_rows.get("cashflow", []),
+                        endpoint_rows.get("fina_indicator", []),
+                        endpoint_rows.get("balancesheet", []),
+                        known_securities=known_securities,
+                        observation_cutoff=observation_cutoff,
+                        security_aliases=security_aliases,
+                    )
+                )
+                if not raw_records:
+                    failed_periods += 1
+                    self._mark_batch_failed(
+                        batch_id,
+                        "四个VIP接口均未返回历史原始记录",
+                        endpoint_errors,
+                    )
+                    period_results.append(
+                        {
+                            "period": period.isoformat(),
+                            "status": "failed",
+                            "raw_row_count": 0,
+                            "metric_row_count": 0,
+                            "errors": endpoint_errors,
+                        }
+                    )
+                    active_batch_id = None
+                    continue
+                batch_status = (
+                    "partial"
+                    if endpoint_errors or unknown_security_count or not metrics
+                    else "succeeded"
+                )
+                if batch_status == "partial":
+                    partial_periods += 1
+                self._persist_period_batch(
+                    batch_id,
+                    raw_records,
+                    metrics,
+                    endpoint_errors,
+                    unknown_security_count=unknown_security_count,
+                    status=batch_status,
+                    source_version=HISTORICAL_SOURCE_VERSION,
+                )
+                total_raw_rows += len(raw_records)
+                total_metric_rows += len(metrics)
+                period_results.append(
+                    {
+                        "period": period.isoformat(),
+                        "status": batch_status,
+                        "raw_row_count": len(raw_records),
+                        "metric_row_count": len(metrics),
+                        "unknown_security_count": unknown_security_count,
+                        "errors": endpoint_errors,
+                    }
+                )
+                active_batch_id = None
+            if total_metric_rows == 0:
+                raise FinancialSyncError("历史财报接口未形成可用时点版本")
+        except Exception as exc:
+            if active_batch_id is not None:
+                try:
+                    self._mark_batch_failed(active_batch_id, str(exc), [])
+                except Exception:
+                    pass
+            self._mark_job_failed(job_id, str(exc))
+            raise
+
+        status = "partial" if failed_periods or partial_periods else "succeeded"
+        result = {
+            "start_period": start_period.isoformat(),
+            "end_period": end_period.isoformat(),
+            "observation_cutoff": observation_cutoff.isoformat(),
+            "period_count": len(periods),
+            "request_limit": len(periods) * 4,
+            "failed_period_count": failed_periods,
+            "partial_period_count": partial_periods,
+            "raw_row_count": total_raw_rows,
+            "metric_row_count": total_metric_rows,
+            "periods": period_results,
+        }
+        self._complete_job(job_id, status, result)
+        return {"status": status, "job_id": job_id, **result}
+
     def _tushare_client(self) -> TushareAdapter:
         config = self.store.raw_data_sources()
         if config is None or not config.get("tushare_token"):
@@ -439,6 +619,27 @@ class FinancialReportSyncService:
             period for period in available if period.month == 12
         ][:annual_years]
         return sorted(set(recent_quarters) | set(recent_annuals), reverse=True)
+
+    @staticmethod
+    def _historical_periods(start_period: date, end_period: date) -> list[date]:
+        if start_period > end_period:
+            raise FinancialSyncError("历史财报起始报告期不得晚于结束报告期")
+        valid_ends = {(3, 31), (6, 30), (9, 30), (12, 31)}
+        if (start_period.month, start_period.day) not in valid_ends:
+            raise FinancialSyncError("历史财报起始日期必须是标准季度末")
+        if (end_period.month, end_period.day) not in valid_ends:
+            raise FinancialSyncError("历史财报结束日期必须是标准季度末")
+        if end_period > date.today():
+            raise FinancialSyncError("历史财报结束日期不得晚于当前日期")
+        periods = [
+            date(year, month, day)
+            for year in range(start_period.year, end_period.year + 1)
+            for month, day in ((3, 31), (6, 30), (9, 30), (12, 31))
+            if start_period <= date(year, month, day) <= end_period
+        ]
+        if not periods or len(periods) > 12:
+            raise FinancialSyncError("单次历史财报同步必须覆盖1至12个季度")
+        return periods
 
     @staticmethod
     def _resolve_run(connection: Any, run_id: UUID | None) -> dict[str, Any]:
@@ -626,6 +827,84 @@ class FinancialReportSyncService:
                 metric for metric in merged if metric["report_period"] == period
             )
         return metrics, len(unknown_securities)
+
+    @classmethod
+    def _merge_market_period_versions(
+        cls,
+        period: date,
+        income_rows: list[RawRow],
+        cashflow_rows: list[RawRow],
+        indicator_rows: list[RawRow],
+        balance_rows: list[RawRow] | None = None,
+        *,
+        known_securities: set[str],
+        observation_cutoff: date,
+        security_aliases: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        grouped: dict[str, dict[str, list[RawRow]]] = defaultdict(
+            lambda: {
+                "income": [],
+                "cashflow": [],
+                "fina_indicator": [],
+                "balancesheet": [],
+            }
+        )
+        for dataset, source_rows in (
+            ("income", income_rows),
+            ("cashflow", cashflow_rows),
+            ("fina_indicator", indicator_rows),
+            ("balancesheet", balance_rows or []),
+        ):
+            for row in source_rows:
+                source_ts_code = str(row.get("ts_code") or "").strip()
+                ts_code = (security_aliases or {}).get(source_ts_code, source_ts_code)
+                if ts_code:
+                    grouped[ts_code][dataset].append(
+                        dict(row) | {"_source_ts_code": source_ts_code}
+                    )
+
+        unknown_securities = set(grouped) - known_securities
+        versioned: dict[tuple[str, date, date], dict[str, Any]] = {}
+        for ts_code in sorted(set(grouped) & known_securities):
+            security_rows = grouped[ts_code]
+            known_dates = sorted(
+                {
+                    known_at
+                    for rows in security_rows.values()
+                    for row in rows
+                    if (known_at := cls._known_date(row)) is not None
+                    and known_at <= observation_cutoff
+                }
+            )
+            for known_at in known_dates:
+                merged = cls._merge_security_reports(
+                    ts_code,
+                    security_rows["income"],
+                    security_rows["cashflow"],
+                    security_rows["fina_indicator"],
+                    balance_rows=security_rows["balancesheet"],
+                    as_of_date=known_at,
+                    quarter_limit=1,
+                    annual_years=1,
+                )
+                for metric in merged:
+                    if metric["report_period"] != period:
+                        continue
+                    metric["raw_evidence"].update(
+                        {
+                            "point_in_time_version": True,
+                            "version_observation_cutoff": (
+                                observation_cutoff.isoformat()
+                            ),
+                        }
+                    )
+                    key = (
+                        str(metric["ts_code"]),
+                        metric["report_period"],
+                        metric["known_at"],
+                    )
+                    versioned[key] = metric
+        return list(versioned.values()), len(unknown_securities)
 
     @classmethod
     def _merge_security_reports(
@@ -851,11 +1130,13 @@ class FinancialReportSyncService:
         batch_id: UUID,
         period: date,
         as_of_date: date,
+        *,
+        mode: str = "market_period_vip",
     ) -> None:
         metadata = {
             "period": period.isoformat(),
             "as_of_date": as_of_date.isoformat(),
-            "mode": "market_period_vip",
+            "mode": mode,
             "request_limit": 4,
         }
         with open_database(self.store) as connection:
@@ -865,11 +1146,19 @@ class FinancialReportSyncService:
                     id, job_id, source, dataset, mode, status,
                     requested_start, requested_end, metadata
                 ) values (
-                    %s, %s, 'tushare', %s, 'market_period_vip',
+                    %s, %s, 'tushare', %s, %s,
                     'running', %s, %s, %s
                 )
                 """,
-                (batch_id, job_id, DATASET, period, period, Jsonb(metadata)),
+                (
+                    batch_id,
+                    job_id,
+                    DATASET,
+                    mode,
+                    period,
+                    period,
+                    Jsonb(metadata),
+                ),
             )
             connection.commit()
 

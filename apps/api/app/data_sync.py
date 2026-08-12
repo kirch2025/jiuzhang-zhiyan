@@ -12,6 +12,7 @@ from .data_quality import (
     normalize_adjustment_factor,
     normalize_broker_recommendation,
     normalize_cn_gdp,
+    normalize_company_profile,
     normalize_concept_master,
     normalize_concept_membership,
     normalize_concept_moneyflow,
@@ -43,7 +44,7 @@ from .data_quality import (
     normalize_trade_calendar,
     normalize_trading_halt,
 )
-from .data_repository import DataRepository
+from .data_repository import DataRepository, quality_issues_are_quarantined
 from .data_sources import (
     AkshareAdapter,
     DataSourceFailoverError,
@@ -279,6 +280,20 @@ class FoundationSyncService:
                 repository = DataRepository(connection)
                 repository.mark_job_running(job_id)
                 summaries: list[dict[str, Any]] = []
+                retry_datasets = set(request.retry_datasets or [])
+
+                def should_sync(dataset: str) -> bool:
+                    return not retry_datasets or dataset in retry_datasets
+
+                def reused_summary(dataset: str, source: str = primary_source) -> dict[str, Any]:
+                    return {
+                        "dataset": dataset,
+                        "source": source,
+                        "status": "succeeded",
+                        "accepted_count": 0,
+                        "rejected_count": 0,
+                        "reason": "reused_previous_success",
+                    }
 
                 summaries.append(
                     self._ingest(
@@ -302,15 +317,69 @@ class FoundationSyncService:
                         upserter=repository.upsert_securities,
                         key_fields=("ts_code",),
                     )
+                    if should_sync("security_master")
+                    else reused_summary("security_master")
                 )
 
+                company_observed_on = date.today()
+                latest_company_observation = (
+                    repository.latest_company_profile_observed_on()
+                )
+                company_profile_due = (
+                    request.trigger == "manual"
+                    or latest_company_observation is None
+                    or latest_company_observation <= company_observed_on - timedelta(days=7)
+                )
+                if not should_sync("security_company_profile_snapshot"):
+                    summaries.append(
+                        reused_summary("security_company_profile_snapshot", "tushare")
+                    )
+                elif company_profile_due:
+                    summaries.append(
+                        self._ingest(
+                            repository,
+                            job_id=job_id,
+                            source="tushare",
+                            dataset="security_company_profile_snapshot",
+                            mode="observation_snapshot",
+                            requested_start=company_observed_on,
+                            requested_end=company_observed_on,
+                            fetcher=tushare.fetch_company_profiles,
+                            normalizer=partial(
+                                normalize_company_profile,
+                                observed_on=company_observed_on,
+                            ),
+                            upserter=repository.upsert_company_profiles,
+                            key_fields=("ts_code",),
+                            metadata={
+                                "availability_scope": "observation_snapshot",
+                                "historical_backfill_forbidden": True,
+                                "automatic_refresh_interval_days": 7,
+                            },
+                            validate_security_reference=True,
+                            skip_unreferenced=True,
+                        )
+                    )
+                else:
+                    assert latest_company_observation is not None
+                    summaries.append(
+                        {
+                            "dataset": "security_company_profile_snapshot",
+                            "source": "tushare",
+                            "status": "skipped",
+                            "reason": "automatic_weekly_snapshot_not_due",
+                            "latest_observed_on": latest_company_observation.isoformat(),
+                        }
+                    )
+
                 for exchange in ("SSE", "SZSE"):
+                    dataset = f"trade_calendar_{exchange.lower()}"
                     summaries.append(
                         self._ingest(
                             repository,
                             job_id=job_id,
                             source=primary_source,
-                            dataset=f"trade_calendar_{exchange.lower()}",
+                            dataset=dataset,
                             mode="range",
                             requested_start=request.calendar_start,
                             requested_end=request.calendar_end,
@@ -327,6 +396,8 @@ class FoundationSyncService:
                             upserter=repository.upsert_trade_calendar,
                             key_fields=("exchange", "cal_date"),
                         )
+                        if should_sync(dataset)
+                        else reused_summary(dataset)
                     )
 
                 daily_date = request.daily_trade_date or repository.latest_open_date(
@@ -378,6 +449,8 @@ class FoundationSyncService:
                             },
                             validate_security_reference=True,
                         )
+                        if should_sync("daily_bar")
+                        else reused_summary("daily_bar")
                     )
                     summaries.append(
                         self._ingest(
@@ -409,6 +482,8 @@ class FoundationSyncService:
                             },
                             validate_security_reference=True,
                         )
+                        if should_sync("daily_basic")
+                        else reused_summary("daily_basic")
                     )
                     summaries.append(
                         self._ingest(
@@ -437,6 +512,8 @@ class FoundationSyncService:
                             },
                             validate_security_reference=True,
                         )
+                        if should_sync("adjustment_factor")
+                        else reused_summary("adjustment_factor")
                     )
                     summaries.append(
                         self._ingest(
@@ -473,6 +550,8 @@ class FoundationSyncService:
                             validate_security_reference=True,
                             allow_empty=True,
                         )
+                        if should_sync("trading_halt")
+                        else reused_summary("trading_halt")
                     )
                     summaries.append(
                         self._ingest(
@@ -503,6 +582,8 @@ class FoundationSyncService:
                             validate_security_reference=True,
                             skip_unreferenced=True,
                         )
+                        if should_sync("price_limit")
+                        else reused_summary("price_limit")
                     )
                     summaries.append(
                         self._ingest(
@@ -535,6 +616,8 @@ class FoundationSyncService:
                             validate_security_reference=True,
                             allow_empty=True,
                         )
+                        if should_sync("st_status")
+                        else reused_summary("st_status")
                     )
 
                 failed = sum(summary["status"] == "failed" for summary in summaries)
@@ -577,7 +660,9 @@ class FoundationSyncService:
                         if freshness["strategy_current"]:
                             research_result = {
                                 "status": "already_current",
-                                "target_trade_date": freshness["latest_input_date"],
+                                "target_trade_date": self._json_safe_date(
+                                    freshness["latest_input_date"]
+                                ),
                             }
                         else:
                             advancement_id = freshness_service.prepare_advancement()
@@ -2057,6 +2142,7 @@ class FoundationSyncService:
         normalized_natural_keys: list[str] = []
         out_of_scope_keys: list[str] = []
         rejected = 0
+        quarantined_rejections = 0
         try:
             fetched = fetcher()
             if isinstance(fetched, RoutedRows):
@@ -2091,6 +2177,12 @@ class FoundationSyncService:
                 )
                 if result.row is None:
                     rejected += 1
+                    if quality_issues_are_quarantined(
+                        dataset,
+                        natural_key,
+                        result.issues,
+                    ):
+                        quarantined_rejections += 1
                 else:
                     accepted.append(result.row)
                     normalized_natural_keys.append(natural_key)
@@ -2169,11 +2261,18 @@ class FoundationSyncService:
                     natural_keys=normalized_natural_keys,
                 )
             repository.connection.commit()
-            status = "partial" if rejected else "succeeded"
+            status, blocking_rejections = self._batch_completion_status(
+                rejected,
+                quarantined_rejections,
+            )
             completed_metadata = (
                 (metadata or {})
                 | routing_metadata
-                | {"out_of_scope_skipped_count": len(out_of_scope_keys)}
+                | {
+                    "out_of_scope_skipped_count": len(out_of_scope_keys),
+                    "quarantined_rejection_count": quarantined_rejections,
+                    "blocking_rejection_count": blocking_rejections,
+                }
             )
             repository.complete_batch(
                 batch_id,
@@ -2192,6 +2291,8 @@ class FoundationSyncService:
                 "row_count": len(raw_rows),
                 "accepted_count": len(accepted),
                 "rejected_count": rejected,
+                "quarantined_rejection_count": quarantined_rejections,
+                "blocking_rejection_count": blocking_rejections,
                 "out_of_scope_skipped_count": len(out_of_scope_keys),
             }
         except Exception as exc:
@@ -2228,3 +2329,15 @@ class FoundationSyncService:
                 "rejected_count": len(raw_rows),
                 "error_message": error_message,
             }
+
+    @staticmethod
+    def _batch_completion_status(
+        rejected_count: int,
+        quarantined_rejection_count: int,
+    ) -> tuple[str, int]:
+        blocking_rejections = max(0, rejected_count - quarantined_rejection_count)
+        return ("partial" if blocking_rejections else "succeeded"), blocking_rejections
+
+    @staticmethod
+    def _json_safe_date(value: Any) -> Any:
+        return value.isoformat() if isinstance(value, date) else value

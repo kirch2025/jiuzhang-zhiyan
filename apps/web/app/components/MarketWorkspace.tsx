@@ -341,7 +341,7 @@ export function MarketWorkspace() {
           }
         />
 
-        <nav className="market-research-nav" aria-label="行情中心工作区导航">
+        <nav className="market-research-nav workspace-local-nav" aria-label="行情中心工作区导航">
           <a href="#market-pulse"><span>01 · MARKET</span><strong>市场态势</strong></a>
           <a href="#security-universe"><span>02 · DISCOVERY</span><strong>证券发现</strong></a>
           <a href="#security-chart"><span>03 · SECURITY</span><strong>个股诊断</strong></a>

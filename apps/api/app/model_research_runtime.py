@@ -3,7 +3,9 @@ from typing import Final
 
 ALGORITHM_MODULES: Final[dict[str, str | None]] = {
     "linear_factor": None,
+    "lightgbm_lambdarank_5d": "lightgbm",
     "lightgbm_lambdarank": "lightgbm",
+    "lightgbm_lambdarank_60d": "lightgbm",
     "xgboost_ranker": "xgboost",
 }
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import date
 from typing import Any
 from uuid import UUID
 
@@ -17,6 +18,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--annual-years", type=int, default=5)
     result.add_argument("--complete-candidate-cashflows", action="store_true")
     result.add_argument("--max-announcement-dates", type=int, default=20)
+    result.add_argument("--history-start-period", type=date.fromisoformat)
+    result.add_argument("--history-end-period", type=date.fromisoformat)
     return result
 
 
@@ -27,7 +30,16 @@ def _json_default(value: Any) -> str:
 def main() -> int:
     args = parser().parse_args()
     service = FinancialReportSyncService()
-    if args.complete_candidate_cashflows:
+    if args.history_start_period is not None or args.history_end_period is not None:
+        if args.history_start_period is None or args.history_end_period is None:
+            raise SystemExit(
+                "--history-start-period and --history-end-period must be used together"
+            )
+        result = service.sync_historical_period_versions(
+            args.history_start_period,
+            args.history_end_period,
+        )
+    elif args.complete_candidate_cashflows:
         result = service.complete_candidate_cashflows(
             args.run_id,
             max_announcement_dates=args.max_announcement_dates,

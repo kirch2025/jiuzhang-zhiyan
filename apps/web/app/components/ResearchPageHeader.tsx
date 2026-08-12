@@ -19,8 +19,11 @@ export function ResearchPageHeader({
   detail,
   action,
 }: ResearchPageHeaderProps) {
+  const usesCompactStatus =
+    typeof status === "string" && Array.from(status).length >= 24;
+
   return (
-    <header className="market-research-header research-page-header">
+    <header className="market-research-header research-page-header" data-ui-standard="jz-research-v3">
       <div>
         <div className="module-code">{code}</div>
         <h1>{title}</h1>
@@ -33,7 +36,7 @@ export function ResearchPageHeader({
             <div className="research-header-actions">{action}</div>
           ) : null}
         </div>
-        <strong>{status}</strong>
+        <strong className={usesCompactStatus ? "is-long-status" : undefined}>{status}</strong>
         <em>{detail}</em>
       </div>
     </header>

@@ -136,7 +136,9 @@ def test_research_release_is_decoupled_from_production_promotion() -> None:
 def test_challenger_runtime_is_explicit_and_does_not_authorize_trading() -> None:
     assert ALGORITHM_MODULES == {
         "linear_factor": None,
+        "lightgbm_lambdarank_5d": "lightgbm",
         "lightgbm_lambdarank": "lightgbm",
+        "lightgbm_lambdarank_60d": "lightgbm",
         "xgboost_ranker": "xgboost",
     }
     assert all(runtime_available(code) for code in ALGORITHM_MODULES)

@@ -12,12 +12,14 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from .config_store import EncryptedBootstrapStore
+from .daily_workflow_service import DailyWorkflowService
 from .data_sync import FoundationSyncService
 from .database import DatabaseUnavailableError, open_database
 from .migrations import MigrationError, apply_migrations
 from .model_research_service import ModelResearchService
 from .schemas import (
     DailyBackfillRequest,
+    DailyWorkflowRequest,
     DividendBackfillRequest,
     FoundationSyncRequest,
     MarketEvidenceSyncRequest,
@@ -33,6 +35,7 @@ SUPPORTED_JOB_TYPES = frozenset(
         "market_evidence_sync",
         "model_research_challenge",
         "model_research_inference",
+        "daily_workflow",
     }
 )
 RUN_ROOT = Path(__file__).resolve().parents[3] / "var" / "run"
@@ -133,6 +136,12 @@ def _execute_job(job: dict[str, Any]) -> None:
         return
     if job_type == "model_research_inference":
         ModelResearchService(store=EncryptedBootstrapStore()).run_inference_job(job_id)
+        return
+    if job_type == "daily_workflow":
+        DailyWorkflowService(store=EncryptedBootstrapStore()).run_job(
+            job_id,
+            DailyWorkflowRequest.model_validate(parameters),
+        )
         return
     service = FoundationSyncService(store=EncryptedBootstrapStore())
     if job_type == "foundation_sync":

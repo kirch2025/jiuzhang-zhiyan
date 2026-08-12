@@ -127,6 +127,26 @@ class TushareAdapter:
             securities.update({str(row["ts_code"]): row for row in rows if row.get("ts_code")})
         return list(securities.values())
 
+    def fetch_company_profiles(self) -> list[RawRow]:
+        fields = [
+            "ts_code",
+            "com_name",
+            "chairman",
+            "manager",
+            "reg_capital",
+            "setup_date",
+            "province",
+            "city",
+            "website",
+            "employees",
+            "main_business",
+        ]
+        profiles: dict[str, RawRow] = {}
+        for exchange in ("SSE", "SZSE", "BSE"):
+            rows = self._query("stock_company", {"exchange": exchange}, fields)
+            profiles.update({str(row["ts_code"]): row for row in rows if row.get("ts_code")})
+        return list(profiles.values())
+
     def fetch_bse_code_mapping(self) -> list[RawRow]:
         """Return Tushare's authoritative old-to-current BSE code mapping."""
         return self._query(
@@ -244,6 +264,32 @@ class TushareAdapter:
                 "total_mv",
                 "circ_mv",
             ],
+        )
+
+    def fetch_chip_performance(self, ts_code: str, trade_date: date) -> list[RawRow]:
+        return self._query(
+            "cyq_perf",
+            {"ts_code": ts_code, "trade_date": trade_date.strftime("%Y%m%d")},
+            [
+                "ts_code",
+                "trade_date",
+                "his_low",
+                "his_high",
+                "cost_5pct",
+                "cost_15pct",
+                "cost_50pct",
+                "cost_85pct",
+                "cost_95pct",
+                "weight_avg",
+                "winner_rate",
+            ],
+        )
+
+    def fetch_chip_distribution(self, ts_code: str, trade_date: date) -> list[RawRow]:
+        return self._query(
+            "cyq_chips",
+            {"ts_code": ts_code, "trade_date": trade_date.strftime("%Y%m%d")},
+            ["ts_code", "trade_date", "price", "percent"],
         )
 
     def fetch_income_statements(

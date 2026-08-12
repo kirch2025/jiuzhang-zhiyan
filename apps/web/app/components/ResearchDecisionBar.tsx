@@ -50,13 +50,20 @@ export function ResearchDecisionBar({
         </ol>
       </header>
       <div className="research-decision-grid">
-        {items.map((item) => (
-          <article key={item.label} data-tone={item.tone ?? "neutral"}>
+        {items.map((item) => {
+          const usesCompactValue =
+            typeof item.value === "string" && Array.from(item.value).length >= 10;
+
+          return <article
+            key={item.label}
+            data-tone={item.tone ?? "neutral"}
+            className={usesCompactValue ? "is-long-value" : undefined}
+          >
             <span>{item.label}</span>
             <strong>{item.value}</strong>
             <em>{item.detail}</em>
-          </article>
-        ))}
+          </article>;
+        })}
       </div>
     </section>
   );
