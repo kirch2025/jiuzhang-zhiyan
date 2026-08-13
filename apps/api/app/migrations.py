@@ -1,4 +1,5 @@
 import hashlib
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,12 @@ class MigrationError(RuntimeError):
 
 def migration_directory() -> Path:
     return Path(__file__).resolve().parents[1] / "migrations"
+
+
+def _validate_schema_name(schema: str) -> str:
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", schema):
+        raise MigrationError("数据库迁移Schema名称无效")
+    return schema
 
 
 def _migration_manifest() -> dict[str, tuple[Path, str]]:
@@ -38,18 +45,24 @@ def _validate_existing(
     return [version for version in manifest if version not in existing]
 
 
-def verify_migrations(connection: psycopg.Connection[dict[str, Any]]) -> None:
+def verify_migrations(
+    connection: psycopg.Connection[dict[str, Any]],
+    *,
+    schema: str = "public",
+) -> None:
     """Verify the deployed schema without requiring any DDL privilege."""
 
     manifest = _migration_manifest()
+    schema = _validate_schema_name(schema)
     try:
         relation = connection.execute(
-            "select to_regclass('public.schema_migration') as relation"
+            "select to_regclass(%s) as relation",
+            (f"{schema}.schema_migration",),
         ).fetchone()
         if relation is None or relation["relation"] is None:
             raise MigrationError("数据库尚未初始化，请先执行 tools/harness.ps1 migrate")
         existing_rows = connection.execute(
-            "select version, checksum from schema_migration"
+            f"select version, checksum from {schema}.schema_migration"
         ).fetchall()
     except psycopg.Error as exc:
         raise MigrationError("数据库迁移状态校验失败") from exc
@@ -68,22 +81,31 @@ def apply_migrations(
     connection: psycopg.Connection[dict[str, Any]],
     *,
     allow_changes: bool = False,
+    schema: str = "public",
+    target_version: str | None = None,
 ) -> list[str]:
     """Validate by default; mutate the schema only from an explicit operator command."""
 
     if not allow_changes:
-        verify_migrations(connection)
+        verify_migrations(connection, schema=schema)
         return []
 
     manifest = _migration_manifest()
+    schema = _validate_schema_name(schema)
+    if target_version is not None and target_version not in manifest:
+        raise MigrationError(f"目标迁移{target_version}不存在")
     applied: list[str] = []
 
     try:
         with connection.transaction():
             connection.execute("select pg_advisory_xact_lock(%s)", (MIGRATION_LOCK_ID,))
             connection.execute(
-                """
-                create table if not exists schema_migration (
+                "select set_config('search_path', %s, true)",
+                (f"{schema},public",),
+            )
+            connection.execute(
+                f"""
+                create table if not exists {schema}.schema_migration (
                     version text primary key,
                     checksum text not null,
                     applied_at timestamptz not null default now()
@@ -91,17 +113,23 @@ def apply_migrations(
                 """
             )
             existing_rows = connection.execute(
-                "select version, checksum from schema_migration"
+                f"select version, checksum from {schema}.schema_migration"
             ).fetchall()
             existing = {str(row["version"]): str(row["checksum"]) for row in existing_rows}
             pending = _validate_existing(existing, manifest)
+            if target_version is not None:
+                ordered_versions = list(manifest)
+                target_index = ordered_versions.index(target_version)
+                allowed_versions = set(ordered_versions[: target_index + 1])
+                pending = [version for version in pending if version in allowed_versions]
 
             for version in pending:
                 path, checksum = manifest[version]
                 sql = path.read_text("utf-8")
                 connection.execute(sql, prepare=False)
                 connection.execute(
-                    "insert into schema_migration(version, checksum) values (%s, %s)",
+                    f"insert into {schema}.schema_migration(version, checksum) "
+                    "values (%s, %s)",
                     (version, checksum),
                 )
                 applied.append(version)

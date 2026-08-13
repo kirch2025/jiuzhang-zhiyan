@@ -665,6 +665,18 @@ SYSTEM与本机Administrators。HARNESS的API启动门禁改用 `/ready`，不�
 应用账户不能建表、写迁移台账或修改审计账本后，才替换运行配置。日常业务连接只能
 验证迁移状态；结构变更统一由 `.\tools\harness.ps1 migrate` 使用独立迁移密文执行。
 
+高风险补充门禁：
+
+```powershell
+.\tools\harness.ps1 test-integration
+.\tools\harness.ps1 test-risk-coverage
+.\tools\harness.ps1 test-browser
+```
+
+- `test-integration` 使用独立迁移账户创建随机 `jz_integration_*` Schema，执行完整迁移链并在 `finally` 中 `DROP SCHEMA ... CASCADE`；不得连接或清空现有业务表。
+- `test-risk-coverage` 对加密配置、DPAPI密钥提供器和迁移门禁设置合计80%的最低行覆盖率。
+- `test-browser` 启动受管API/Worker/Web后使用本机Chrome执行Playwright；只验证未登录重定向、登录表单、密码显隐和受控错误，不提交真实密码。
+
 ### 挑战模型非重叠窗口稳定性
 
 ```powershell

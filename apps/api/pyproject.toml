@@ -39,7 +39,10 @@ include = ["app*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not postgres_integration'"
+markers = [
+  "postgres_integration: isolated tests against the configured real PostgreSQL server",
+]
 filterwarnings = [
   "error::starlette.exceptions.StarletteDeprecationWarning",
 ]

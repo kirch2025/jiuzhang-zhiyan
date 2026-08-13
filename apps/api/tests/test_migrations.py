@@ -90,6 +90,27 @@ def test_explicit_migration_command_is_the_only_ddl_path(
     assert migrations.apply_migrations(connection, allow_changes=True) == ["0001_initial"]
     assert any("pg_advisory_xact_lock" in statement for statement in connection.statements)
     assert any(
-        "create table if not exists schema_migration" in statement
+        "create table if not exists public.schema_migration" in statement
         for statement in connection.statements
     )
+
+
+def test_migration_schema_identifier_is_strictly_bounded() -> None:
+    connection = _Connection([])
+
+    with pytest.raises(MigrationError, match="Schema名称无效"):
+        migrations.apply_migrations(connection, schema="public; drop schema public")
+
+
+def test_unknown_target_migration_fails_before_database_access(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(migrations, "migration_directory", lambda: _manifest_dir(tmp_path))
+    connection = _Connection([])
+
+    with pytest.raises(MigrationError, match="目标迁移0000_missing不存在"):
+        migrations.apply_migrations(
+            connection,
+            allow_changes=True,
+            target_version="0000_missing",
+        )

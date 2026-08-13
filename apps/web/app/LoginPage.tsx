@@ -1,6 +1,6 @@
 "use client";
 
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
 type LoginResponse = {
   user?: { username: string; display_name: string; must_change_password: boolean };
@@ -14,8 +14,10 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [message, setMessage] = useState("请输入账号和密码");
   const [services, setServices] = useState({ api: "checking", data: "checking" });
+  const pageRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
+    if (pageRef.current) pageRef.current.dataset.hydrated = "true";
     const controller = new AbortController();
     void Promise.allSettled([
       fetch("/health", { signal: controller.signal }),
@@ -53,7 +55,12 @@ export function LoginPage() {
   };
 
   return (
-    <main className="login-page" data-ui-standard="jz-research-v3">
+    <main
+      className="login-page"
+      data-ui-standard="jz-research-v3"
+      data-hydrated="false"
+      ref={pageRef}
+    >
       <section className="login-brand-panel">
         <div className="login-brand-lockup">
           <span className="brand-mark" aria-hidden="true"><span className="brand-mark-glyph">九</span></span>

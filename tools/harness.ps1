@@ -10,6 +10,9 @@ param(
         "harden-database-roles",
         "check",
         "test",
+        "test-integration",
+        "test-risk-coverage",
+        "test-browser",
         "build",
         "migrate",
         "database-performance",
@@ -230,6 +233,28 @@ switch ($Task) {
             "-m", "pytest", "--basetemp", $PytestBaseTemp
         ) $ApiRoot
         Invoke-Checked "npm.cmd" @("test") $WebRoot
+    }
+    "test-integration" {
+        $env:JIUZHANG_REQUIRE_POSTGRES_INTEGRATION = "1"
+        Invoke-Checked $VenvPython @(
+            "-m", "pytest", "-m", "postgres_integration",
+            "tests\test_postgres_integration.py"
+        ) $ApiRoot
+    }
+    "test-risk-coverage" {
+        Invoke-Checked $VenvPython @(
+            "-m", "pytest", "tests\test_api.py", "tests\test_migrations.py",
+            "--cov=app.config_store", "--cov=app.key_provider",
+            "--cov=app.migrations", "--cov-report=term-missing",
+            "--cov-fail-under=80"
+        ) $ApiRoot
+    }
+    "test-browser" {
+        Invoke-Checked "powershell.exe" @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", (Join-Path $PSScriptRoot "harness.ps1"), "dev-start"
+        ) $RepoRoot
+        Invoke-Checked "npm.cmd" @("run", "test:e2e") $WebRoot
     }
     "build" {
         $WebWasRunning = Test-ManagedWebRunning
