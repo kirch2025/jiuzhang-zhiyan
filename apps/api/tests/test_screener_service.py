@@ -10,13 +10,24 @@ class FakeRankingConnection:
     def __init__(self, score_rows: list[dict[str, object]]) -> None:
         self.score_rows = score_rows
         self.calls = 0
+        self.parameters: list[object] = []
 
-    def execute(self, _query: str, _params: object) -> "FakeRankingConnection":
+    def execute(self, _query: str, params: object) -> "FakeRankingConnection":
         self.calls += 1
+        self.parameters.append(params)
         return self
 
     def fetchone(self) -> dict[str, object] | None:
-        return {"id": "inference-1"} if self.calls == 1 else None
+        return (
+            {
+                "id": "inference-1",
+                "model_run_id": "model-run-released",
+                "algorithm_code": PRIMARY_RANKING_MODEL,
+                "artifact_checksum": "a" * 64,
+            }
+            if self.calls == 1
+            else None
+        )
 
     def fetchall(self) -> list[dict[str, object]]:
         return self.score_rows
@@ -125,6 +136,13 @@ def test_lightgbm_is_primary_only_with_complete_filtered_universe_coverage() -> 
     assert result["mode"] == "lightgbm_primary"
     assert result["coverage_ratio"] == Decimal("1")
     assert [item["ts_code"] for item in items] == ["600000.SH", "000001.SZ"]
+    assert connection.parameters[1] == (
+        "inference-1",
+        "model-run-released",
+        PRIMARY_RANKING_MODEL,
+        "a" * 64,
+        ["000001.SZ", "600000.SH"],
+    )
 
 
 def test_incomplete_lightgbm_coverage_fails_closed_to_explicit_factor_fallback() -> None:

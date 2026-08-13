@@ -20,6 +20,7 @@ from app.schemas import DatabaseConnectionInput
 ROLE_LOCK_ID = 932_028_002
 APP_ROLE = "jiuzhang_app"
 MIGRATOR_ROLE = "jiuzhang_migrator"
+READ_ONLY_RUNTIME_TABLES = ("schema_migration", "production_release_pointer")
 APPEND_ONLY_TABLES = (
     "auth_audit_event",
     "backtest_beta_constraint_audit",
@@ -181,7 +182,7 @@ def _grant_runtime_privileges(
             "grant execute on functions to {}"
         ).format(sql.Identifier(MIGRATOR_ROLE), sql.Identifier(APP_ROLE))
     )
-    protected_tables = ("schema_migration", *APPEND_ONLY_TABLES)
+    protected_tables = (*READ_ONLY_RUNTIME_TABLES, *APPEND_ONLY_TABLES)
     for table in protected_tables:
         connection.execute(
             sql.SQL("revoke update, delete, truncate on table {}.{} from {}").format(
@@ -190,11 +191,12 @@ def _grant_runtime_privileges(
                 sql.Identifier(APP_ROLE),
             )
         )
-    connection.execute(
-        sql.SQL("revoke insert on table public.schema_migration from {}").format(
-            sql.Identifier(APP_ROLE)
+    for table in READ_ONLY_RUNTIME_TABLES:
+        connection.execute(
+            sql.SQL("revoke insert on table public.{} from {}").format(
+                sql.Identifier(table), sql.Identifier(APP_ROLE)
+            )
         )
-    )
 
 
 def provision(config_dir: Path) -> dict[str, object]:

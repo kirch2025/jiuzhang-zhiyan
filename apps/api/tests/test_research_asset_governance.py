@@ -72,6 +72,25 @@ def test_screener_primary_ranking_requires_production_release_pointer() -> None:
     assert "asset.production_impact=true" in source
     assert "release.automatic_promotion=false" in source
     assert "release.automatic_execution_allowed=false" in source
+    assert "artifact.run_id=release.model_run_id" in source
+    assert "artifact.artifact_checksum=release.artifact_checksum" in source
+    assert "artifact.lifecycle_status='released'" in source
+    assert "inference.model_run_id=release.model_run_id" in source
+
+
+def test_model_release_pointer_pins_one_immutable_artifact() -> None:
+    migration = (
+        ROOT / "migrations" / "0111_artifact_pinned_model_release.sql"
+    ).read_text(encoding="utf-8")
+    assert "model_run_id uuid" in migration
+    assert "artifact_checksum text" in migration
+    assert "production_release_pointer_primary_model_pin_required" in migration
+    assert (
+        "REFERENCES model_research_artifact(run_id, algorithm_code, artifact_checksum)"
+        in migration
+    )
+    assert "artifact_status IS DISTINCT FROM 'released'" in migration
+    assert "撤销未绑定具体模型制品的通用轨道发布" in migration
 
 
 def test_backtest_center_exposes_read_only_research_asset_ledger() -> None:

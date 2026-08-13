@@ -39,6 +39,9 @@
 `production_release_pointer` 是生产消费的唯一入口。当前发布槽：
 
 - 槽位：`primary_selection_model`；
+- 模型发布必须同时绑定 `model_run_id`、`algorithm_code` 与不可变 `artifact_checksum`；不得按“最新成功推理”隐式选模；
+- 只有 `model_research_artifact.lifecycle_status=released` 且对应研究资产为 `released + production_impact=true` 时可写入该槽；
+- 迁移0111撤销旧的通用LightGBM轨道指针。当前研究候选不会自动晋级，未完成制品级人工发布前智能筛选明确回退到线性因子排序；
 - 主模型：`lightgbm_lambdarank`；
 - 辅助模型：XGBoost、线性因子；
 - 自动晋级：关闭；

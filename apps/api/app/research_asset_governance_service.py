@@ -110,6 +110,8 @@ class ResearchAssetGovernanceService:
                        release.approved_by, release.approval_reason,
                        release.automatic_promotion,
                        release.automatic_execution_allowed,
+                       release.model_run_id, release.algorithm_code,
+                       release.artifact_checksum,
                        asset.id as asset_id, asset.asset_name,
                        asset.asset_version, asset.lifecycle_status,
                        asset.evidence_fingerprint

@@ -1034,19 +1034,27 @@ class ScreenerService:
             }
         inference = connection.execute(
             """
-            select inference.id
+            select inference.id, release.model_run_id,
+                   release.algorithm_code, release.artifact_checksum
             from production_release_pointer release
             join research_asset asset
               on asset.id=release.target_asset_id
              and asset.lifecycle_status='released'
              and asset.production_impact=true
+            join model_research_artifact artifact
+              on artifact.run_id=release.model_run_id
+             and artifact.algorithm_code=release.algorithm_code
+             and artifact.artifact_checksum=release.artifact_checksum
+             and artifact.lifecycle_status='released'
             join model_research_inference_run inference
               on inference.status='succeeded'
+             and inference.model_run_id=release.model_run_id
              and inference.factor_trade_date=%s
             where release.release_slot='primary_selection_model'
               and asset.asset_key='model-track:' || %s
               and release.automatic_promotion=false
               and release.automatic_execution_allowed=false
+              and release.algorithm_code=%s
             order by inference.completed_at desc nulls last,
                      inference.requested_at desc
             limit 1
@@ -1060,17 +1068,23 @@ class ScreenerService:
                 "ranking_model": "linear_factor_fallback",
                 "inference_run_id": None,
                 "coverage_ratio": Decimal("0"),
-                "fallback_reason": "目标因子日没有成功的LightGBM推理批次",
+                "fallback_reason": "未配置制品级发布或目标因子日没有对应的LightGBM推理批次",
             }
         rows = connection.execute(
             """
             select ts_code, universe_percentile
             from daily_challenger_model_score
-            where inference_run_id=%s and algorithm_code=%s and ts_code=any(%s)
+            where inference_run_id=%s
+              and model_run_id=%s
+              and algorithm_code=%s
+              and artifact_checksum=%s
+              and ts_code=any(%s)
             """,
             (
                 inference["id"],
-                PRIMARY_RANKING_MODEL,
+                inference["model_run_id"],
+                inference["algorithm_code"],
+                inference["artifact_checksum"],
                 [item["ts_code"] for item in items],
             ),
         ).fetchall()
