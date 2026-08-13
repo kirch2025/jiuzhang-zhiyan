@@ -16,6 +16,7 @@ QUARANTINED_SUPPLIER_REASONS = frozenset(
     {
         "SUPPLIER_IDENTIFIER_ANOMALY_QUARANTINED",
         "SUPPLIER_MEMBERSHIP_ANOMALY_QUARANTINED",
+        "SUPPLIER_SHAREHOLDER_COUNT_MISSING",
     }
 )
 
@@ -60,6 +61,14 @@ def quality_issue_disposition(
         return "review_required", "SOURCE_SEMANTICS_REVIEW_REQUIRED"
     if dataset == "security_margin_daily" and issue.rule_code == "NEGATIVE_MARGIN_VALUE":
         return "review_required", "SOURCE_NEGATIVE_MARGIN_SEMANTICS_REVIEW"
+    missing_fields = issue.details.get("missing_fields")
+    if (
+        dataset == "security_shareholder_number"
+        and issue.rule_code == "REQUIRED_FIELD_MISSING"
+        and issue.details.get("field") == "end_date_or_holder_num"
+        and (missing_fields is None or missing_fields == ["holder_num"])
+    ):
+        return "review_required", "SUPPLIER_SHAREHOLDER_COUNT_MISSING"
     if dataset == "market_concept_membership" and issue.rule_code == "INVALID_CONCEPT_MEMBERSHIP":
         return "review_required", "SUPPLIER_MEMBERSHIP_ANOMALY_QUARANTINED"
     if (
@@ -225,6 +234,157 @@ class DataRepository:
             """,
             (job_id,),
         ).fetchone()
+
+    def security_recent_trade_dates(self, ts_code: str, cutoff: date, limit: int) -> list[date]:
+        rows = self.connection.execute(
+            """
+            select trade_date
+            from daily_bar
+            where ts_code = %s
+              and trade_date <= %s
+              and quality_status = 'valid'
+            order by trade_date desc
+            limit %s
+            """,
+            (ts_code, cutoff, limit),
+        ).fetchall()
+        return [row["trade_date"] for row in rows]
+
+    def security_chip_cached_dates(self, ts_code: str, trade_dates: list[date]) -> set[date]:
+        if not trade_dates:
+            return set()
+        rows = self.connection.execute(
+            """
+            select trade_date
+            from security_chip_snapshot
+            where ts_code = %s
+              and trade_date = any(%s::date[])
+              and (
+                    status = 'ready'
+                    or (status = 'unavailable' and retry_after > now())
+                  )
+            """,
+            (ts_code, trade_dates),
+        ).fetchall()
+        return {row["trade_date"] for row in rows}
+
+    def upsert_security_chip_state(
+        self,
+        state: Any,
+        source_batch_id: UUID,
+        *,
+        retry_after: datetime | None = None,
+    ) -> None:
+        trade_date = state.trade_date or state.requested_cutoff
+        self.connection.execute(
+            """
+            insert into security_chip_snapshot(
+                ts_code, trade_date, status, requested_cutoff, source,
+                availability_scope, model_estimate, algorithm_version,
+                historical_low, historical_high, cost_5pct, cost_15pct,
+                cost_50pct, cost_85pct, cost_95pct, weighted_average,
+                winner_rate, unavailable_reason, evidence_boundary,
+                source_batch_id, checked_at, retry_after
+            ) values (
+                %s, %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, now(), %s
+            )
+            on conflict (ts_code, trade_date) do update set
+                status = excluded.status,
+                requested_cutoff = excluded.requested_cutoff,
+                source = excluded.source,
+                availability_scope = excluded.availability_scope,
+                model_estimate = excluded.model_estimate,
+                algorithm_version = excluded.algorithm_version,
+                historical_low = excluded.historical_low,
+                historical_high = excluded.historical_high,
+                cost_5pct = excluded.cost_5pct,
+                cost_15pct = excluded.cost_15pct,
+                cost_50pct = excluded.cost_50pct,
+                cost_85pct = excluded.cost_85pct,
+                cost_95pct = excluded.cost_95pct,
+                weighted_average = excluded.weighted_average,
+                winner_rate = excluded.winner_rate,
+                unavailable_reason = excluded.unavailable_reason,
+                evidence_boundary = excluded.evidence_boundary,
+                source_batch_id = excluded.source_batch_id,
+                checked_at = now(),
+                retry_after = excluded.retry_after
+            """,
+            (
+                state.ts_code,
+                trade_date,
+                state.status,
+                state.requested_cutoff,
+                state.source,
+                state.availability_scope,
+                state.model_estimate,
+                state.algorithm_version,
+                state.historical_low,
+                state.historical_high,
+                state.cost_5pct,
+                state.cost_15pct,
+                state.cost_50pct,
+                state.cost_85pct,
+                state.cost_95pct,
+                state.weighted_average,
+                state.winner_rate,
+                state.unavailable_reason,
+                state.evidence_boundary,
+                source_batch_id,
+                retry_after,
+            ),
+        )
+        self.connection.execute(
+            "delete from security_chip_distribution_point where ts_code = %s and trade_date = %s",
+            (state.ts_code, trade_date),
+        )
+        for point in state.distribution:
+            self.connection.execute(
+                """
+                insert into security_chip_distribution_point(
+                    ts_code, trade_date, price, percent, source_batch_id
+                ) values (%s, %s, %s, %s, %s)
+                """,
+                (state.ts_code, trade_date, point.price, point.percent, source_batch_id),
+            )
+
+    def security_chip_history_rows(
+        self,
+        ts_code: str,
+        trade_dates: list[date],
+    ) -> list[dict[str, Any]]:
+        if not trade_dates:
+            return []
+        summaries = self.connection.execute(
+            """
+            select *
+            from security_chip_snapshot
+            where ts_code = %s and trade_date = any(%s::date[])
+            order by trade_date
+            """,
+            (ts_code, trade_dates),
+        ).fetchall()
+        points = self.connection.execute(
+            """
+            select ts_code, trade_date, price, percent
+            from security_chip_distribution_point
+            where ts_code = %s and trade_date = any(%s::date[])
+            order by trade_date, price desc
+            """,
+            (ts_code, trade_dates),
+        ).fetchall()
+        by_date: dict[date, list[dict[str, Any]]] = {}
+        for point in points:
+            by_date.setdefault(point["trade_date"], []).append(point)
+        return [
+            {**summary, "distribution": by_date.get(summary["trade_date"], [])}
+            for summary in summaries
+        ]
 
     def foundation_sync_automation_state(
         self,
@@ -417,9 +577,14 @@ class DataRepository:
                 target_text,
             ),
         ).fetchone() or {}
+        job_succeeded = bool(row.get("target_succeeded"))
+        rows_ready = self.market_evidence_rows_ready(target_date, datasets)
         return {
             "active_count": int(row.get("active_count") or 0),
-            "target_succeeded": bool(row.get("target_succeeded")),
+            # A green job is not enough: the exact target-day rows must exist.
+            # This prevents the scheduler from treating an empty supplier response
+            # as completed and skipping the bounded retry window.
+            "target_succeeded": job_succeeded and rows_ready,
             "automatic_attempt_count": int(
                 row.get("automatic_attempt_count") or 0
             ),
@@ -427,6 +592,67 @@ class DataRepository:
                 "last_automatic_completed_at"
             ),
         }
+
+    def market_evidence_rows_ready(
+        self,
+        target_date: date,
+        datasets: Sequence[str],
+    ) -> bool:
+        """Verify row-level completion for exact-date evidence datasets.
+
+        Dataset bundles without an exact daily-table contract continue to rely on
+        their job result.  The daily post-close datasets below must have at least
+        one valid target-day row before automation can report completion.
+        """
+
+        required = set(datasets).intersection(
+            {
+                "moneyflow",
+                "industry_moneyflow",
+                "concept_moneyflow",
+                "margin_detail",
+                "dragon_tiger",
+            }
+        )
+        if not required:
+            return True
+        coverage = self.connection.execute(
+            """
+            select
+                exists(
+                    select 1 from security_moneyflow_daily
+                    where trade_date=%s and quality_status='valid'
+                ) as moneyflow_ready,
+                exists(
+                    select 1 from market_industry_moneyflow_daily
+                    where trade_date=%s and quality_status='valid'
+                ) as industry_moneyflow_ready,
+                exists(
+                    select 1 from market_concept_moneyflow_daily
+                    where trade_date=%s and quality_status='valid'
+                ) as concept_moneyflow_ready,
+                exists(
+                    select 1 from security_margin_daily
+                    where trade_date=%s and quality_status='valid'
+                ) as margin_detail_ready,
+                exists(
+                    select 1 from security_dragon_tiger_daily
+                    where trade_date=%s and quality_status='valid'
+                ) and exists(
+                    select 1 from security_dragon_tiger_seat
+                    where trade_date=%s and quality_status='valid'
+                ) as dragon_tiger_ready
+            """,
+            (
+                target_date,
+                target_date,
+                target_date,
+                target_date,
+                target_date,
+                target_date,
+            ),
+        ).fetchone() or {}
+        return all(bool(coverage.get(f"{dataset}_ready")) for dataset in required)
 
     def latest_daily_trade_date(self) -> date | None:
         """Return the newest authoritative daily-bar date available to dependants."""

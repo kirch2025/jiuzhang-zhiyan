@@ -30,8 +30,20 @@ type DataOverview = {
   open_quality_issues: number;
   open_quality_error_count: number;
   open_quality_warning_count: number;
+  action_required_quality_issue_count: number;
+  review_required_impacted_security_count: number;
   out_of_scope_quality_issue_count: number;
+  latest_trade_date: string | null;
   last_sync_at: string | null;
+};
+
+type IntradayClockState = {
+  status: "ready" | "stale" | "unavailable";
+  snapshot: {
+    trade_date: string;
+    captured_at: string;
+    coverage_ratio: string | number;
+  } | null;
 };
 
 type AiModelState = {
@@ -189,6 +201,7 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
   const [tdxConnectivityUnavailable, setTdxConnectivityUnavailable] = useState(false);
   const [researchSnapshot, setResearchSnapshot] = useState<ResearchSnapshotState | null>(null);
   const [taskRunner, setTaskRunner] = useState<TaskRunnerState | null>(null);
+  const [intradayClock, setIntradayClock] = useState<IntradayClockState | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -200,6 +213,29 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    if (!showMarketStrip) return;
+    let active = true;
+    const refresh = async () => {
+      try {
+        const response = await fetch("/api/v1/market/intraday/state", {
+          cache: "no-store",
+        });
+        if (!response.ok) throw new Error("intraday clock unavailable");
+        const state = (await response.json()) as IntradayClockState;
+        if (active) setIntradayClock(state);
+      } catch {
+        if (active) setIntradayClock(null);
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [showMarketStrip]);
 
   useEffect(() => {
     if (!themeReady) return;
@@ -565,20 +601,23 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
           {showMarketStrip ? (
             <div className="market-strip verified-strip" aria-label="可信数据状态">
               <div className="ticker">
-                <span className="ticker-name">最近同步</span>
+                <span className="ticker-name">数据时钟</span>
                 <span className="ticker-value">
-                  {dataOverview?.last_sync_at
-                    ? new Date(dataOverview.last_sync_at).toLocaleString("zh-CN")
-                    : "—"}
+                  {`权威 ${compactDate(dataOverview?.latest_trade_date)} · 盘中 ${
+                    intradayClock?.snapshot?.captured_at
+                      ? new Date(intradayClock.snapshot.captured_at).toLocaleTimeString(
+                          "zh-CN",
+                          { hour: "2-digit", minute: "2-digit", second: "2-digit" },
+                        )
+                      : "待采集"
+                  }`}
                 </span>
               </div>
               <div className="ticker">
                 <span className="ticker-name">质量状态</span>
                 <span className="ticker-value">
                   {dataOverview
-                    ? dataOverview.open_quality_issues
-                      ? `${dataOverview.open_quality_issues} 项当前范围待处理 · ${dataOverview.out_of_scope_quality_issue_count} 项范围外审计`
-                      : "通过"
+                    ? `核心阻断 ${dataOverview.action_required_quality_issue_count} 项 · ${dataOverview.review_required_impacted_security_count} 只证券待复核 · ${dataOverview.out_of_scope_quality_issue_count} 项范围外审计`
                     : "未校验"}
                 </span>
               </div>

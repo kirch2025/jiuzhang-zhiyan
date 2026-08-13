@@ -13,8 +13,8 @@ from app.schemas import AutomationScheduleInput
 def config() -> AutomationScheduleInput:
     return AutomationScheduleInput(
         enabled=True,
-        primary_time="17:30",
-        retry_time="19:00",
+        primary_time="15:30",
+        retry_time="17:30",
         max_attempts=2,
         advance_research=True,
     )
@@ -22,7 +22,7 @@ def config() -> AutomationScheduleInput:
 
 def test_waits_until_post_close_window() -> None:
     action, reason, attempt, next_check = schedule_decision(
-        now=datetime(2026, 8, 3, 16, 0, tzinfo=UTC),
+        now=datetime(2026, 8, 3, 15, 0, tzinfo=UTC),
         config=config(),
         today_is_open=True,
         target_succeeded=False,
@@ -88,6 +88,52 @@ def test_runs_primary_once_and_waits_for_retry_window() -> None:
     )
     assert waiting[0] == "wait"
     assert waiting[2] is None
+
+
+def test_tomorrow_post_close_windows_remain_bounded_and_reachable() -> None:
+    """Regression guard for the 2026-08-13 production schedule."""
+
+    foundation = schedule_decision(
+        now=datetime(2026, 8, 13, 15, 30, tzinfo=UTC),
+        config=config(),
+        today_is_open=True,
+        target_succeeded=False,
+        active_count=0,
+        automatic_attempt_count=0,
+        last_automatic_completed_at=None,
+    )
+    capital = evidence_schedule_decision(
+        now=datetime(2026, 8, 13, 18, 15, tzinfo=UTC),
+        enabled=True,
+        calendar_ready=True,
+        dependency_ready=True,
+        primary=datetime.strptime("18:15", "%H:%M").time(),
+        retry=datetime.strptime("19:15", "%H:%M").time(),
+        target_succeeded=False,
+        active_count=0,
+        automatic_attempt_count=0,
+        last_automatic_completed_at=None,
+        label="盘后资金证据同步",
+        calendar_skip_reason="休市跳过",
+        dependency_wait_reason="等待权威日线",
+    )
+    dragon = dragon_tiger_schedule_decision(
+        now=datetime(2026, 8, 13, 18, 0, tzinfo=UTC),
+        enabled=True,
+        today_is_open=True,
+        target_succeeded=False,
+        active_count=0,
+        automatic_attempt_count=0,
+        last_automatic_completed_at=None,
+    )
+
+    assert foundation[:3] == (
+        "run",
+        "创建收盘后权威数据同步与研究推进任务",
+        1,
+    )
+    assert capital[0] == "run" and capital[2] == 1
+    assert dragon[0] == "run" and dragon[2] == 1
 
 
 def test_retry_is_bounded_and_has_cooldown() -> None:

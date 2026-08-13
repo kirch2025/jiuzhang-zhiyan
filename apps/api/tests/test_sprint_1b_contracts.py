@@ -366,6 +366,9 @@ def test_dev_service_manager_detaches_and_reclaims_processes() -> None:
     assert "health check timed out" in manager
     assert "terminate_managed(service, metadata)" in manager
     assert "JIUZHANG_TUSHARE_ENDPOINT" in manager
+    assert "JIUZHANG_OUTBOUND_PROXY" in manager
+    assert "available_loopback_proxy" in manager
+    assert "data_service_environment(args.tushare_endpoint)" in manager
     assert "report_worker_external_http_readiness" not in manager
     assert '"--sources-only"' not in manager
     assert "no managed service was started" not in manager

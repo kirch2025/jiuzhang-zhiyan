@@ -14,6 +14,7 @@ import type { EChartsCoreOption } from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { authFetch } from "./ApplicationAuthGate";
+import { useTargetQuotes, type TargetQuoteTradingActivity } from "./useTargetQuotes";
 
 echarts.use([
   CandlestickChart,
@@ -722,6 +723,19 @@ type SecurityChipDistribution = {
   evidence_boundary: string;
 };
 
+type SecurityChipHistory = {
+  status: "ready" | "partial" | "unavailable";
+  ts_code: string;
+  requested_cutoff: string;
+  requested_window: number;
+  available_count: number;
+  missing_dates: string[];
+  snapshots: SecurityChipDistribution[];
+  source: "PostgreSQL · tushare";
+  model_estimate: true;
+  evidence_boundary: string;
+};
+
 type PriceOverlayMode = "ma" | "boll" | "plain";
 type TechnicalIndicatorMode = "macd" | "kdj" | "rsi";
 
@@ -889,6 +903,73 @@ function percentText(value: string | null): string {
   return `${parsed > 0 ? "+" : ""}${parsed.toFixed(2)}%`;
 }
 
+type CrossEvidenceDirection = "bullish" | "bearish" | "neutral" | "unknown";
+
+function tradingEvidenceDiagnosis(
+  activity: TargetQuoteTradingActivity | null | undefined,
+  technical: SecurityTechnicalPosition | undefined,
+  chip: SecurityChipDistribution | undefined,
+  displayedPrice: string | null | undefined,
+) {
+  const series = technical?.indicator_series ?? [];
+  const latest = series.length ? series[series.length - 1] : undefined;
+  const price = Number(displayedPrice);
+  const ma20 = Number(latest?.ma20);
+  const ma60 = Number(latest?.ma60);
+  const dif = Number(latest?.macd_dif);
+  const dea = Number(latest?.macd_dea);
+  const histogram = Number(latest?.macd_histogram);
+  const chipCost = Number(chip?.weighted_average);
+  const direction = (
+    positive: boolean,
+    negative: boolean,
+    available: boolean,
+  ): CrossEvidenceDirection => !available ? "unknown" : positive ? "bullish" : negative ? "bearish" : "neutral";
+  const items: Array<{ label: string; direction: CrossEvidenceDirection; state: string; evidence: string }> = [
+    {
+      label: "量价",
+      direction: activity?.price_volume_direction ?? "unknown",
+      state: activity ? `${activity.volume_label} · ${activity.turnover_label}` : "证据待补",
+      evidence: activity?.diagnosis ?? "盘中量比或换手率尚未形成。",
+    },
+    {
+      label: "均线趋势",
+      direction: direction(price > ma20 && ma20 > ma60, price < ma20 && ma20 < ma60, [price, ma20, ma60].every(Number.isFinite)),
+      state: [price, ma20, ma60].every(Number.isFinite)
+        ? price > ma20 && ma20 > ma60 ? "价格与中期均线偏强" : price < ma20 && ma20 < ma60 ? "价格与中期均线偏弱" : "均线结构交错"
+        : "均线证据待补",
+      evidence: [price, ma20, ma60].every(Number.isFinite) ? `价格 ${numberText(price)} · MA20 ${numberText(ma20)} · MA60 ${numberText(ma60)}` : "缺少同一权威日的MA20或MA60。",
+    },
+    {
+      label: "MACD",
+      direction: direction(dif > dea && histogram > 0, dif < dea && histogram < 0, [dif, dea, histogram].every(Number.isFinite)),
+      state: [dif, dea, histogram].every(Number.isFinite)
+        ? dif > dea && histogram > 0 ? "动量偏强" : dif < dea && histogram < 0 ? "动量偏弱" : "动量信号交错"
+        : "MACD证据待补",
+      evidence: [dif, dea, histogram].every(Number.isFinite) ? `DIF ${numberText(dif, 4)} · DEA ${numberText(dea, 4)} · 柱值 ${numberText(histogram, 4)}` : "MACD结构化数值尚未形成。",
+    },
+    {
+      label: "筹码位置",
+      direction: direction(price > chipCost, price < chipCost, Number.isFinite(price) && Number.isFinite(chipCost) && chip?.status === "ready"),
+      state: Number.isFinite(price) && Number.isFinite(chipCost) && chip?.status === "ready" ? price >= chipCost ? "价格高于平均成本" : "价格低于平均成本" : "筹码证据待补",
+      evidence: Number.isFinite(price) && Number.isFinite(chipCost) && chip?.status === "ready" ? `价格 ${numberText(price)} · 盘后估算平均成本 ${numberText(chipCost)} · 筹码日 ${chip.trade_date}` : "筹码模型不可用时不替代估算。",
+    },
+  ];
+  const bullish = items.filter((item) => item.direction === "bullish").length;
+  const bearish = items.filter((item) => item.direction === "bearish").length;
+  const known = items.filter((item) => item.direction !== "unknown").length;
+  const label = known < 3
+    ? "证据不足"
+    : bullish >= 3 && bearish === 0
+      ? "量价筹码偏强共振"
+      : bearish >= 3 && bullish === 0
+        ? "量价筹码偏弱共振"
+        : bullish > 0 && bearish > 0
+          ? "量价筹码信号冲突"
+          : "量价筹码尚未统一";
+  return { label, bullish, bearish, known, items };
+}
+
 function ratioPercentText(value: string | null, digits = 1): string {
   if (value === null || !Number.isFinite(Number(value))) return "—";
   const parsed = Number(value) * 100;
@@ -928,12 +1009,16 @@ export function SecurityCandleChart({
   technical,
   overlayMode = "ma",
   indicatorMode = "macd",
+  selectedTradeDate = null,
+  onTradeDateSelect,
 }: {
   bars: DailyBar[];
   intraday?: IntradaySecuritySnapshot;
   technical?: SecurityTechnicalPosition;
   overlayMode?: PriceOverlayMode;
   indicatorMode?: TechnicalIndicatorMode;
+  selectedTradeDate?: string | null;
+  onTradeDateSelect?: (tradeDate: string) => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const ordered = useMemo(() => {
@@ -1252,13 +1337,26 @@ export function SecurityCandleChart({
       ],
     };
     chart.setOption(option);
+    if (onTradeDateSelect) {
+      chart.on("click", (params: { dataIndex?: number }) => {
+        if (typeof params.dataIndex !== "number") return;
+        const selected = ordered[params.dataIndex];
+        if (selected && !selected.provisional) onTradeDateSelect(selected.trade_date);
+      });
+    }
+    if (selectedTradeDate) {
+      const selectedIndex = ordered.findIndex((item) => item.trade_date === selectedTradeDate);
+      if (selectedIndex >= 0) {
+        chart.dispatchAction({ type: "showTip", seriesIndex: 0, dataIndex: selectedIndex });
+      }
+    }
     const observer = new ResizeObserver(() => chart.resize());
     observer.observe(container.current);
     return () => {
       observer.disconnect();
       chart.dispose();
     };
-  }, [indicatorMode, intraday, ordered, overlayMode]);
+  }, [indicatorMode, intraday, onTradeDateSelect, ordered, overlayMode, selectedTradeDate]);
 
   if (ordered.length === 0) {
     return <div className="security-research-empty">暂无通过质量门禁的日线序列</div>;
@@ -1268,23 +1366,113 @@ export function SecurityCandleChart({
 
 function SecurityChipDistributionChart({
   data,
-  currentPrice,
+  authorityClose,
+  authorityTradeDate,
 }: {
   data?: SecurityChipDistribution;
-  currentPrice: string | null;
+  authorityClose: string | null;
+  authorityTradeDate: string | null;
 }) {
   const container = useRef<HTMLDivElement>(null);
+  const [rangeMode, setRangeMode] = useState<"core90" | "full">("core90");
+  const diagnostics = useMemo(() => {
+    if (data?.status !== "ready") return null;
+    const finiteNumber = (value: string | null | undefined): number => (
+      value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value) : Number.NaN
+    );
+    const alignedClose = data.trade_date && authorityTradeDate === data.trade_date
+      ? finiteNumber(authorityClose)
+      : Number.NaN;
+    const average = finiteNumber(data.weighted_average);
+    const cost5 = finiteNumber(data.cost_5pct);
+    const cost50 = finiteNumber(data.cost_50pct);
+    const cost95 = finiteNumber(data.cost_95pct);
+    const points = [...data.distribution]
+      .filter((item) => Number.isFinite(Number(item.price)) && Number.isFinite(Number(item.percent)))
+      .sort((left, right) => Number(left.price) - Number(right.price));
+    const peak = points.reduce<(typeof points)[number] | null>(
+      (current, item) => !current || Number(item.percent) > Number(current.percent) ? item : current,
+      null,
+    );
+    const costDeviation = Number.isFinite(alignedClose) && Number.isFinite(average) && average > 0
+      ? ((alignedClose / average) - 1) * 100
+      : null;
+    const bandwidth = Number.isFinite(cost5) && Number.isFinite(cost95) ? cost95 - cost5 : null;
+    const bandwidthRatio = bandwidth !== null && Number.isFinite(average) && average > 0
+      ? (bandwidth / average) * 100
+      : null;
+    return { alignedClose, average, cost5, cost50, cost95, points, peak, costDeviation, bandwidth, bandwidthRatio };
+  }, [authorityClose, authorityTradeDate, data]);
+
   useEffect(() => {
-    if (!container.current || data?.status !== "ready" || data.distribution.length === 0) return;
+    if (!container.current || data?.status !== "ready" || !diagnostics || diagnostics.points.length === 0) return;
     const chart = echarts.init(container.current, undefined, { renderer: "canvas" });
     const root = getComputedStyle(document.documentElement);
     const faint = root.getPropertyValue("--faint").trim();
     const border = root.getPropertyValue("--border").trim();
     const panel = root.getPropertyValue("--panel-solid").trim();
     const text = root.getPropertyValue("--text").trim();
-    const price = Number(currentPrice);
-    const average = Number(data.weighted_average);
-    const points = [...data.distribution].sort((left, right) => Number(left.price) - Number(right.price));
+    const { alignedClose, average, cost5, cost50, cost95, points, peak } = diagnostics;
+    let visiblePoints = points;
+    if (rangeMode === "core90" && Number.isFinite(cost5) && Number.isFinite(cost95)) {
+      const firstCore = points.findIndex((item) => Number(item.price) >= cost5);
+      let lastCore = -1;
+      for (let index = points.length - 1; index >= 0; index -= 1) {
+        if (Number(points[index]?.price) <= cost95) {
+          lastCore = index;
+          break;
+        }
+      }
+      if (firstCore >= 0 && lastCore >= firstCore) {
+        visiblePoints = points.slice(Math.max(0, firstCore - 1), Math.min(points.length, lastCore + 2));
+      }
+    }
+    const nearestAxisPrice = (target: number): string | null => {
+      if (!Number.isFinite(target) || visiblePoints.length === 0) return null;
+      const minimum = Number(visiblePoints[0]?.price);
+      const maximum = Number(visiblePoints[visiblePoints.length - 1]?.price);
+      if (target < minimum || target > maximum) return null;
+      return Number(visiblePoints.reduce((nearest, item) => (
+        Math.abs(Number(item.price) - target) < Math.abs(Number(nearest.price) - target) ? item : nearest
+      )).price).toFixed(2);
+    };
+    const closeAxis = nearestAxisPrice(alignedClose);
+    const averageAxis = nearestAxisPrice(average);
+    const medianAxis = nearestAxisPrice(cost50);
+    const lowerAxis = nearestAxisPrice(cost5);
+    const upperAxis = nearestAxisPrice(cost95);
+    const referenceLines = [
+      closeAxis ? {
+        yAxis: closeAxis,
+        name: "权威收盘",
+        lineStyle: { color: text, width: 1.5 },
+        label: { show: true, formatter: `收 ${alignedClose.toFixed(2)}`, color: text, fontSize: 8, position: "insideEndTop" },
+      } : null,
+      averageAxis ? {
+        yAxis: averageAxis,
+        name: "平均成本",
+        lineStyle: { color: "#d5a33f", width: 1.5 },
+        label: { show: true, formatter: `均 ${average.toFixed(2)}`, color: "#d5a33f", fontSize: 8, position: "insideEndBottom" },
+      } : null,
+      medianAxis ? {
+        yAxis: medianAxis,
+        name: "50%成本",
+        lineStyle: { color: "#35c8b5", width: 1, type: "dashed" },
+        label: { show: false },
+      } : null,
+      lowerAxis ? {
+        yAxis: lowerAxis,
+        name: "90%成本下沿",
+        lineStyle: { color: "#4a78b8", width: 1, type: "dashed" },
+        label: { show: false },
+      } : null,
+      upperAxis ? {
+        yAxis: upperAxis,
+        name: "90%成本上沿",
+        lineStyle: { color: "#4a78b8", width: 1, type: "dashed" },
+        label: { show: false },
+      } : null,
+    ].filter(Boolean);
     chart.setOption({
       animation: false,
       grid: { left: 52, right: 12, top: 16, bottom: 34 },
@@ -1294,8 +1482,13 @@ function SecurityChipDistributionChart({
         backgroundColor: panel,
         borderColor: border,
         textStyle: { color: text, fontSize: 11 },
-        formatter: (params: Array<{ axisValue: string; value: number }>) =>
-          `${params[0]?.axisValue ?? "—"}元<br/>筹码占比 ${Number(params[0]?.value ?? 0).toFixed(2)}%`,
+        formatter: (params: Array<{ axisValue: string; value: number }>) => {
+          const axisPrice = Number(params[0]?.axisValue);
+          const zone = Number.isFinite(alignedClose)
+            ? axisPrice <= alignedClose ? "模型估算获利区" : "模型估算套牢区"
+            : "未对齐权威收盘";
+          return `${params[0]?.axisValue ?? "—"}元<br/>筹码占比 ${Number(params[0]?.value ?? 0).toFixed(2)}%<br/>${zone}`;
+        },
       },
       xAxis: {
         type: "value",
@@ -1306,7 +1499,7 @@ function SecurityChipDistributionChart({
       },
       yAxis: {
         type: "category",
-        data: points.map((item) => Number(item.price).toFixed(2)),
+        data: visiblePoints.map((item) => Number(item.price).toFixed(2)),
         axisLabel: { color: faint, fontSize: 8, interval: 4 },
         axisLine: { lineStyle: { color: border } },
       },
@@ -1314,20 +1507,25 @@ function SecurityChipDistributionChart({
         name: "筹码占比",
         type: "bar",
         barMaxWidth: 9,
-        data: points.map((item) => {
+        data: visiblePoints.map((item) => {
           const itemPrice = Number(item.price);
-          const nearAverage = Number.isFinite(average) && Math.abs(itemPrice - average) <= 0.011;
+          const isPeak = peak?.price === item.price;
           return {
             value: Number(item.percent),
             itemStyle: {
-              color: nearAverage
-                ? "#d5a33f"
-                : Number.isFinite(price) && itemPrice <= price
+              color: Number.isFinite(alignedClose) && itemPrice <= alignedClose
                   ? "#35c8b5"
                   : "#4a78b8",
+              borderColor: isPeak ? text : "transparent",
+              borderWidth: isPeak ? 1 : 0,
             },
           };
         }),
+        markLine: {
+          silent: true,
+          symbol: ["none", "none"],
+          data: referenceLines,
+        },
       }],
     });
     const observer = new ResizeObserver(() => chart.resize());
@@ -1336,25 +1534,53 @@ function SecurityChipDistributionChart({
       observer.disconnect();
       chart.dispose();
     };
-  }, [currentPrice, data]);
+  }, [data, diagnostics, rangeMode]);
+
+  const deviationLabel = diagnostics?.costDeviation === null || diagnostics?.costDeviation === undefined
+    ? "—"
+    : `${diagnostics.costDeviation >= 0 ? "+" : ""}${numberText(diagnostics.costDeviation)}%`;
+  const deviationDirection = diagnostics?.costDeviation === null || diagnostics?.costDeviation === undefined
+    ? "neutral"
+    : diagnostics.costDeviation > 0 ? "above" : diagnostics.costDeviation < 0 ? "below" : "neutral";
 
   return (
     <aside className="security-chip-panel" data-state={data?.status ?? "unavailable"}>
       <div className="security-chip-heading">
-        <span>CHIP DISTRIBUTION</span>
-        <h4>筹码成本分布</h4>
-        <em>{data?.trade_date ?? "尚未形成"} · 盘后模型</em>
+        <div>
+          <span>CHIP DISTRIBUTION</span>
+          <h4>筹码成本证据</h4>
+          <em>{data?.trade_date ?? "尚未形成"} · Tushare盘后模型</em>
+        </div>
+        {data?.status === "ready" ? (
+          <div className="security-chip-range-toggle" aria-label="筹码分布显示范围">
+            <button type="button" data-active={rangeMode === "core90"} onClick={() => setRangeMode("core90")}>核心90%</button>
+            <button type="button" data-active={rangeMode === "full"} onClick={() => setRangeMode("full")}>完整分布</button>
+          </div>
+        ) : null}
       </div>
       {data?.status === "ready" ? (
         <>
           <div className="security-chip-summary">
-            <div><span>平均成本</span><strong>{numberText(data.weighted_average)}</strong></div>
-            <div><span>获利盘</span><strong>{data.winner_rate === null ? "—" : `${numberText(data.winner_rate)}%`}</strong></div>
-            <div><span>50%成本</span><strong>{numberText(data.cost_50pct)}</strong></div>
-            <div><span>90%区间</span><strong>{numberText(data.cost_5pct)}–{numberText(data.cost_95pct)}</strong></div>
+            <div><span>权威收盘</span><strong>{numberText(diagnostics?.alignedClose ?? null)}</strong><em>{authorityTradeDate === data.trade_date ? data.trade_date : "日期未对齐"}</em></div>
+            <div><span>平均成本</span><strong>{numberText(data.weighted_average)}</strong><em>供应商模型</em></div>
+            <div data-direction={deviationDirection}><span>成本偏离</span><strong>{deviationLabel}</strong><em>收盘 ÷ 平均成本 - 1</em></div>
+            <div><span>模型获利盘</span><strong>{data.winner_rate === null ? "—" : `${numberText(data.winner_rate)}%`}</strong><em>非账户真实持仓</em></div>
+          </div>
+          <div className="security-chip-diagnostics">
+            <div><span>最大模型峰</span><strong>{numberText(diagnostics?.peak?.price ?? null)}</strong><em>{diagnostics?.peak ? `占比 ${numberText(diagnostics.peak.percent)}%` : "—"}</em></div>
+            <div><span>50%成本</span><strong>{numberText(data.cost_50pct)}</strong><em>累计成本中位</em></div>
+            <div><span>90%带宽</span><strong>{numberText(diagnostics?.bandwidth ?? null)}</strong><em>{diagnostics?.bandwidthRatio === null || diagnostics?.bandwidthRatio === undefined ? "—" : `占平均成本 ${numberText(diagnostics.bandwidthRatio)}%`}</em></div>
           </div>
           <div className="security-chip-chart" ref={container} role="img" aria-label="Tushare模型估算筹码成本分布" />
-          <p>{data.evidence_boundary}</p>
+          <div className="security-chip-legend" aria-label="筹码成本图例">
+            <span data-legend="profit">收盘价以下 · 模型获利区</span>
+            <span data-legend="trapped">收盘价以上 · 模型套牢区</span>
+            <span data-legend="close">权威收盘</span>
+            <span data-legend="average">平均成本</span>
+            <span data-legend="median">50%成本</span>
+            <span data-legend="range">90%区间 {numberText(data.cost_5pct)}–{numberText(data.cost_95pct)}</span>
+          </div>
+          <p><strong>证据边界</strong>{data.evidence_boundary}</p>
         </>
       ) : (
         <div className="security-chip-empty">
@@ -1363,6 +1589,113 @@ function SecurityChipDistributionChart({
         </div>
       )}
     </aside>
+  );
+}
+
+function SecurityChipHistoryChart({
+  data,
+  selectedTradeDate,
+  onSelect,
+}: {
+  data?: SecurityChipHistory;
+  selectedTradeDate: string | null;
+  onSelect: (tradeDate: string) => void;
+}) {
+  const container = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!container.current || !data || data.snapshots.length === 0) return;
+    const chart = echarts.init(container.current, undefined, { renderer: "canvas" });
+    const root = getComputedStyle(document.documentElement);
+    const text = root.getPropertyValue("--text").trim();
+    const faint = root.getPropertyValue("--faint").trim();
+    const border = root.getPropertyValue("--border").trim();
+    const panel = root.getPropertyValue("--panel-solid").trim();
+    const dates = data.snapshots.map((item) => item.trade_date ?? "");
+    chart.setOption({
+      animation: false,
+      grid: { left: 48, right: 16, top: 24, bottom: 34 },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: panel,
+        borderColor: border,
+        textStyle: { color: text, fontSize: 10 },
+      },
+      xAxis: {
+        type: "category",
+        data: dates,
+        axisLine: { lineStyle: { color: border } },
+        axisLabel: { color: faint, fontSize: 8, hideOverlap: true },
+      },
+      yAxis: {
+        type: "value",
+        scale: true,
+        axisLabel: { color: faint, fontSize: 8 },
+        splitLine: { lineStyle: { color: border, type: "dashed" } },
+      },
+      series: [
+        {
+          name: "平均成本",
+          type: "line",
+          data: data.snapshots.map((item) => item.weighted_average === null ? null : Number(item.weighted_average)),
+          showSymbol: false,
+          connectNulls: false,
+          lineStyle: { color: "#d5a33f", width: 1.8 },
+        },
+        {
+          name: "50%成本",
+          type: "line",
+          data: data.snapshots.map((item) => item.cost_50pct === null ? null : Number(item.cost_50pct)),
+          showSymbol: false,
+          connectNulls: false,
+          lineStyle: { color: "#35c8b5", width: 1.4 },
+        },
+        {
+          name: "90%下沿",
+          type: "line",
+          data: data.snapshots.map((item) => item.cost_5pct === null ? null : Number(item.cost_5pct)),
+          showSymbol: false,
+          connectNulls: false,
+          lineStyle: { color: "#4a78b8", width: 1, type: "dashed" },
+        },
+        {
+          name: "90%上沿",
+          type: "line",
+          data: data.snapshots.map((item) => item.cost_95pct === null ? null : Number(item.cost_95pct)),
+          showSymbol: false,
+          connectNulls: false,
+          lineStyle: { color: "#4a78b8", width: 1, type: "dashed" },
+        },
+      ],
+    });
+    chart.on("click", (params: { dataIndex?: number }) => {
+      if (typeof params.dataIndex !== "number") return;
+      const tradeDate = dates[params.dataIndex];
+      if (tradeDate) onSelect(tradeDate);
+    });
+    const activeIndex = dates.indexOf(selectedTradeDate ?? "");
+    if (activeIndex >= 0) chart.dispatchAction({ type: "showTip", seriesIndex: 0, dataIndex: activeIndex });
+    const observer = new ResizeObserver(() => chart.resize());
+    observer.observe(container.current);
+    return () => {
+      observer.disconnect();
+      chart.dispose();
+    };
+  }, [data, onSelect, selectedTradeDate]);
+
+  if (!data || data.snapshots.length === 0) return null;
+  return (
+    <section className="security-chip-history" data-state={data.status}>
+      <header>
+        <div><span>20-DAY CHIP MIGRATION</span><h4>近20个交易日筹码迁移</h4></div>
+        <strong>{data.available_count}/{data.requested_window}日</strong>
+      </header>
+      <div className="security-chip-history-chart" ref={container} role="img" aria-label="近20个交易日筹码成本迁移轨迹" />
+      <footer>
+        <span>黄线平均成本 · 青线50%成本 · 蓝虚线90%区间</span>
+        <em>{data.missing_dates.length ? `缺口 ${data.missing_dates.join("、")}` : "20日证据完整"}</em>
+      </footer>
+      <p>{data.evidence_boundary}</p>
+    </section>
   );
 }
 
@@ -1964,6 +2297,8 @@ export function SecurityResearchDrawer({
   const [radar, setRadar] = useState<SecurityResearchRadarState>();
   const [technical, setTechnical] = useState<SecurityTechnicalPosition>();
   const [chipDistribution, setChipDistribution] = useState<SecurityChipDistribution>();
+  const [chipHistory, setChipHistory] = useState<SecurityChipHistory>();
+  const [selectedChipDate, setSelectedChipDate] = useState<string | null>(null);
   const [chipExpanded, setChipExpanded] = useState(true);
   const [overlayMode, setOverlayMode] = useState<PriceOverlayMode>("ma");
   const [indicatorMode, setIndicatorMode] = useState<TechnicalIndicatorMode>("macd");
@@ -1979,6 +2314,12 @@ export function SecurityResearchDrawer({
   const [model, setModel] = useState<AiModelState>();
   const [message, setMessage] = useState("正在读取证券研究证据");
   const [loading, setLoading] = useState(false);
+  const targetedQuoteCodes = useMemo(
+    () => (selection ? [selection.ts_code] : []),
+    [selection],
+  );
+  const { batch: targetedQuoteBatch, byCode: targetedQuotes } =
+    useTargetQuotes(targetedQuoteCodes, 3_000, true);
 
   const loadIntraday = useCallback(async (current: SecuritySelection) => {
     try {
@@ -2001,6 +2342,8 @@ export function SecurityResearchDrawer({
     setRadar(undefined);
     setTechnical(undefined);
     setChipDistribution(undefined);
+    setChipHistory(undefined);
+    setSelectedChipDate(null);
     setChipExpanded(true);
     setOverlayMode("ma");
     setIndicatorMode("macd");
@@ -2033,7 +2376,7 @@ export function SecurityResearchDrawer({
       const cutoff = nextProfile.trade_date
         ? `&end_date=${encodeURIComponent(nextProfile.trade_date)}`
         : "";
-      const [dailyResponse, technicalResponse, chipResponse] = await Promise.all([
+      const [dailyResponse, technicalResponse, chipHistoryResponse] = await Promise.all([
         fetch(`${API_BASE}/market/securities/${encoded}/daily?limit=260${cutoff}`),
         fetch(
           `${API_BASE}/market/securities/${encoded}/technical-position${
@@ -2043,11 +2386,7 @@ export function SecurityResearchDrawer({
           }`,
         ),
         fetch(
-          `${API_BASE}/market/securities/${encoded}/chip-distribution${
-            nextProfile.trade_date
-              ? `?end_date=${encodeURIComponent(nextProfile.trade_date)}`
-              : ""
-          }`,
+          `${API_BASE}/market/securities/${encoded}/chip-history?window=20${cutoff}`,
         ),
       ]);
       if (!dailyResponse.ok) throw new Error("证券日线证据暂不可用");
@@ -2059,10 +2398,14 @@ export function SecurityResearchDrawer({
           (await technicalResponse.json()) as SecurityTechnicalPosition,
         );
       }
-      if (chipResponse.ok) {
-        setChipDistribution(
-          (await chipResponse.json()) as SecurityChipDistribution,
-        );
+      if (chipHistoryResponse.ok) {
+        const history = (await chipHistoryResponse.json()) as SecurityChipHistory;
+        const latestChip = history.snapshots.at(-1);
+        setChipHistory(history);
+        if (latestChip) {
+          setChipDistribution(latestChip);
+          setSelectedChipDate(latestChip.trade_date);
+        }
       }
       if (contextResponse.ok) {
         setContext((await contextResponse.json()) as SecurityResearchContext);
@@ -2086,6 +2429,19 @@ export function SecurityResearchDrawer({
       setLoading(false);
     }
   }, []);
+
+  const selectChipDate = useCallback((tradeDate: string) => {
+    const historical = chipHistory?.snapshots.find((item) => item.trade_date === tradeDate);
+    if (historical) {
+      setSelectedChipDate(tradeDate);
+      setChipDistribution(historical);
+      return;
+    }
+    if (chipHistory?.missing_dates.includes(tradeDate)) {
+      setSelectedChipDate(tradeDate);
+      setChipDistribution(undefined);
+    }
+  }, [chipHistory]);
 
   const loadFinancial = useCallback(
     async (current: SecuritySelection, cutoff: string) => {
@@ -2231,37 +2587,82 @@ export function SecurityResearchDrawer({
   const quantRating = context?.quant_research_rating;
   const latestFinancial = financial?.reports[0];
   const financialCutoff = profile?.trade_date;
+  const targetedQuote = selection ? targetedQuotes.get(selection.ts_code) : undefined;
+  const tradingActivity = targetedQuote?.trading_activity;
+  const targetedQuoteUsable = Boolean(
+    targetedQuote?.trade_date
+      && targetedQuote.price
+      && (!profile?.trade_date || targetedQuote.trade_date >= profile.trade_date),
+  );
+  const activeIntraday: IntradaySecuritySnapshot | undefined = targetedQuoteUsable && targetedQuote
+    ? {
+        status: targetedQuote.status,
+        session: targetedQuoteBatch?.session ?? "closed",
+        trade_date: targetedQuote.trade_date,
+        authority_date: profile?.trade_date ?? null,
+        captured_at: targetedQuote.captured_at,
+        open: targetedQuote.open,
+        high: targetedQuote.high,
+        low: targetedQuote.low,
+        price: targetedQuote.price,
+        previous_close: targetedQuote.previous_close,
+        pct_change: targetedQuote.pct_change,
+        volume: targetedQuote.volume,
+        amount: targetedQuote.amount,
+        vwap: targetedQuote.vwap,
+        up_limit: targetedQuote.up_limit,
+        down_limit: targetedQuote.down_limit,
+        limit_source: targetedQuote.limit_source,
+        ohlc_complete: Boolean(targetedQuote.open && targetedQuote.high && targetedQuote.low),
+        source: targetedQuote.source,
+        quality_status: targetedQuote.quality_status,
+        coverage_ratio: null,
+        capture_skew_ms: targetedQuote.age_seconds * 1000,
+        duration_ms: targetedQuoteBatch?.latency_ms ?? null,
+        age_seconds: targetedQuote.age_seconds,
+        refresh_seconds: targetedQuoteBatch?.refresh_after_seconds ?? 3,
+        evidence_boundary: targetedQuoteBatch?.evidence_boundary ?? "目标证券实时行情仅供人工核验。",
+        manual_verification_status: intraday?.manual_verification_status ?? "not_applicable",
+        manual_verified_at: intraday?.manual_verified_at ?? null,
+        manual_verified_by: intraday?.manual_verified_by ?? null,
+      }
+    : intraday;
   const shadowQuoteReady = Boolean(
-    intraday?.status === "ready"
-      && intraday.trade_date
-      && intraday.price
-      && (!profile?.trade_date || intraday.trade_date > profile.trade_date),
+    activeIntraday?.trade_date
+      && activeIntraday.price
+      && (!profile?.trade_date || activeIntraday.trade_date >= profile.trade_date),
   );
   const quotePhaseLabel = !shadowQuoteReady
     ? "权威"
-    : intraday?.session === "open"
+    : activeIntraday?.session === "open"
       ? "盘中"
-      : intraday?.session === "lunch"
+      : activeIntraday?.session === "lunch"
         ? "午间"
-        : intraday?.session === "closed"
+        : activeIntraday?.session === "closed"
           ? "收盘快照"
           : "盘前参考";
-  const displayedPrice = shadowQuoteReady ? intraday?.price ?? null : profile?.close ?? null;
+  const displayedPrice = shadowQuoteReady ? activeIntraday?.price ?? null : profile?.close ?? null;
   const displayedChange = shadowQuoteReady
-    ? intraday?.pct_change ?? null
+    ? activeIntraday?.pct_change ?? null
     : profile?.pct_change ?? null;
-  const displayedAmount = shadowQuoteReady ? intraday?.amount ?? null : profile?.amount ?? null;
+  const displayedAmount = shadowQuoteReady ? activeIntraday?.amount ?? null : profile?.amount ?? null;
   const displayedChangeNumber = Number(displayedChange ?? 0);
-  const intradaySessionLabel = intraday?.status === "stale"
-    ? "快照已过期"
-    : intraday?.status === "unavailable"
+  const tradingCrossDiagnosis = tradingEvidenceDiagnosis(
+    tradingActivity,
+    technical,
+    chipDistribution,
+    displayedPrice,
+  );
+  const intradaySessionLabel = activeIntraday?.status === "stale"
+    ? "降级快照"
+    : activeIntraday?.status === "unavailable"
       ? "盘中快照未形成"
-      : intraday?.session === "open"
-        ? "盘中动态"
-        : intraday?.session === "lunch"
+      : activeIntraday?.session === "open"
+        ? "盘中实时"
+        : activeIntraday?.session === "lunch"
           ? "午休冻结"
-          : intraday?.session === "closed"
-            ? "已收盘待核验"
+          : activeIntraday?.session === "closed"
+            ? "收盘快照"
             : "等待开盘";
   const moneyflowBuckets = latestMoneyflow
     ? [
@@ -2298,10 +2699,10 @@ export function SecurityResearchDrawer({
         </div>
 
         <div className="security-market-clocks">
-          <div data-state={intraday?.status ?? "unavailable"}>
+          <div data-state={activeIntraday?.status ?? "unavailable"}>
             <span>INTRADAY QUOTE</span>
             <strong>{intradaySessionLabel}</strong>
-            <em>{intraday?.captured_at ? `${new Date(intraday.captured_at).toLocaleString("zh-CN")} · ${intraday.source?.toUpperCase() ?? "TDX"}` : "等待通达信合格快照"}</em>
+            <em>{activeIntraday?.captured_at ? `${new Date(activeIntraday.captured_at).toLocaleString("zh-CN")} · ${activeIntraday.source?.toUpperCase() ?? "TDX"} · ${activeIntraday.age_seconds ?? "—"}秒` : "等待通达信合格快照"}</em>
             {intraday?.manual_verification_status === "confirmed" ? (
               <em className="security-snapshot-verification-state" title={intraday.manual_verified_at ? `核验时间 ${new Date(intraday.manual_verified_at).toLocaleString("zh-CN")}` : undefined}>
                 全量核验已通过 · {intraday.manual_verified_by ?? "已留痕"}
@@ -2339,14 +2740,55 @@ export function SecurityResearchDrawer({
                     <button type="button" disabled title="分钟K采集契约尚未启用">5分钟</button>
                   </div>
                 </div>
-                {intraday && (
-                  <div className="security-intraday-strip" data-state={intraday.status}>
+                {activeIntraday && (
+                  <div className="security-intraday-strip" data-state={activeIntraday.status}>
                     <div><span>行情状态</span><strong>{intradaySessionLabel}</strong></div>
-                    <div><span>当前 / 昨收</span><strong>{numberText(intraday.price)} / {numberText(intraday.previous_close)}</strong></div>
-                    <div><span>VWAP</span><strong>{numberText(intraday.vwap)}</strong></div>
-                    <div><span>累计成交额</span><strong>{moneyText(intraday.amount)}</strong></div>
-                    <div><span>全市场覆盖</span><strong>{intraday.coverage_ratio ? `${(Number(intraday.coverage_ratio) * 100).toFixed(1)}%` : "—"}</strong></div>
-                    <div><span>快照时差</span><strong>{intraday.capture_skew_ms === null ? "—" : `${(intraday.capture_skew_ms / 1000).toFixed(1)}秒`}</strong></div>
+                    <div><span>当前 / 昨收</span><strong>{numberText(activeIntraday.price)} / {numberText(activeIntraday.previous_close)}</strong></div>
+                    <div><span>VWAP</span><strong>{numberText(activeIntraday.vwap)}</strong></div>
+                    <div><span>累计成交额</span><strong>{moneyText(activeIntraday.amount)}</strong></div>
+                    <div><span>行情来源</span><strong>{activeIntraday.source?.toUpperCase() ?? "—"}</strong></div>
+                    <div><span>行情时差</span><strong>{activeIntraday.age_seconds === null ? "—" : `${activeIntraday.age_seconds}秒`}</strong></div>
+                  </div>
+                )}
+                {tradingActivity && (
+                  <div className="security-trading-activity" data-state={tradingActivity.status}>
+                    <div className="security-trading-activity-lead">
+                      <span>TRADING ACTIVITY</span>
+                      <strong>交易活跃度</strong>
+                      <em>{tradingActivity.phase === "intraday_estimate" ? "盘中估算" : tradingActivity.phase === "post_close_estimate" ? "盘后估算待权威" : "盘后权威"} · {tradingActivity.as_of ?? "—"}</em>
+                    </div>
+                    <div className="security-trading-activity-metrics">
+                      <article>
+                        <span>量比</span>
+                        <strong>{numberText(tradingActivity.volume_ratio)}</strong>
+                        <em>{tradingActivity.volume_label}</em>
+                      </article>
+                      <article>
+                        <span>换手率</span>
+                        <strong>{percentText(tradingActivity.turnover_rate)}</strong>
+                        <em>{tradingActivity.turnover_label}</em>
+                      </article>
+                      <article>
+                        <span>自由换手率</span>
+                        <strong>{percentText(tradingActivity.turnover_rate_free)}</strong>
+                        <em>{tradingActivity.share_basis_date ? `股本口径 ${tradingActivity.share_basis_date}` : "自由流通股本待补"}</em>
+                      </article>
+                      <article>
+                        <span>252日换手分位</span>
+                        <strong>{tradingActivity.turnover_percentile_252 === null ? "—" : `${numberText(tradingActivity.turnover_percentile_252, 1)}%`}</strong>
+                        <em>{tradingActivity.history_sample_count}个权威样本</em>
+                      </article>
+                      <article>
+                        <span>行业换手分位</span>
+                        <strong>{tradingActivity.industry_turnover_percentile === null ? "—" : `${numberText(tradingActivity.industry_turnover_percentile, 1)}%`}</strong>
+                        <em>{tradingActivity.industry_sample_count}只同业</em>
+                      </article>
+                    </div>
+                    <div className="security-trading-activity-diagnosis">
+                      <span>量价诊断</span>
+                      <strong>{tradingActivity.diagnosis}</strong>
+                      <em title={tradingActivity.evidence_boundary}>盘中值仅供人工观察，不改变排名、评级和门禁</em>
+                    </div>
                   </div>
                 )}
                 <div className="security-indicator-toolbar">
@@ -2367,19 +2809,36 @@ export function SecurityResearchDrawer({
                     </div>
                   </div>
                 )}
-                <div className="security-market-chart-layout" data-chip-ready={chipExpanded && chipDistribution?.status === "ready" && chipDistribution.distribution.length > 0}>
-                  <SecurityCandleChart bars={bars} intraday={intraday} technical={technical} overlayMode={overlayMode} indicatorMode={indicatorMode} />
-                  {chipExpanded && chipDistribution?.status === "ready" && chipDistribution.distribution.length > 0 ? <div id="security-chip-distribution-panel"><SecurityChipDistributionChart data={chipDistribution} currentPrice={displayedPrice} /></div> : null}
+                <div className="security-cross-evidence" data-state={tradingCrossDiagnosis.label.includes("冲突") ? "conflicted" : tradingCrossDiagnosis.label.includes("偏强") || tradingCrossDiagnosis.label.includes("偏弱") ? "aligned" : "neutral"}>
+                  <div className="security-cross-evidence-lead">
+                    <span>PRICE · VOLUME · CHIP</span>
+                    <strong>{tradingCrossDiagnosis.label}</strong>
+                    <em>偏强 {tradingCrossDiagnosis.bullish} · 偏弱 {tradingCrossDiagnosis.bearish} · 有效 {tradingCrossDiagnosis.known}/4</em>
+                  </div>
+                  <div className="security-cross-evidence-items">
+                    {tradingCrossDiagnosis.items.map((item) => (
+                      <article key={item.label} data-direction={item.direction}>
+                        <span>{item.label}</span>
+                        <strong>{item.state}</strong>
+                        <p>{item.evidence}</p>
+                      </article>
+                    ))}
+                  </div>
                 </div>
-                {bars[0] && <footer>权威日线 {bars[0].source} · 批次 {bars[0].source_batch_id.slice(0, 8)} · 指标 {technical?.indicator_suite_version ?? "尚未形成"} · {bars.length} 个交易日{shadowQuoteReady ? ` · ${quotePhaseLabel}参考 ${intraday?.source?.toUpperCase() ?? "TDX"} · ${intradaySessionLabel} · 仅核验人工执行` : ""}</footer>}
+                <div className="security-market-chart-layout" data-chip-ready={chipExpanded && chipDistribution?.status === "ready" && chipDistribution.distribution.length > 0}>
+                  <SecurityCandleChart bars={bars} intraday={activeIntraday} technical={technical} overlayMode={overlayMode} indicatorMode={indicatorMode} selectedTradeDate={selectedChipDate} onTradeDateSelect={selectChipDate} />
+                  {chipExpanded && chipDistribution?.status === "ready" && chipDistribution.distribution.length > 0 ? <div id="security-chip-distribution-panel"><SecurityChipDistributionChart key={`${chipDistribution.ts_code}-${chipDistribution.trade_date}`} data={chipDistribution} authorityClose={bars.find((item) => item.trade_date === chipDistribution.trade_date)?.close ?? null} authorityTradeDate={chipDistribution.trade_date} /></div> : null}
+                </div>
+                <SecurityChipHistoryChart data={chipHistory} selectedTradeDate={selectedChipDate} onSelect={selectChipDate} />
+                {bars[0] && <footer>权威日线 {bars[0].source} · 批次 {bars[0].source_batch_id.slice(0, 8)} · 指标 {technical?.indicator_suite_version ?? "尚未形成"} · {bars.length} 个交易日{shadowQuoteReady ? ` · ${quotePhaseLabel}参考 ${activeIntraday?.source?.toUpperCase() ?? "TDX"} · ${intradaySessionLabel} · 仅核验人工执行` : ""}</footer>}
               </section>
               <section className="security-valuation-grid">
-                <div><span>换手率</span><strong>{percentText(profile?.turnover_rate ?? null)}</strong></div>
-                <div><span>量比</span><strong>{numberText(profile?.volume_ratio ?? null)}</strong></div>
                 <div><span>PE TTM</span><strong>{numberText(profile?.pe_ttm ?? null)}</strong></div>
                 <div><span>PB</span><strong>{numberText(profile?.pb ?? null)}</strong></div>
                 <div><span>PS TTM</span><strong>{numberText(profile?.ps_ttm ?? null)}</strong></div>
                 <div><span>股息率 TTM</span><strong>{percentText(profile?.dividend_yield_ttm ?? null)}</strong></div>
+                <div><span>权威换手率</span><strong>{percentText(profile?.turnover_rate ?? null)}</strong></div>
+                <div><span>权威量比</span><strong>{numberText(profile?.volume_ratio ?? null)}</strong></div>
               </section>
             </>
           )}

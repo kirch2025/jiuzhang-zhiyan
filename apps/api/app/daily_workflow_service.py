@@ -15,6 +15,7 @@ from .database import open_database
 from .fundamental_factor_current_service import (
     FundamentalFactorCurrentService,
 )
+from .industry_leader_observation_service import IndustryLeaderObservationService
 from .intraday_market_service import IntradayMarketShadowService
 from .migrations import apply_migrations
 from .schemas import (
@@ -28,7 +29,7 @@ from .schemas import (
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 MIDDAY_START = time(11, 30)
 MIDDAY_END = time(13, 0)
-POST_CLOSE_START = time(17, 0)
+POST_CLOSE_START = time(15, 30)
 DRAGON_TIGER_READY_AT = time(18, 0)
 CAPITAL_READY_AT = time(18, 15)
 WorkflowJobStatus = Literal["queued", "running", "succeeded", "partial", "failed"]
@@ -150,8 +151,36 @@ class DailyWorkflowService:
                     connection.commit()
                     return UUID(str(row["id"])), "queued", True
                 return UUID(str(row["id"])), cast(WorkflowJobStatus, status), True
-            job_id = DataRepository(connection).create_job("daily_workflow", parameters)
-            return job_id, "queued", False
+            try:
+                job_id = DataRepository(connection).create_job(
+                    "daily_workflow", parameters
+                )
+                return job_id, "queued", False
+            except psycopg.errors.UniqueViolation:
+                connection.rollback()
+                concurrent = connection.execute(
+                    """
+                    select id, status
+                    from sync_job
+                    where job_type='daily_workflow'
+                      and parameters->>'workflow_type'=%s
+                      and parameters->>'target_trade_date'=%s
+                      and status in ('queued', 'running')
+                    order by requested_at desc, id desc
+                    limit 1
+                    """,
+                    (
+                        request.workflow_type,
+                        request.target_trade_date.isoformat(),
+                    ),
+                ).fetchone()
+                if concurrent is None:
+                    raise
+                return (
+                    UUID(str(concurrent["id"])),
+                    cast(WorkflowJobStatus, str(concurrent["status"])),
+                    True,
+                )
 
     def run_job(self, job_id: UUID, request: DailyWorkflowRequest) -> None:
         checked_at = _local_now()
@@ -340,6 +369,52 @@ class DailyWorkflowService:
                     )
                 )
 
+        if request.advance_research and "industry_leader_top10_weekly_draft" not in {
+            str(item.get("code")) for item in checkpoints
+        }:
+            try:
+                leader_result = IndustryLeaderObservationService(
+                    store=self.store
+                ).ensure_weekly_draft(
+                    requested_by=f"daily_workflow:{request.trigger}"
+                )
+                leader_ready = (
+                    leader_result.get("readiness_status") == "research_only"
+                    and int(
+                        dict(leader_result).get("summary", {}).get(
+                            "selected_per_industry"
+                        )
+                        or 0
+                    )
+                    == 10
+                )
+                checkpoints.append(
+                    _checkpoint(
+                        "industry_leader_top10_weekly_draft",
+                        "行业龙头Top10周度草稿",
+                        "succeeded" if leader_ready else "partial",
+                        (
+                            "本周Top10观察草稿已就绪，等待人工确认启用"
+                            if leader_ready
+                            else "Top10草稿已计算，但覆盖率或行业数门禁未通过"
+                        ),
+                        extra={
+                            "observation_run_id": leader_result.get("id"),
+                            "completion_percent": 100 if leader_ready else 0,
+                        },
+                    )
+                )
+            except Exception as exc:
+                checkpoints.append(
+                    _checkpoint(
+                        "industry_leader_top10_weekly_draft",
+                        "行业龙头Top10周度草稿",
+                        "failed",
+                        f"当前截面计算失败：{type(exc).__name__}: {str(exc)[:160]}",
+                        extra={"completion_percent": 0},
+                    )
+                )
+
         current_time = checked_at.timetz().replace(tzinfo=None)
         if "dragon_tiger" not in {str(item.get("code")) for item in checkpoints}:
             if current_time < DRAGON_TIGER_READY_AT:
@@ -438,7 +513,7 @@ class DailyWorkflowService:
                 stage="completed",
                 progress=100,
                 message=(
-                    "盘后收口已完成；权威日线、盈利改善只读候选、"
+                    "盘后收口已完成；权威日线、盈利改善只读候选、行业龙头Top10周度草稿、"
                     "龙虎榜和资金证据已对齐"
                 ),
                 checkpoints=checkpoints,
@@ -552,6 +627,7 @@ class DailyWorkflowService:
         datasets: list[MarketEvidenceDataset],
     ) -> tuple[str, UUID]:
         with open_database(self.store) as connection:
+            repository = DataRepository(connection)
             existing = connection.execute(
                 """
                 select id from sync_job
@@ -564,7 +640,11 @@ class DailyWorkflowService:
                 """,
                 (request.target_trade_date.isoformat(), Jsonb(datasets)),
             ).fetchone()
-        if existing is not None:
+            rows_ready = repository.market_evidence_rows_ready(
+                request.target_trade_date,
+                datasets,
+            )
+        if existing is not None and rows_ready:
             return "succeeded", UUID(str(existing["id"]))
         child_request = MarketEvidenceSyncRequest(
             start_date=request.target_trade_date,
@@ -578,7 +658,16 @@ class DailyWorkflowService:
         service = FoundationSyncService(store=self.store)
         child_id = service.prepare_market_evidence_job(child_request)
         service.run_market_evidence_sync(child_id, child_request)
-        return self._job_status(child_id), child_id
+        status = self._job_status(child_id)
+        if status == "succeeded":
+            with open_database(self.store) as connection:
+                rows_ready = DataRepository(connection).market_evidence_rows_ready(
+                    request.target_trade_date,
+                    datasets,
+                )
+            if not rows_ready:
+                status = "partial"
+        return status, child_id
 
     def reconcile_waiting_workflows(self) -> int:
         """Promote waiting parents after the existing bounded schedulers finish."""
@@ -604,6 +693,18 @@ class DailyWorkflowService:
                 dragon = self._latest_scope_status(connection, target, "dragon_tiger")
                 capital = self._latest_scope_status(connection, target, "capital")
                 if not all(value == "succeeded" for value in (foundation, dragon, capital)):
+                    continue
+                repository = DataRepository(connection)
+                target_date = datetime.fromisoformat(target).date()
+                if not repository.market_evidence_rows_ready(
+                    target_date,
+                    ["dragon_tiger"],
+                ):
+                    continue
+                if not repository.market_evidence_rows_ready(
+                    target_date,
+                    ["moneyflow", "industry_moneyflow", "concept_moneyflow"],
+                ):
                     continue
                 result = dict(row.get("result") or {})
                 checkpoints = [
@@ -705,7 +806,7 @@ class DailyWorkflowService:
             ):
                 raise DailyWorkflowError("午间快照仅允许在11:30至13:00执行")
             if request.workflow_type == "post_close_closeout" and local_time < POST_CLOSE_START:
-                raise DailyWorkflowError("盘后收口仅允许在17:00后执行")
+                raise DailyWorkflowError("盘后基础收口仅允许在15:30后执行")
 
     def _wait_for_source(
         self,

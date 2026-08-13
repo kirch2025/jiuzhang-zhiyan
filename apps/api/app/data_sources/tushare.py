@@ -1,7 +1,11 @@
 import os
+import socket
 from datetime import date
+from ipaddress import ip_address, ip_network
+from logging import getLogger
 from time import monotonic, sleep
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -11,6 +15,88 @@ TUSHARE_ENDPOINT = os.getenv(
     "JIUZHANG_TUSHARE_ENDPOINT",
     "http://api.tushare.pro",
 )
+TUSHARE_HOST = "api.tushare.pro"
+TUSHARE_FAKE_IP_NETWORK = ip_network("198.18.0.0/15")
+# Emergency-only addresses behind Tushare's Aliyun ALB, verified by two public
+# resolvers on 2026-08-12.  The hostname remains authoritative; operators can
+# replace this short-lived fallback with JIUZHANG_TUSHARE_FALLBACK_IPS.
+TUSHARE_FALLBACK_IPS = ("60.205.198.20", "8.140.225.26")
+LOGGER = getLogger(__name__)
+
+
+def _normalise_proxy_url(value: str) -> str | None:
+    """Return one HTTP proxy URL from a Windows/URL proxy value."""
+    candidate = value.strip()
+    if not candidate:
+        return None
+    if ";" in candidate or "=" in candidate:
+        entries = {}
+        for item in candidate.split(";"):
+            key, separator, entry_value = item.partition("=")
+            if separator and entry_value.strip():
+                entries[key.strip().lower()] = entry_value.strip()
+        candidate = entries.get("http") or entries.get("https") or ""
+    if not candidate:
+        return None
+    if "://" not in candidate:
+        candidate = f"http://{candidate}"
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or not port:
+        return None
+    return candidate
+
+
+def _windows_configured_proxy() -> str | None:
+    """Read the user's configured proxy as a fallback for Fake-IP networks.
+
+    Some local proxy clients keep the WinINET proxy address configured while
+    routing browsers through a TUN/Fake-IP mode.  A detached Python worker does
+    not inherit that routing path, so a failed direct connection may safely
+    retry through the already configured user proxy.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            proxy_server, _ = winreg.QueryValueEx(key, "ProxyServer")
+    except (OSError, TypeError, ValueError):
+        return None
+    return _normalise_proxy_url(str(proxy_server))
+
+
+def _valid_public_ips(raw_value: str) -> tuple[str, ...]:
+    candidates = [item.strip() for item in raw_value.split(",") if item.strip()]
+    result: list[str] = []
+    for candidate in candidates:
+        try:
+            parsed = ip_address(candidate)
+        except ValueError:
+            continue
+        if parsed.is_global and candidate not in result:
+            result.append(candidate)
+    return tuple(result)
+
+
+def _hostname_uses_fake_ip(hostname: str, port: int) -> bool:
+    try:
+        addresses = {
+            str(item[4][0])
+            for item in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        }
+    except OSError:
+        return False
+    return bool(addresses) and all(
+        ip_address(address) in TUSHARE_FAKE_IP_NETWORK for address in addresses
+    )
 
 
 class TushareAdapter:
@@ -23,14 +109,69 @@ class TushareAdapter:
         endpoint: str = TUSHARE_ENDPOINT,
         transport: httpx.BaseTransport | None = None,
         min_interval_seconds: float = 0.0,
+        timeout_seconds: float = 20.0,
+        max_attempts: int = 3,
     ) -> None:
         self._token = token
         self._endpoint = endpoint
         self._transport = transport
         self._min_interval_seconds = max(0.0, min_interval_seconds)
+        self._timeout_seconds = max(0.5, timeout_seconds)
+        self._max_attempts = max(1, max_attempts)
         self._last_request_at = 0.0
         self._stock_st_available: bool | None = None
         self._name_history: list[RawRow] | None = None
+        self.last_network_route: str | None = None
+
+    def _proxy_candidates(self) -> tuple[str | None, ...]:
+        explicit_proxy = _normalise_proxy_url(
+            os.getenv("JIUZHANG_OUTBOUND_PROXY", "")
+        )
+        windows_proxy = _windows_configured_proxy()
+        candidates: list[str | None] = [None]
+        for candidate in (explicit_proxy, windows_proxy):
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+        return tuple(candidates)
+
+    def _request_routes(
+        self,
+    ) -> tuple[tuple[str, str | None, dict[str, str], str], ...]:
+        if self._transport is not None:
+            return ((self._endpoint, None, {}, "injected_transport"),)
+        parsed = urlsplit("http://invalid.local")
+        try:
+            parsed = urlsplit(self._endpoint)
+            host = parsed.hostname or ""
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            host = ""
+            port = 80
+
+        routes: list[tuple[str, str | None, dict[str, str], str]] = []
+        fake_ip = host == TUSHARE_HOST and _hostname_uses_fake_ip(host, port)
+        if not fake_ip:
+            routes.append((self._endpoint, None, {}, "domain_direct"))
+        for proxy in self._proxy_candidates():
+            if proxy is not None:
+                routes.append((self._endpoint, proxy, {}, "windows_or_explicit_proxy"))
+        if host == TUSHARE_HOST and parsed.scheme == "http":
+            fallback_value = os.getenv(
+                "JIUZHANG_TUSHARE_FALLBACK_IPS",
+                ",".join(TUSHARE_FALLBACK_IPS),
+            )
+            for fallback_ip in _valid_public_ips(fallback_value):
+                routes.append(
+                    (
+                        f"http://{fallback_ip}{parsed.path or ''}",
+                        None,
+                        {"Host": TUSHARE_HOST},
+                        f"public_ip_direct:{fallback_ip}",
+                    )
+                )
+        if not routes:
+            routes.append((self._endpoint, None, {}, "domain_direct"))
+        return tuple(routes)
 
     def _query(
         self,
@@ -45,32 +186,49 @@ class TushareAdapter:
             "fields": ",".join(fields),
         }
         last_error: Exception | None = None
-        for attempt in range(3):
-            try:
-                elapsed = monotonic() - self._last_request_at
-                remaining = self._min_interval_seconds - elapsed
-                if remaining > 0:
-                    sleep(remaining)
-                with httpx.Client(timeout=20, transport=self._transport) as client:
-                    response = client.post(self._endpoint, json=request)
-                    self._last_request_at = monotonic()
-                    response.raise_for_status()
-                    payload = response.json()
-                if payload.get("code") != 0:
-                    error_code = payload.get("code")
-                    raise DataSourceError(f"Tushare接口{api_name}返回业务错误代码{error_code}")
-                data = payload.get("data") or {}
-                response_fields = data.get("fields") or []
-                items = data.get("items") or []
-                if not isinstance(response_fields, list) or not isinstance(items, list):
-                    raise DataSourceError(f"Tushare接口{api_name}响应结构无效")
-                return [dict(zip(response_fields, values, strict=True)) for values in items]
-            except DataSourceError:
-                raise
-            except (httpx.HTTPError, ValueError, TypeError) as exc:
-                last_error = exc
-                if self._transport is None and attempt < 2:
-                    sleep(2**attempt)
+        for attempt in range(self._max_attempts):
+            for endpoint, proxy, headers, route_name in self._request_routes():
+                try:
+                    elapsed = monotonic() - self._last_request_at
+                    remaining = self._min_interval_seconds - elapsed
+                    if remaining > 0:
+                        sleep(remaining)
+                    with httpx.Client(
+                        timeout=self._timeout_seconds,
+                        transport=self._transport,
+                        proxy=proxy,
+                    ) as client:
+                        response = client.post(endpoint, json=request, headers=headers)
+                        self._last_request_at = monotonic()
+                        response.raise_for_status()
+                        payload = response.json()
+                    if payload.get("code") != 0:
+                        error_code = payload.get("code")
+                        raise DataSourceError(
+                            f"Tushare接口{api_name}返回业务错误代码{error_code}"
+                        )
+                    data = payload.get("data") or {}
+                    response_fields = data.get("fields") or []
+                    items = data.get("items") or []
+                    if not isinstance(response_fields, list) or not isinstance(items, list):
+                        raise DataSourceError(f"Tushare接口{api_name}响应结构无效")
+                    if self.last_network_route != route_name:
+                        LOGGER.info(
+                            "Tushare request route=%s endpoint_host=%s",
+                            route_name,
+                            TUSHARE_HOST,
+                        )
+                    self.last_network_route = route_name
+                    return [
+                        dict(zip(response_fields, values, strict=True))
+                        for values in items
+                    ]
+                except DataSourceError:
+                    raise
+                except (httpx.HTTPError, ValueError, TypeError) as exc:
+                    last_error = exc
+            if self._transport is None and attempt < self._max_attempts - 1:
+                sleep(2**attempt)
         if isinstance(last_error, DataSourceError):
             raise last_error
         error_type = type(last_error).__name__ if last_error else "UnknownError"
@@ -236,6 +394,33 @@ class TushareAdapter:
             ],
         )
 
+    def fetch_realtime_quotes(self, stock_list: list[str]) -> list[RawRow]:
+        """Fetch the bounded A-share realtime daily snapshot for target securities.
+
+        ``rt_k`` is a separately licensed Tushare dataset.  A permission error is
+        deliberately propagated as ``DataSourceError`` so the caller can record
+        the failed source and continue to the next configured provider.
+        """
+        if not stock_list:
+            return []
+        return self._query(
+            "rt_k",
+            {"ts_code": ",".join(stock_list)},
+            [
+                "ts_code",
+                "name",
+                "pre_close",
+                "high",
+                "open",
+                "low",
+                "close",
+                "vol",
+                "amount",
+                "num",
+                "trade_time",
+            ],
+        )
+
     def fetch_adjustment_factors(self, trade_date: date) -> list[RawRow]:
         return self._query(
             "adj_factor",
@@ -285,10 +470,46 @@ class TushareAdapter:
             ],
         )
 
+    def fetch_chip_performance_range(
+        self,
+        ts_code: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[RawRow]:
+        return self._query(
+            "cyq_perf",
+            {
+                "ts_code": ts_code,
+                "start_date": start_date.strftime("%Y%m%d"),
+                "end_date": end_date.strftime("%Y%m%d"),
+            },
+            [
+                "ts_code", "trade_date", "his_low", "his_high",
+                "cost_5pct", "cost_15pct", "cost_50pct", "cost_85pct",
+                "cost_95pct", "weight_avg", "winner_rate",
+            ],
+        )
+
     def fetch_chip_distribution(self, ts_code: str, trade_date: date) -> list[RawRow]:
         return self._query(
             "cyq_chips",
             {"ts_code": ts_code, "trade_date": trade_date.strftime("%Y%m%d")},
+            ["ts_code", "trade_date", "price", "percent"],
+        )
+
+    def fetch_chip_distribution_range(
+        self,
+        ts_code: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[RawRow]:
+        return self._query(
+            "cyq_chips",
+            {
+                "ts_code": ts_code,
+                "start_date": start_date.strftime("%Y%m%d"),
+                "end_date": end_date.strftime("%Y%m%d"),
+            },
             ["ts_code", "trade_date", "price", "percent"],
         )
 

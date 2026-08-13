@@ -261,20 +261,20 @@ def test_blocked_templates_report_completed_research_contracts_truthfully() -> N
     )
     by_code = {item["template_code"]: item for item in templates}
 
-    assert "SW2021历史行业契约已完成" in by_code["industry_leader"][
-        "gate_summary"
-    ]
+    assert "行业龙头策略已放行" in by_code["industry_leader"]["gate_summary"]
     assert "盈利改善V1已保存公告日PIT" in by_code["earnings_improvement"][
         "boundary"
     ]
-    assert by_code["industry_leader"]["availability"] == "blocked"
+    assert by_code["industry_leader"]["availability"] == "available"
+    assert by_code["industry_leader"]["operational_stage"] == "refresh_required"
+    assert "当日证据待刷新" in by_code["industry_leader"]["boundary"]
     assert by_code["earnings_improvement"]["availability"] == "blocked"
     assert by_code["earnings_improvement"]["factors"] == []
     assert templates[0]["template_code"] == "reversal_low_vol"
     assert templates[0]["release_plan"] == "released"
     assert templates[1]["template_code"] == "industry_leader"
     assert templates[1]["release_sequence"] == 2
-    assert templates[1]["release_plan"] == "next"
+    assert templates[1]["release_plan"] == "released"
     assert templates[-1]["template_code"] == "quality_value"
     assert templates[-1]["release_plan"] == "final"
 

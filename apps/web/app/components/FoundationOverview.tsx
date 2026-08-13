@@ -786,11 +786,6 @@ export function FoundationOverview() {
         </article>
       </section>
 
-      <div className="cockpit-zone-heading">
-        <div><span>01 · DECISION LAYER</span><h2>人工决策与风险</h2></div>
-        <p>账户绩效、人工复核、市场温度与风险告警同屏；系统只给证据，不替用户下单。</p>
-      </div>
-
       <MarketOperationsPanel
         regime={displayedRegime ?? marketRegime}
         mode={useIntradaySnapshot ? "intraday" : "close"}

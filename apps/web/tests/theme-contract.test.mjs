@@ -248,6 +248,9 @@ test("provides a collapsible sidebar and categorized settings page", async () =>
   }
   assert.match(manualAccountSettings, /充值和取现只登记外部券商账户的真实资金变化/);
   assert.match(manualAccountSettings, /自动下单、杠杆与融券永久关闭/);
+  assert.match(manualAccountSettings, /Promise\.allSettled/);
+  assert.match(manualAccountSettings, /仓位建议按当前可观察净值计算/);
+  assert.match(manualAccountSettings, /子视图按各自接口独立核验/);
   assert.match(settings, /CONFIGURATION READINESS/);
   assert.match(settings, /CONFIGURATION MAP/);
   assert.match(settings, /settings-context-bar/);
@@ -272,8 +275,8 @@ test("configures bounded post-close automation without unbounded polling", async
   ]);
 
   assert.match(automation, /\/system\/automation\/daily-sync/);
+  assert.match(automation, /15:30/);
   assert.match(automation, /17:30/);
-  assert.match(automation, /19:00/);
   assert.match(automation, /休市日不运行/);
   assert.match(automation, /最多两次尝试/);
   assert.match(automation, /不调参、不重训、不启用自动交易/);
@@ -375,7 +378,8 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(foundationOverview, /逐只检查交易日、来源、OHLC关系、价格范围及成交量额/);
   assert.match(styles, /\.batch-verification-button/);
   assert.match(foundationOverview, /市场一秒态势摘要/);
-  assert.match(foundationOverview, /01 · DECISION LAYER/);
+  assert.match(quantCommandCenter, /01 · MANUAL DECISION DECK/);
+  assert.doesNotMatch(foundationOverview, /<h2>人工决策与风险<\/h2>/);
   assert.match(foundationOverview, /02 · MARKET PANORAMA/);
   assert.match(foundationOverview, /04 · DATA FOUNDATION/);
   assert.match(quantCommandCenter, /MARKET REGIME · \{mode === "intraday" \? "INTRADAY" : "CLOSE"\}/);
@@ -392,7 +396,7 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   }
   for (const label of [
     "人工实操账户",
-    "人工行动中心",
+    "行动、事件与风险",
     "资金流向与拥挤度",
     "事件驱动与研究日历",
   ]) {
@@ -400,10 +404,16 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   }
   assert.match(quantCommandCenter, /数据契约未验收，不展示数值/);
   assert.match(quantCommandCenter, /研究风控仅预警 · 不自动交易/);
-  for (const label of ["账户总览", "实操与资金", "策略与绩效", "研究对照"]) {
+  for (const label of ["决策总览", "资金与交易", "持仓与绩效", "规则与对照"]) {
     assert.match(quantCommandCenter, new RegExp(label));
   }
   assert.match(quantCommandCenter, /manual-account-tabs/);
+  assert.match(quantCommandCenter, /manual-command-hero/);
+  assert.match(quantCommandCenter, /manual-allocation-ring/);
+  assert.match(quantCommandCenter, /manual-decision-strip/);
+  assert.match(quantCommandCenter, /manual-readiness-details/);
+  assert.match(quantCommandCenter, /随当前净值动态计算/);
+  assert.match(quantCommandCenter, /人工账户是唯一正式绩效口径/);
   assert.match(quantCommandCenter, /充值/);
   assert.match(quantCommandCenter, /取现/);
   assert.match(quantCommandCenter, /人工交易/);
@@ -416,12 +426,16 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(quantCommandCenter, /fee-quote/);
   assert.match(quantCommandCenter, /fee_quote_fingerprint/);
   assert.match(quantCommandCenter, /确认费用并录入成交回报/);
+  assert.match(quantCommandCenter, /软预警人工确认理由（必填）/);
+  assert.match(quantCommandCenter, /请先填写人工确认理由/);
   assert.match(styles, /\.manual-fill-fee-grid/);
   assert.match(styles, /\.manual-fee-summary/);
+  assert.match(styles, /\.manual-pretrade-acknowledgement/);
+  assert.match(styles, /\.manual-account-modal \.manual-fill-actions[\s\S]*position:\s*sticky/);
   assert.match(styles, /grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)/);
-  assert.match(quantCommandCenter, /人工实操就绪核检/);
+  assert.match(quantCommandCenter, /实操证据与交易边界/);
   assert.match(quantCommandCenter, /静态证据就绪/);
-  assert.match(styles, /\.manual-pilot-readiness/);
+  assert.match(styles, /\.manual-readiness-details/);
   assert.match(quantCommandCenter, /人工行动/);
   assert.match(quantCommandCenter, /持仓事件/);
   assert.match(quantCommandCenter, /风险告警/);
@@ -437,7 +451,12 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(quantCommandCenter, /\/settings\?tab=manual/);
   assert.match(quantCommandCenter, /市场驾驶舱策略与风险实况/);
   assert.match(quantCommandCenter, /market-operations-header/);
-  assert.match(quantCommandCenter, /quant-command-summary/);
+  assert.match(quantCommandCenter, /cockpit-decision-brief/);
+  assert.match(quantCommandCenter, /人工决策主甲板/);
+  assert.match(quantCommandCenter, /当前优先事项/);
+  assert.match(quantCommandCenter, /账户门禁/);
+  assert.match(quantCommandCenter, /单券预算/);
+  assert.match(quantCommandCenter, /资金与事件证据/);
   assert.match(quantCommandCenter, /自动交易永久关闭/);
   assert.match(quantCommandCenter, /\/market\/macro-calendar\/cockpit/);
   assert.match(quantCommandCenter, /今日及未来3个交易日 · 计划日≠数值已发布/);
@@ -450,11 +469,18 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(styles, /\.cockpit-situation-ribbon/);
   assert.match(styles, /\.cockpit-zone-heading/);
   assert.match(styles, /\.quant-command-summary/);
+  assert.match(styles, /\.cockpit-decision-brief/);
+  assert.match(styles, /\.cockpit-decision-signals/);
+  assert.match(styles, /\.cockpit-execution-boundary/);
   assert.match(styles, /\.quant-command-grid/);
-  assert.match(styles, /Market cockpit command-deck V3/);
+  assert.match(styles, /Market cockpit command deck V4/);
   assert.match(styles, /grid-template-areas:\s*"account regime"\s*"account risk"/);
   assert.match(styles, /\.quant-position-event-list/);
   assert.match(styles, /\.manual-account-activity-deck/);
+  assert.match(styles, /Manual account command deck V2/);
+  assert.match(styles, /\.manual-command-hero/);
+  assert.match(styles, /\.manual-allocation-ring/);
+  assert.match(styles, /\.manual-readiness-details/);
   assert.match(styles, /\.quant-manual-action-list/);
   assert.match(styles, /\.manual-rating-evidence/);
   assert.match(styles, /\.quant-reserved-slot/);
@@ -769,8 +795,16 @@ test("provides one real-data global security command across research menus", asy
 
   assert.match(shell, /active !== "系统设置" \? <GlobalSecuritySearch/);
   assert.doesNotMatch(shell, /<span className="ticker-name">行情快照<\/span>/);
-  assert.match(shell, /<span className="ticker-name">最近同步<\/span>/);
+  assert.match(shell, /<span className="ticker-name">数据时钟<\/span>/);
+  assert.match(shell, /\/api\/v1\/market\/intraday\/state/);
+  assert.match(shell, /window\.setInterval\(refresh, 15_000\)/);
+  assert.match(shell, /权威 \$\{compactDate\(dataOverview\?\.latest_trade_date\)\}/);
+  assert.match(shell, /盘中 \$\{/);
   assert.match(shell, /<span className="ticker-name">质量状态<\/span>/);
+  assert.match(shell, /核心阻断/);
+  assert.match(shell, /review_required_impacted_security_count/);
+  assert.match(shell, /只证券待复核/);
+  assert.match(shell, /项范围外审计/);
   assert.match(search, /\/market\/securities\?/);
   assert.match(search, /list_status:\s*"L"/);
   assert.match(search, /RESULT_LIMIT = 10/);
@@ -1045,6 +1079,22 @@ test("opens a real-evidence security drawer from treemap stocks", async () => {
   assert.match(drawer, /展开筹码/);
   assert.match(drawer, /aria-controls="security-chip-distribution-panel"/);
   assert.match(drawer, /模型估算筹码成本分布/);
+  assert.match(drawer, /核心90%/);
+  assert.match(drawer, /完整分布/);
+  assert.match(drawer, /权威收盘/);
+  assert.match(drawer, /成本偏离/);
+  assert.match(drawer, /最大模型峰/);
+  assert.match(drawer, /90%带宽/);
+  assert.match(drawer, /近20个交易日筹码迁移/);
+  assert.match(drawer, /chip-history\?window=20/);
+  assert.match(drawer, /selectedTradeDate/);
+  assert.match(drawer, /onTradeDateSelect/);
+  assert.match(drawer, /缺口/);
+  assert.match(drawer, /模型获利区/);
+  assert.match(drawer, /模型套牢区/);
+  assert.match(drawer, /authorityTradeDate === data\.trade_date/);
+  assert.match(drawer, /authorityClose=\{bars\.find\(/);
+  assert.match(drawer, /item\.trade_date === chipDistribution\.trade_date/);
   assert.match(drawer, /chipDistribution\?\.status === "ready"/);
   assert.match(drawer, /chipDistribution\.distribution\.length > 0/);
   assert.match(styles, /\.security-market-clocks/);
@@ -1053,6 +1103,10 @@ test("opens a real-evidence security drawer from treemap stocks", async () => {
   assert.match(styles, /\.security-indicator-toolbar/);
   assert.match(styles, /\.security-resonance-panel/);
   assert.match(styles, /\.security-chip-panel/);
+  assert.match(styles, /\.security-chip-range-toggle/);
+  assert.match(styles, /\.security-chip-diagnostics/);
+  assert.match(styles, /\.security-chip-legend/);
+  assert.match(styles, /\.security-chip-history/);
   assert.match(styles, /\.security-chip-visibility-control/);
   assert.match(styles, /data-chip-ready="true"/);
   assert.match(drawer, /research-profile/);

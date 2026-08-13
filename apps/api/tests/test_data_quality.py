@@ -66,6 +66,42 @@ def test_quality_issue_disposition_scopes_supplier_semantics_without_silent_repa
     ) == ("review_required", "SUPPLIER_MEMBERSHIP_ANOMALY_QUARANTINED")
 
 
+def test_missing_supplier_shareholder_count_is_reviewable_and_non_blocking() -> None:
+    missing_holder_count = QualityIssue(
+        "REQUIRED_FIELD_MISSING",
+        "error",
+        {
+            "field": "end_date_or_holder_num",
+            "missing_fields": ["holder_num"],
+        },
+    )
+
+    assert quality_issue_disposition(
+        "security_shareholder_number",
+        "000001.SZ|20260810|20260630",
+        missing_holder_count,
+    ) == ("review_required", "SUPPLIER_SHAREHOLDER_COUNT_MISSING")
+    assert quality_issues_are_quarantined(
+        "security_shareholder_number",
+        "000001.SZ|20260810|20260630",
+        [missing_holder_count],
+    )
+
+    missing_report_period = QualityIssue(
+        "REQUIRED_FIELD_MISSING",
+        "error",
+        {
+            "field": "end_date_or_holder_num",
+            "missing_fields": ["end_date"],
+        },
+    )
+    assert quality_issue_disposition(
+        "security_shareholder_number",
+        "000001.SZ|20260810|",
+        missing_report_period,
+    ) == ("action_required", None)
+
+
 def test_quarantined_supplier_identifier_does_not_block_batch_completion() -> None:
     assert FoundationSyncService._batch_completion_status(1, 1) == ("succeeded", 0)
     assert FoundationSyncService._batch_completion_status(2, 1) == ("partial", 1)

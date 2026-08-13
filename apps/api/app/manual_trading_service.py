@@ -32,6 +32,60 @@ COMMISSION_RATE = Decimal("0.00025")
 MINIMUM_COMMISSION_CNY = Decimal("5.00")
 STAMP_DUTY_SELL_RATE = Decimal("0.0005")
 A_SHARE_TRANSFER_FEE_RATE = Decimal("0.00001")
+PER_TRADE_RISK_BUDGET_RATE = Decimal("0.005")
+INDUSTRY_POSITION_LIMIT_RATE = Decimal("0.15")
+RISK_LINE_FALLBACK_RATE = Decimal("0.08")
+
+
+def _cash_confirmation_state(
+    connection: Any,
+    *,
+    account_id: UUID,
+    trade_date_value: date,
+) -> dict[str, Any] | None:
+    """Return the latest confirmation and invalidate it after a later cash flow."""
+    row = connection.execute(
+        """
+        select confirmation.*,
+               not exists (
+                   select 1 from manual_account_cash_flow flow
+                   where flow.account_id=confirmation.account_id
+                     and flow.created_at > confirmation.confirmed_at
+               ) as no_later_cash_flow
+        from manual_account_daily_cash_confirmation confirmation
+        where confirmation.account_id=%s and confirmation.trade_date=%s
+        order by confirmation.confirmed_at desc
+        limit 1
+        """,
+        (account_id, trade_date_value),
+    ).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    result["valid_for_pretrade"] = bool(
+        result["confirmation_status"] == "matched"
+        and result["no_later_cash_flow"]
+    )
+    return result
+
+
+def _is_a_share_order_entry_time(value: time) -> bool:
+    """Return whether Shanghai/Shenzhen A-shares accept auction orders."""
+    return (
+        time(9, 15) <= value <= time(9, 25)
+        or time(9, 30) <= value <= time(11, 30)
+        or time(13, 0) <= value <= time(15, 0)
+    )
+
+
+def _is_a_share_execution_time(value: time) -> bool:
+    """Return whether a broker fill can be timestamped in an auction session."""
+    return (
+        value == time(9, 25)
+        or time(9, 30) <= value <= time(11, 30)
+        or time(13, 0) <= value <= time(14, 57)
+        or value == time(15, 0)
+    )
 
 
 class ManualTradingError(RuntimeError):
@@ -48,6 +102,69 @@ def _fingerprint(value: dict[str, Any]) -> str:
 
 def _money(value: Decimal) -> Decimal:
     return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _rate(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.000000000001"), rounding=ROUND_HALF_UP)
+
+
+def _board_lot_floor(value: Decimal) -> int:
+    """Round a positive share allowance down to the A-share board lot."""
+    if value <= 0:
+        return 0
+    return (int(value) // BOARD_LOT) * BOARD_LOT
+
+
+def _suggested_position_range(regime_code: str | None) -> tuple[Decimal, Decimal]:
+    """Return an advisory range that never exceeds the frozen account cap."""
+    ranges = {
+        "broad_risk_on": (Decimal("0.12"), Decimal("0.20")),
+        "trend_pullback": (Decimal("0.08"), Decimal("0.16")),
+        "breadth_rebound": (Decimal("0.06"), Decimal("0.12")),
+        "risk_off": (Decimal("0.00"), Decimal("0.08")),
+    }
+    return ranges.get(regime_code or "", (Decimal("0.05"), Decimal("0.10")))
+
+
+def _next_trade_calendar_floor(value: datetime) -> date:
+    """Return the earliest calendar date that may still be traded manually."""
+    local_value = value.astimezone(SHANGHAI_TZ)
+    return local_value.date() + (
+        timedelta(days=1)
+        if local_value.time().replace(tzinfo=None) > time(15, 0)
+        else timedelta(0)
+    )
+
+
+def _advisory_budget(nav: Decimal, rate: Decimal) -> Decimal:
+    """Calculate an advisory position budget from the current observable NAV."""
+    return _money(max(nav, Decimal("0")) * rate)
+
+
+def _marked_position_values(
+    connection: Any,
+    open_rows: list[Any],
+    trade_date_value: date,
+) -> dict[str, Decimal]:
+    """Value open positions using the latest authoritative close available at the PIT date."""
+    values: dict[str, Decimal] = {}
+    for item in open_rows:
+        mark = connection.execute(
+            """
+            select close from daily_bar
+            where ts_code=%s and trade_date<=%s and quality_status='valid'
+            order by trade_date desc limit 1
+            """,
+            (item["ts_code"], trade_date_value),
+        ).fetchone()
+        value = (
+            Decimal(item["shares"] or 0) * Decimal(mark["close"])
+            if mark and mark["close"] is not None
+            else Decimal(item["remaining_cost"] or 0)
+        )
+        code = str(item["ts_code"])
+        values[code] = values.get(code, Decimal("0")) + value
+    return values
 
 
 def _json_safe(value: Any) -> Any:
@@ -276,7 +393,172 @@ class ManualTradingService:
             connection.commit()
         return self.overview()
 
+    def confirm_daily_cash(
+        self,
+        *,
+        actor: str,
+        trade_date_value: date,
+        broker_cash_balance_cny: Decimal,
+        broker_account_reference: str,
+        note: str | None,
+    ) -> dict[str, Any]:
+        """Append a same-day broker cash comparison without changing the ledger."""
+        today = datetime.now(SHANGHAI_TZ).date()
+        if trade_date_value != today:
+            raise ManualTradingError("券商资金确认只能登记当前交易日")
+        broker_reference = broker_account_reference.strip()
+        if not broker_reference:
+            raise ManualTradingError("券商账户参考编号不能为空")
+        broker_cash = _money(broker_cash_balance_cny)
+        if broker_cash < 0:
+            raise ManualTradingError("券商可用资金不能为负数")
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            account = connection.execute(
+                "select * from manual_trading_account where id=%s for update",
+                (ACCOUNT_ID,),
+            ).fetchone()
+            if account is None:
+                raise ManualTradingError("人工实操账户尚未初始化")
+            ledger_cash = _money(Decimal(account["cash_balance_cny"]))
+            difference = _money(broker_cash - ledger_cash)
+            confirmation_status = "matched" if difference == 0 else "mismatch"
+            confirmation_id = uuid4()
+            row = connection.execute(
+                """
+                insert into manual_account_daily_cash_confirmation(
+                    id, account_id, trade_date, broker_cash_balance_cny,
+                    ledger_cash_balance_cny, difference_cny, confirmation_status,
+                    broker_account_reference, note, confirmed_by
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                returning confirmed_at
+                """,
+                (
+                    confirmation_id,
+                    ACCOUNT_ID,
+                    trade_date_value,
+                    broker_cash,
+                    ledger_cash,
+                    difference,
+                    confirmation_status,
+                    broker_reference,
+                    (note or "").strip() or None,
+                    actor,
+                ),
+            ).fetchone()
+            assert row is not None
+            connection.commit()
+        return {
+            "confirmation_id": confirmation_id,
+            "trade_date": trade_date_value,
+            "broker_cash_balance_cny": broker_cash,
+            "ledger_cash_balance_cny": ledger_cash,
+            "difference_cny": difference,
+            "confirmation_status": confirmation_status,
+            "broker_account_reference": broker_reference,
+            "confirmed_by": actor,
+            "confirmed_at": row["confirmed_at"],
+            "valid_for_pretrade": confirmation_status == "matched",
+            "result_boundary": (
+                "该记录只比较券商可用资金与系统账本，不会自动冲正资金。"
+                "存在差异时须先登记可追溯的充值、取现或冲正流水，再重新确认。"
+            ),
+        }
+
+    def freeze_daily_candidates(
+        self,
+        *,
+        actor: str,
+        trade_date_value: date,
+        screener_run_id: UUID | None,
+    ) -> dict[str, Any]:
+        """Freeze one successful PIT-safe screener run for today's manual workflow."""
+        today = datetime.now(SHANGHAI_TZ).date()
+        if trade_date_value != today:
+            raise ManualTradingError("候选池只能冻结到当前交易日")
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            existing = connection.execute(
+                """
+                select * from manual_daily_candidate_freeze
+                where account_id=%s and trade_date=%s
+                """,
+                (ACCOUNT_ID, trade_date_value),
+            ).fetchone()
+            if existing is not None:
+                return self._daily_candidate_freeze_payload(dict(existing))
+            run = connection.execute(
+                """
+                select * from screener_evaluation_run
+                where status='succeeded'
+                  and signal_available_date<=%s
+                  and (%s::uuid is null or id=%s::uuid)
+                order by case when id=%s::uuid then 0 else 1 end,
+                         signal_available_date desc, created_at desc
+                limit 1
+                """,
+                (
+                    trade_date_value,
+                    screener_run_id,
+                    screener_run_id,
+                    screener_run_id,
+                ),
+            ).fetchone()
+            if run is None:
+                raise ManualTradingError("没有信号已可用的成功候选池可供冻结")
+            if int(run["result_count"] or 0) <= 0:
+                raise ManualTradingError("候选池为空，禁止冻结为今日执行依据")
+            freeze_id = uuid4()
+            frozen = connection.execute(
+                """
+                insert into manual_daily_candidate_freeze(
+                    id, account_id, trade_date, screener_run_id, result_digest,
+                    candidate_count, factor_trade_date, signal_available_date,
+                    ranking_model, ranking_policy_version, frozen_by
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                returning *
+                """,
+                (
+                    freeze_id,
+                    ACCOUNT_ID,
+                    trade_date_value,
+                    run["id"],
+                    run["result_digest"],
+                    run["result_count"],
+                    run["factor_trade_date"],
+                    run["signal_available_date"],
+                    run["ranking_model"],
+                    run["ranking_policy_version"],
+                    actor,
+                ),
+            ).fetchone()
+            assert frozen is not None
+            connection.commit()
+        return self._daily_candidate_freeze_payload(dict(frozen))
+
+    @staticmethod
+    def _daily_candidate_freeze_payload(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "freeze_id": row["id"],
+            "trade_date": row["trade_date"],
+            "screener_run_id": row["screener_run_id"],
+            "result_digest": row["result_digest"],
+            "candidate_count": row["candidate_count"],
+            "factor_trade_date": row["factor_trade_date"],
+            "signal_available_date": row["signal_available_date"],
+            "ranking_model": row["ranking_model"],
+            "ranking_policy_version": row["ranking_policy_version"],
+            "frozen_by": row["frozen_by"],
+            "frozen_at": row["frozen_at"],
+            "result_boundary": (
+                "当日只冻结研究证据，不创建订单；盘中新候选运行不会替换该批次。"
+                "池外证券仍可人工研究，但须在预交易记录中明确标注。"
+            ),
+        }
+
     def overview(self) -> dict[str, Any]:
+        now = datetime.now(SHANGHAI_TZ)
+        calendar_floor_date = _next_trade_calendar_floor(now)
         with open_database(self.store) as connection:
             apply_migrations(connection)
             account = connection.execute(
@@ -319,10 +601,10 @@ class ManualTradingService:
                      where exchange='SSE' and is_open=true
                        and cal_date >= greatest(
                            %s::date,
-                           (clock_timestamp() at time zone 'Asia/Shanghai')::date
+                           %s::date
                        )) as next_open_trade_date
                 """,
-                (START_TRADE_DATE,),
+                (START_TRADE_DATE, calendar_floor_date),
             ).fetchone() or {}
             positions = connection.execute(
                 """
@@ -376,7 +658,24 @@ class ManualTradingService:
                 """,
                 (ACCOUNT_ID,),
             ).fetchall()
-            action_items = self._research_actions(connection, positions)
+            action_freeze = connection.execute(
+                """
+                select screener_run_id
+                from manual_daily_candidate_freeze
+                where account_id=%s and trade_date=%s
+                limit 1
+                """,
+                (ACCOUNT_ID, evidence.get("next_open_trade_date") or now.date()),
+            ).fetchone()
+            action_items = self._research_actions(
+                connection,
+                positions,
+                (
+                    cast(UUID, action_freeze["screener_run_id"])
+                    if action_freeze is not None
+                    else None
+                ),
+            )
             counts = connection.execute(
                 """
                 select
@@ -436,6 +735,40 @@ class ManualTradingService:
             tradeability_ready = bool(
                 authority_date and tradeability_date == authority_date
             )
+            cash_confirmation = _cash_confirmation_state(
+                connection,
+                account_id=ACCOUNT_ID,
+                trade_date_value=next_open_date or now.date(),
+            )
+            cash_confirmation_ready = bool(
+                cash_confirmation is not None
+                and cash_confirmation["valid_for_pretrade"]
+            )
+            cash_confirmation_date = (
+                cash_confirmation.get("trade_date")
+                if cash_confirmation is not None
+                else None
+            )
+            daily_candidate_freeze = connection.execute(
+                """
+                select * from manual_daily_candidate_freeze
+                where account_id=%s and trade_date=%s
+                limit 1
+                """,
+                (ACCOUNT_ID, next_open_date or now.date()),
+            ).fetchone()
+            daily_candidate_freeze_payload = (
+                self._daily_candidate_freeze_payload(dict(daily_candidate_freeze))
+                if daily_candidate_freeze is not None
+                else {}
+            )
+            daily_candidate_ready = daily_candidate_freeze is not None
+            daily_candidate_evidence = (
+                f"已冻结 {daily_candidate_freeze_payload['candidate_count']} 只候选 · "
+                f"{daily_candidate_freeze_payload['ranking_model']}"
+                if daily_candidate_ready
+                else "盘前须人工冻结一个PIT安全候选批次；盘中新批次不得静默替换"
+            )
             readiness_items: list[dict[str, Any]] = [
                 {
                     "code": "manual-account-control",
@@ -481,6 +814,24 @@ class ManualTradingService:
                     "name": "可交易性门禁",
                     "status": "passed" if tradeability_ready else "blocked",
                     "evidence": f"门禁快照 {tradeability_date or '—'}",
+                    "blocking": True,
+                },
+                {
+                    "code": "broker-cash-confirmation",
+                    "name": "券商可用资金确认",
+                    "status": "passed" if cash_confirmation_ready else "blocked",
+                    "evidence": (
+                        f"{cash_confirmation_date} 账本与券商可用资金一致"
+                        if cash_confirmation_ready
+                        else "首笔交易前须确认当日券商可用资金；资金流水后必须重新确认"
+                    ),
+                    "blocking": True,
+                },
+                {
+                    "code": "daily-candidate-freeze",
+                    "name": "当日候选证据冻结",
+                    "status": "passed" if daily_candidate_ready else "blocked",
+                    "evidence": daily_candidate_evidence,
                     "blocking": True,
                 },
                 {
@@ -608,6 +959,10 @@ class ManualTradingService:
                 "position_events": position_events,
                 "position_event_state": position_event_state,
                 "operational_readiness": operational_readiness,
+                "daily_cash_confirmation": _json_safe(cash_confirmation or {}),
+                "daily_candidate_freeze": _json_safe(
+                    daily_candidate_freeze_payload
+                ),
                 "performance_policy": {
                     "release_stage": "live_observation",
                     "profitability_required_for_manual_release": False,
@@ -621,12 +976,356 @@ class ManualTradingService:
                         "持仓按每个权威交易日持续记录，卖清后形成最终复盘。"
                     ),
                 },
-                "initial_position_budget_cny": _money(INITIAL_CAPITAL * TOTAL_POSITION_LIMIT),
-                "single_position_budget_cny": _money(INITIAL_CAPITAL * SINGLE_POSITION_LIMIT),
+                "current_position_budget_cny": _advisory_budget(
+                    observable_nav, Decimal(account["total_position_limit_rate"])
+                ),
+                "current_single_position_budget_cny": _advisory_budget(
+                    observable_nav, Decimal(account["single_position_limit_rate"])
+                ),
+                # Compatibility fields now follow the same current-NAV policy.
+                "initial_position_budget_cny": _advisory_budget(
+                    observable_nav, Decimal(account["total_position_limit_rate"])
+                ),
+                "single_position_budget_cny": _advisory_budget(
+                    observable_nav, Decimal(account["single_position_limit_rate"])
+                ),
                 **dict(counts),
                 "result_boundary": "仅记录人工在外部券商完成的成交；系统不会创建、路由或提交订单。",
             }
             return cast(dict[str, Any], _json_safe(result))
+
+    def position_risk_manager(self) -> dict[str, Any]:
+        """Build the manual account's explainable position and discipline view."""
+        today = datetime.now(SHANGHAI_TZ).date()
+        period_starts = {
+            "day": today,
+            "week": today - timedelta(days=today.weekday()),
+            "month": today.replace(day=1),
+        }
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            account = connection.execute(
+                "select * from manual_trading_account where id=%s",
+                (ACCOUNT_ID,),
+            ).fetchone()
+            if account is None:
+                raise ManualTradingError("人工实操账户尚未初始化")
+            positions = connection.execute(
+                """
+                with open_position as (
+                    select l.ts_code, sum(l.remaining_share_quantity) shares,
+                           sum(l.cost_basis_cny*l.remaining_share_quantity/
+                               l.original_share_quantity) remaining_cost
+                    from manual_position_lot l
+                    where l.account_id=%s and l.remaining_share_quantity>0
+                    group by l.ts_code
+                )
+                select p.ts_code, security.name, p.shares, p.remaining_cost,
+                       mark.trade_date mark_trade_date, mark.close mark_price,
+                       coalesce(mark.close*p.shares, p.remaining_cost) market_value,
+                       industry.l1_code industry_l1_code,
+                       industry.l1_name industry_l1_name
+                from open_position p
+                join security_master security on security.ts_code=p.ts_code
+                left join lateral (
+                    select trade_date, close from daily_bar
+                    where ts_code=p.ts_code and quality_status='valid'
+                    order by trade_date desc limit 1
+                ) mark on true
+                left join lateral (
+                    select membership.l1_code, membership.l1_name
+                    from security_industry_membership membership
+                    where membership.classification_source='SW2021'
+                      and membership.ts_code=p.ts_code
+                      and membership.valid_from<=coalesce(mark.trade_date, %s)
+                      and (membership.valid_to_exclusive is null
+                           or membership.valid_to_exclusive>coalesce(mark.trade_date, %s))
+                    order by membership.valid_from desc limit 1
+                ) industry on true
+                order by market_value desc, p.ts_code
+                """,
+                (ACCOUNT_ID, today, today),
+            ).fetchall()
+            cash = Decimal(account["cash_balance_cny"])
+            market_value = sum(
+                (Decimal(item["market_value"] or 0) for item in positions),
+                Decimal("0"),
+            )
+            nav = cash + market_value
+            position_rate = market_value / nav if nav > 0 else Decimal("0")
+            factor_row = connection.execute(
+                """
+                select max(trade_date) trade_date from daily_factor_snapshot
+                where trade_date<=%s and quality_status='valid'
+                """,
+                (today,),
+            ).fetchone() or {}
+            regime = (
+                ScreenerService._market_regime(connection, factor_row["trade_date"])
+                if factor_row.get("trade_date") is not None
+                else {"status": "unavailable", "affects_ranking": False}
+            )
+            suggested_min, suggested_max = _suggested_position_range(
+                str(regime.get("regime_code") or "")
+            )
+            single_weights = [
+                Decimal(item["market_value"] or 0) / nav if nav > 0 else Decimal("0")
+                for item in positions
+            ]
+            industry_values: dict[str, Decimal] = {}
+            industry_labels: dict[str, str] = {}
+            for item in positions:
+                code = str(item["industry_l1_code"] or "UNCLASSIFIED")
+                industry_values[code] = industry_values.get(code, Decimal("0")) + Decimal(
+                    item["market_value"] or 0
+                )
+                industry_labels[code] = str(item["industry_l1_name"] or "行业待核验")
+            largest_industry_code = max(
+                industry_values,
+                key=lambda key: industry_values[key],
+                default="UNCLASSIFIED",
+            )
+            concentrations = {
+                "single_security_rate": _rate(max(single_weights, default=Decimal("0"))),
+                "top3_rate": _rate(sum(single_weights[:3], Decimal("0"))),
+                "largest_industry_code": largest_industry_code,
+                "largest_industry_name": industry_labels.get(
+                    largest_industry_code, "暂无持仓"
+                ),
+                "largest_industry_rate": _rate(
+                    industry_values.get(largest_industry_code, Decimal("0")) / nav
+                    if nav > 0
+                    else Decimal("0")
+                ),
+            }
+            periods: list[dict[str, Any]] = []
+            for code, started_on in period_starts.items():
+                row = connection.execute(
+                    """
+                    select
+                        (select count(*) from manual_trade_fill
+                         where account_id=%s and trade_date between %s and %s) fill_count,
+                        (select count(*) from manual_trade_fill
+                         where account_id=%s and trade_date between %s and %s
+                           and gate_exception=true) exception_count,
+                        (select coalesce(sum(commission_cny+stamp_duty_cny+
+                                             other_fee_cny), 0)
+                         from manual_trade_fill
+                         where account_id=%s and trade_date between %s and %s) fee_cny,
+                        (select coalesce(sum(realized_pnl_cny), 0)
+                         from manual_closed_episode
+                         where account_id=%s and closed_trade_date between %s and %s)
+                            realized_pnl_cny,
+                        (select count(*) from manual_broker_fill_reconciliation
+                         where account_id=%s and reconciliation_status in
+                               ('mismatch', 'unmatched')
+                           and reconciled_at::date between %s and %s) reconciliation_issue_count
+                    """,
+                    (
+                        ACCOUNT_ID, started_on, today,
+                        ACCOUNT_ID, started_on, today,
+                        ACCOUNT_ID, started_on, today,
+                        ACCOUNT_ID, started_on, today,
+                        ACCOUNT_ID, started_on, today,
+                    ),
+                ).fetchone() or {}
+                exceptions = int(row.get("exception_count") or 0)
+                reconciliation_issues = int(row.get("reconciliation_issue_count") or 0)
+                discipline_score = max(0, 100 - exceptions * 10 - reconciliation_issues * 15)
+                periods.append(
+                    {
+                        "period": code,
+                        "started_on": started_on,
+                        "ended_on": today,
+                        "fill_count": int(row.get("fill_count") or 0),
+                        "realized_pnl_cny": _money(Decimal(row.get("realized_pnl_cny") or 0)),
+                        "fee_cny": _money(Decimal(row.get("fee_cny") or 0)),
+                        "soft_gate_override_count": exceptions,
+                        "reconciliation_issue_count": reconciliation_issues,
+                        "discipline_score": discipline_score,
+                    }
+                )
+            result = {
+                "as_of": factor_row.get("trade_date"),
+                "observable_nav_cny": _money(nav),
+                "equity_market_value_cny": _money(market_value),
+                "cash_cny": _money(cash),
+                "current_position_rate": _rate(position_rate),
+                "suggested_position_min_rate": suggested_min,
+                "suggested_position_max_rate": min(
+                    suggested_max, Decimal(account["total_position_limit_rate"])
+                ),
+                "total_position_limit_rate": Decimal(account["total_position_limit_rate"]),
+                "single_position_limit_rate": Decimal(account["single_position_limit_rate"]),
+                "industry_position_limit_rate": INDUSTRY_POSITION_LIMIT_RATE,
+                "per_trade_risk_budget_rate": PER_TRADE_RISK_BUDGET_RATE,
+                "per_trade_risk_budget_cny": _money(nav * PER_TRADE_RISK_BUDGET_RATE),
+                "market_regime": regime,
+                "concentrations": concentrations,
+                "positions": [dict(item) for item in positions],
+                "performance_periods": periods,
+                "discipline_policy": {
+                    "score_base": 100,
+                    "soft_gate_override_penalty": 10,
+                    "reconciliation_issue_penalty": 15,
+                    "meaning": "只评价是否遵守既定流程，不以盈利与否奖惩纪律分。",
+                },
+                "automatic_order_allowed": False,
+                "result_boundary": (
+                    "仓位区间、风险预算与纪律分仅作人工决策提示；"
+                    "系统不创建、路由或提交任何订单。"
+                ),
+            }
+            return cast(dict[str, Any], _json_safe(result))
+
+    @staticmethod
+    def _decision_sheet(
+        *,
+        connection: Any,
+        account: Any,
+        ts_code: str,
+        trade_date_value: date,
+        side: str,
+        shares: int,
+        reference_price: Decimal,
+        open_rows: list[Any],
+        market_regime: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create one reproducible pre-buy decision sheet from verified evidence."""
+        bars = connection.execute(
+            """
+            select trade_date, low, close from daily_bar
+            where ts_code=%s and trade_date<=%s and quality_status='valid'
+            order by trade_date desc limit 20
+            """,
+            (ts_code, trade_date_value),
+        ).fetchall()
+        twenty_day_low = min((Decimal(item["low"]) for item in bars), default=None)
+        fallback_line = reference_price * (Decimal("1") - RISK_LINE_FALLBACK_RATE)
+        risk_line = (
+            twenty_day_low
+            if twenty_day_low and twenty_day_low < reference_price
+            else fallback_line
+        )
+        risk_line_source = "20日最低价" if risk_line == twenty_day_low else "参考价下方8%保守线"
+        risk_per_share = max(reference_price - risk_line, Decimal("0.01"))
+        cash = Decimal(account["cash_balance_cny"])
+        marked_values = _marked_position_values(connection, open_rows, trade_date_value)
+        current_values: list[tuple[str, Decimal]] = list(marked_values.items())
+        current_industry_values: dict[str, Decimal] = {}
+        target_industry = connection.execute(
+            """
+            select l1_code, l1_name from security_industry_membership
+            where classification_source='SW2021' and ts_code=%s
+              and valid_from<=%s
+              and (valid_to_exclusive is null or valid_to_exclusive>%s)
+            order by valid_from desc limit 1
+            """,
+            (ts_code, trade_date_value, trade_date_value),
+        ).fetchone()
+        target_industry_code = (
+            str(target_industry["l1_code"]) if target_industry else "UNCLASSIFIED"
+        )
+        target_industry_name = str(target_industry["l1_name"]) if target_industry else "行业待核验"
+        for item in open_rows:
+            value = marked_values.get(str(item["ts_code"]), Decimal("0"))
+            industry = connection.execute(
+                """
+                select l1_code from security_industry_membership
+                where classification_source='SW2021' and ts_code=%s
+                  and valid_from<=%s
+                  and (valid_to_exclusive is null or valid_to_exclusive>%s)
+                order by valid_from desc limit 1
+                """,
+                (item["ts_code"], trade_date_value, trade_date_value),
+            ).fetchone()
+            industry_code = str(industry["l1_code"]) if industry else "UNCLASSIFIED"
+            current_industry_values[industry_code] = (
+                current_industry_values.get(industry_code, Decimal("0")) + value
+            )
+        market_value = sum((value for _, value in current_values), Decimal("0"))
+        nav = cash + market_value
+        total_limit = nav * Decimal(account["total_position_limit_rate"])
+        single_limit = nav * Decimal(account["single_position_limit_rate"])
+        risk_budget = nav * PER_TRADE_RISK_BUDGET_RATE
+        current_security_value = sum(
+            (value for code, value in current_values if code == ts_code), Decimal("0")
+        )
+        current_industry_value = current_industry_values.get(
+            target_industry_code, Decimal("0")
+        )
+        allowances = {
+            "risk_budget": risk_budget / risk_per_share,
+            "available_cash": cash / reference_price,
+            "single_security": max(
+                single_limit - current_security_value, Decimal("0")
+            ) / reference_price,
+            "total_position": max(total_limit - market_value, Decimal("0")) / reference_price,
+            "industry_concentration": max(
+                nav * INDUSTRY_POSITION_LIMIT_RATE - current_industry_value,
+                Decimal("0"),
+            ) / reference_price,
+        }
+        suggested_shares = _board_lot_floor(min(allowances.values())) if side == "BUY" else 0
+        proposed_gross = reference_price * Decimal(shares)
+        proposed_position_value = (
+            market_value + proposed_gross
+            if side == "BUY"
+            else max(market_value - proposed_gross, Decimal("0"))
+        )
+        proposed_security_value = (
+            current_security_value + proposed_gross
+            if side == "BUY"
+            else max(current_security_value - proposed_gross, Decimal("0"))
+        )
+        proposed_industry_value = (
+            current_industry_value + proposed_gross
+            if side == "BUY"
+            else max(current_industry_value - proposed_gross, Decimal("0"))
+        )
+        suggested_min, suggested_max = _suggested_position_range(
+            str(market_regime.get("regime_code") or "")
+        )
+        return {
+            "status": "ready" if bars else "limited_evidence",
+            "side": side,
+            "risk_budget_rate": PER_TRADE_RISK_BUDGET_RATE,
+            "risk_budget_cny": _money(risk_budget),
+            "risk_reference_price": risk_line.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+            "risk_reference_source": risk_line_source,
+            "risk_per_share_cny": risk_per_share.quantize(
+                Decimal("0.0001"), rounding=ROUND_HALF_UP
+            ),
+            "suggested_share_quantity": suggested_shares if side == "BUY" else None,
+            "requested_share_quantity": shares,
+            "requested_exceeds_suggestion": side == "BUY" and shares > suggested_shares,
+            "current_position_rate": _rate(market_value / nav if nav > 0 else Decimal("0")),
+            "post_trade_position_rate": _rate(
+                proposed_position_value / nav if nav > 0 else Decimal("0")
+            ),
+            "post_trade_security_rate": _rate(
+                proposed_security_value / nav if nav > 0 else Decimal("0")
+            ),
+            "industry_l1_code": target_industry_code,
+            "industry_l1_name": target_industry_name,
+            "post_trade_industry_rate": _rate(
+                proposed_industry_value / nav if nav > 0 else Decimal("0")
+            ),
+            "suggested_position_min_rate": suggested_min,
+            "suggested_position_max_rate": min(
+                suggested_max, Decimal(account["total_position_limit_rate"])
+            ),
+            "constraint_share_allowances": {
+                key: _board_lot_floor(value) for key, value in allowances.items()
+            },
+            "evidence_trade_date": bars[0]["trade_date"] if bars else None,
+            "automatic_order_allowed": False,
+            "conclusion": (
+                "建议数量按最严格约束取整手下限；可人工调整，但软预警覆盖必须说明理由。"
+                if side == "BUY"
+                else "卖出数量仍以真实持仓、T+1与券商成交回报为准。"
+            ),
+        }
 
     @staticmethod
     def _position_events(
@@ -785,16 +1484,17 @@ class ManualTradingService:
     def _research_actions(
         connection: Any,
         positions: list[dict[str, Any]],
+        frozen_screener_run_id: UUID | None,
     ) -> list[dict[str, Any]]:
         held_codes = [str(item["ts_code"]) for item in positions]
-        candidates = connection.execute(
-            """
-            with latest_screener as (
+        candidates: list[dict[str, Any]] = []
+        if frozen_screener_run_id is not None:
+            candidates = connection.execute(
+                """
+            with frozen_screener as (
                 select id, factor_trade_date, signal_available_date
                 from screener_evaluation_run
-                where status='succeeded'
-                order by factor_trade_date desc, completed_at desc
-                limit 1
+                where id=%s and status='succeeded'
             ), ranked_score as (
                 select score.ts_code, score.trade_date,
                        score.signal_available_date, score.model_score,
@@ -802,7 +1502,7 @@ class ManualTradingService:
                            order by score.model_score
                        ) * 100.0 as rating_score
                 from daily_linear_factor_score score
-                join latest_screener latest
+                join frozen_screener latest
                   on latest.factor_trade_date=score.trade_date
                 join linear_factor_model_run model
                   on model.id=score.calculation_run_id
@@ -825,7 +1525,7 @@ class ManualTradingService:
             select result.rank as screener_rank, result.ts_code, security.name,
                    score.trade_date as factor_date,
                    score.signal_available_date, score.rating_score
-            from latest_screener latest
+            from frozen_screener latest
             join screener_evaluation_result result on result.run_id=latest.id
             join security_master security on security.ts_code=result.ts_code
             join ranked_score score on score.ts_code=result.ts_code
@@ -833,9 +1533,9 @@ class ManualTradingService:
               and not (result.ts_code = any(%s::text[]))
             order by result.rank
             limit 5
-            """,
-            (held_codes,),
-        ).fetchall()
+                """,
+                (frozen_screener_run_id, held_codes),
+            ).fetchall()
         held_ratings = []
         if held_codes:
             held_ratings = connection.execute(
@@ -941,11 +1641,11 @@ class ManualTradingService:
         hard_blocks: list[str] = []
         warnings: list[str] = []
         decision_time = now.time().replace(tzinfo=None)
-        if not (
-            time(9, 40) <= decision_time <= time(10, 30)
-            or time(13, 30) <= decision_time <= time(14, 30)
-        ):
-            warnings.append("当前不在建议观察窗口09:40-10:30或13:30-14:30")
+        if not _is_a_share_order_entry_time(decision_time):
+            hard_blocks.append(
+                "当前不在沪深A股竞价申报时段"
+                "（09:15-09:25、09:30-11:30、13:00-15:00）"
+            )
         with open_database(self.store) as connection:
             apply_migrations(connection)
             account = connection.execute(
@@ -954,6 +1654,43 @@ class ManualTradingService:
             ).fetchone()
             if account is None:
                 raise ManualTradingError("人工实操账户尚未初始化")
+            cash_confirmation = _cash_confirmation_state(
+                connection,
+                account_id=ACCOUNT_ID,
+                trade_date_value=trade_date_value,
+            )
+            if not cash_confirmation or not cash_confirmation["valid_for_pretrade"]:
+                hard_blocks.append("当日券商可用资金尚未与系统账本完成一致性确认")
+            candidate_freeze = connection.execute(
+                """
+                select * from manual_daily_candidate_freeze
+                where account_id=%s and trade_date=%s
+                """,
+                (ACCOUNT_ID, trade_date_value),
+            ).fetchone()
+            screener_signal_snapshot: dict[str, Any] = {}
+            if candidate_freeze is None:
+                hard_blocks.append("今日候选池尚未冻结")
+            else:
+                result = connection.execute(
+                    """
+                    select rank, composite_score, primary_model_score,
+                           auxiliary_factor_score, evidence
+                    from screener_evaluation_result
+                    where run_id=%s and ts_code=%s
+                    """,
+                    (candidate_freeze["screener_run_id"], ts_code),
+                ).fetchone()
+                screener_signal_snapshot = {
+                    "freeze_id": candidate_freeze["id"],
+                    "screener_run_id": candidate_freeze["screener_run_id"],
+                    "ranking_model": candidate_freeze["ranking_model"],
+                    "factor_trade_date": candidate_freeze["factor_trade_date"],
+                    "signal_available_date": candidate_freeze["signal_available_date"],
+                    "candidate": _json_safe(dict(result)) if result else False,
+                }
+                if result is None:
+                    warnings.append("该证券不在今日冻结候选池内，属于池外人工决策")
             if trade_date_value != now.date():
                 hard_blocks.append("预交易门禁只能核验当前交易日")
             if trade_date_value < account["start_trade_date"]:
@@ -980,7 +1717,7 @@ class ManualTradingService:
             )
             if research_signal_snapshot:
                 warnings.append(
-                    "该证券来自行业龙头Top6观察池；研究血缘已冻结，仍需人工决定是否成交"
+                    "该证券来自已人工启用的行业龙头观察池；研究血缘已冻结，仍需人工决定是否成交"
                 )
             tradeability = connection.execute(
                 """
@@ -1042,23 +1779,39 @@ class ManualTradingService:
                 (ACCOUNT_ID,),
             ).fetchall()
             open_by_code = {str(item["ts_code"]): item for item in open_rows}
+            marked_values = _marked_position_values(
+                connection, open_rows, trade_date_value
+            )
+            market_value = sum(marked_values.values(), Decimal("0"))
+            observable_nav = Decimal(account["cash_balance_cny"]) + market_value
+            single_budget = _advisory_budget(
+                observable_nav, Decimal(account["single_position_limit_rate"])
+            )
+            total_budget = _advisory_budget(
+                observable_nav, Decimal(account["total_position_limit_rate"])
+            )
             if side == "BUY":
                 if shares % BOARD_LOT != 0:
                     hard_blocks.append("买入数量必须为100股整数倍")
-                current_security_cost = Decimal(
-                    open_by_code.get(ts_code, {}).get("remaining_cost") or 0
-                )
-                total_cost = sum(
-                    (Decimal(item["remaining_cost"] or 0) for item in open_rows),
-                    Decimal("0"),
-                )
-                if current_security_cost + gross > INITIAL_CAPITAL * SINGLE_POSITION_LIMIT:
-                    warnings.append("预计单券金额超过1万元建议阈值")
-                if total_cost + gross > INITIAL_CAPITAL * TOTAL_POSITION_LIMIT:
-                    warnings.append("预计总持仓成本超过4万元建议阈值")
+                current_security_value = marked_values.get(ts_code, Decimal("0"))
+                if current_security_value + gross > single_budget:
+                    warnings.append(
+                        f"预计单券市值超过当前净值5%建议阈值（{single_budget}元）"
+                    )
+                if market_value + gross > total_budget:
+                    warnings.append(
+                        f"预计总持仓市值超过当前净值20%建议阈值（{total_budget}元）"
+                    )
                 if ts_code not in open_by_code and len(open_rows) >= MAXIMUM_HOLDING_COUNT:
                     warnings.append("持仓证券数量将超过3只建议阈值")
-                if gross > Decimal(account["cash_balance_cny"]):
+                estimated_fee = Decimal(
+                    _manual_fee_quote(
+                        side=side,
+                        shares=shares,
+                        execution_price=reference_price,
+                    )["total_fee_cny"]
+                )
+                if gross + estimated_fee > Decimal(account["cash_balance_cny"]):
                     hard_blocks.append("可用现金不足，请先充值或降低买入金额")
                 if tradeability is not None and not bool(tradeability["can_buy_at_open"]):
                     warnings.append("最近可交易性快照显示开盘买入受限")
@@ -1088,11 +1841,11 @@ class ManualTradingService:
 
             quote_status = str(quote_snapshot.get("status") or "unavailable")
             if quote_status != "ready":
-                warnings.append("通达信优先的盘中快照不新鲜或不可用")
+                hard_blocks.append("通达信优先的盘中行情不新鲜或不可用")
             if str(quote_snapshot.get("trade_date") or "") != str(trade_date_value):
-                warnings.append("盘中行情日期与交易日不一致")
+                hard_blocks.append("盘中行情日期与当前交易日不一致")
             if quote_snapshot.get("up_limit") is None or quote_snapshot.get("down_limit") is None:
-                warnings.append("盘中涨跌停价格边界不完整")
+                hard_blocks.append("盘中涨跌停价格边界不完整")
             else:
                 up_limit = Decimal(str(quote_snapshot["up_limit"]))
                 down_limit = Decimal(str(quote_snapshot["down_limit"]))
@@ -1105,8 +1858,15 @@ class ManualTradingService:
             check_id = uuid4()
             account_rules = {
                 "initial_capital_cny": str(INITIAL_CAPITAL),
-                "advisory_single_position_cny": str(INITIAL_CAPITAL * SINGLE_POSITION_LIMIT),
-                "advisory_total_position_cny": str(INITIAL_CAPITAL * TOTAL_POSITION_LIMIT),
+                "observable_nav_cny": str(_money(observable_nav)),
+                "advisory_single_position_cny": str(single_budget),
+                "advisory_total_position_cny": str(total_budget),
+                "advisory_single_position_rate": str(
+                    account["single_position_limit_rate"]
+                ),
+                "advisory_total_position_rate": str(
+                    account["total_position_limit_rate"]
+                ),
                 "advisory_holding_count": MAXIMUM_HOLDING_COUNT,
                 "risk_controls_mode": "advisory",
                 "board_lot_size": BOARD_LOT,
@@ -1131,7 +1891,24 @@ class ManualTradingService:
                 if regime_date is not None
                 else {"status": "unavailable", "affects_ranking": False}
             )
+            decision_sheet = self._decision_sheet(
+                connection=connection,
+                account=account,
+                ts_code=ts_code,
+                trade_date_value=trade_date_value,
+                side=side,
+                shares=shares,
+                reference_price=reference_price,
+                open_rows=open_rows,
+                market_regime=market_regime,
+            )
+            if side == "BUY" and decision_sheet["requested_exceeds_suggestion"]:
+                warnings.append(
+                    "申请数量超过单笔风险预算与仓位约束共同计算的建议数量"
+                )
+                reasons = [*hard_blocks, *warnings]
             account_rules["market_regime_snapshot"] = market_regime
+            account_rules["position_decision_sheet"] = decision_sheet
             connection.execute(
                 """
                 insert into manual_pretrade_check(
@@ -1141,11 +1918,12 @@ class ManualTradingService:
                     account_rule_snapshot, tradeability_snapshot, quote_snapshot,
                     quant_rating_snapshot, research_template_code,
                     research_observation_run_id, research_signal_snapshot,
+                    daily_candidate_freeze_id, screener_signal_snapshot,
                     expires_at, created_by
                 ) values (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s
+                    %s, %s, %s, %s, %s
                 )
                 """,
                 (
@@ -1168,6 +1946,8 @@ class ManualTradingService:
                     research_template_code,
                     research_observation_run_id,
                     Jsonb(_json_safe(research_signal_snapshot)),
+                    candidate_freeze["id"] if candidate_freeze else None,
+                    Jsonb(_json_safe(screener_signal_snapshot)),
                     now + timedelta(seconds=PRECHECK_TTL_SECONDS),
                     actor,
                 ),
@@ -1194,6 +1974,7 @@ class ManualTradingService:
                     rating_snapshot["signal_available_date"] if rating_snapshot else None
                 ),
                 "market_regime": market_regime,
+                "decision_sheet": decision_sheet,
                 "research_template_code": research_template_code,
                 "research_observation_run_id": research_observation_run_id,
                 "research_signal_snapshot": research_signal_snapshot,
@@ -1227,6 +2008,7 @@ class ManualTradingService:
             join industry_leader_observation_result result
               on result.run_id=run.id
             where run.id=%s and run.status='succeeded'
+              and run.lifecycle_status='active'
               and run.readiness_status='research_only'
               and run.signal_available_date<=%s
               and result.ts_code=%s
@@ -1235,10 +2017,13 @@ class ManualTradingService:
             (research_observation_run_id, trade_date_value, ts_code),
         ).fetchone()
         if row is None:
-            raise ManualTradingError("证券不属于该时点可用的行业龙头Top6观察池")
+            raise ManualTradingError("证券不属于该时点已人工启用的行业龙头观察池")
         selected_per_industry = int((row.get("summary") or {}).get("selected_per_industry") or 0)
-        if selected_per_industry != 6 or int(row["industry_rank"]) > 6:
-            raise ManualTradingError("观察批次不是已确认的行业Top6口径")
+        if (
+            selected_per_industry not in {6, 10}
+            or int(row["industry_rank"]) > selected_per_industry
+        ):
+            raise ManualTradingError("观察批次不是已确认的行业Top6/Top10口径")
         return {
             "template_code": "industry_leader",
             "observation_run_id": str(row["id"]),
@@ -1328,21 +2113,24 @@ class ManualTradingService:
         execution_price: Decimal,
         fee_quote_fingerprint: str,
         fee_quote_confirmed: bool,
-        broker_reference: str | None,
+        broker_reference: str,
         gate_exception_reason: str | None,
     ) -> dict[str, Any]:
         if executed_at.tzinfo is None:
             executed_at = executed_at.replace(tzinfo=SHANGHAI_TZ)
         local_executed = executed_at.astimezone(SHANGHAI_TZ)
         local_time = local_executed.time().replace(tzinfo=None)
-        if not (
-            time(9, 25) <= local_time <= time(11, 30) or time(13, 0) <= local_time <= time(15, 0)
-        ):
-            raise ManualTradingError("成交时间不在沪深市场可成交时段内")
+        if not _is_a_share_execution_time(local_time):
+            raise ManualTradingError(
+                "成交时间不在沪深A股真实撮合时段内；集合竞价成交应记录09:25或15:00"
+            )
         if execution_price <= 0:
             raise ManualTradingError("成交价格必须大于0")
         if not fee_quote_confirmed:
             raise ManualTradingError("请先确认系统自动计算的交易费用")
+        broker_reference = broker_reference.strip()
+        if not broker_reference:
+            raise ManualTradingError("券商成交编号不能为空")
         with open_database(self.store) as connection:
             apply_migrations(connection)
             check = connection.execute(
@@ -1355,9 +2143,11 @@ class ManualTradingService:
                 raise ManualTradingError("交易所或账户账务硬约束未通过，禁止录入成交")
             expired = datetime.now(SHANGHAI_TZ) > check["expires_at"]
             warnings = list(check.get("warnings") or [])
-            gate_exception = bool(expired or warnings)
+            if expired:
+                raise ManualTradingError("预交易门禁已过期，请重新获取实时行情并执行门禁")
+            gate_exception = bool(warnings)
             if gate_exception and not (gate_exception_reason or "").strip():
-                raise ManualTradingError("门禁存在预警或已过期，请填写人工确认原因")
+                raise ManualTradingError("门禁存在研究预警，请填写人工确认原因")
             if local_executed.date() != check["trade_date"]:
                 raise ManualTradingError("成交时间与门禁交易日不一致")
             quote_snapshot = check["quote_snapshot"]
@@ -1378,6 +2168,13 @@ class ManualTradingService:
                 (ACCOUNT_ID,),
             ).fetchone()
             assert account is not None
+            cash_confirmation = _cash_confirmation_state(
+                connection,
+                account_id=ACCOUNT_ID,
+                trade_date_value=check["trade_date"],
+            )
+            if not cash_confirmation or not cash_confirmation["valid_for_pretrade"]:
+                raise ManualTradingError("成交登记前券商可用资金确认已失效，请重新确认")
             shares = int(check["requested_share_quantity"])
             side = str(check["side"])
             fee_quote = _manual_fee_quote(
@@ -1407,11 +2204,12 @@ class ManualTradingService:
                     fee_calculation_source, fee_policy_snapshot,
                     fee_quote_fingerprint, fee_confirmed_by, fee_confirmed_at,
                     research_template_code, research_observation_run_id,
-                    research_signal_snapshot, created_by
+                    research_signal_snapshot, daily_candidate_freeze_id,
+                    screener_signal_snapshot, created_by
                 ) values (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, clock_timestamp(), %s, %s, %s, %s
+                    %s, clock_timestamp(), %s, %s, %s, %s, %s, %s
                 )
                 """,
                 (
@@ -1429,7 +2227,7 @@ class ManualTradingService:
                     stamp_duty_cny,
                     other_fee_cny,
                     cash_delta,
-                    broker_reference or None,
+                    broker_reference,
                     gate_exception,
                     (gate_exception_reason or "").strip() or None,
                     "system_standard_estimate_confirmed",
@@ -1439,6 +2237,8 @@ class ManualTradingService:
                     check.get("research_template_code"),
                     check.get("research_observation_run_id"),
                     Jsonb(_json_safe(check.get("research_signal_snapshot") or {})),
+                    check.get("daily_candidate_freeze_id"),
+                    Jsonb(_json_safe(check.get("screener_signal_snapshot") or {})),
                     actor,
                 ),
             )
@@ -1818,13 +2618,16 @@ class ManualTradingService:
         flow_type: str,
         occurred_at: datetime,
         amount_cny: Decimal,
-        external_reference: str | None,
+        external_reference: str,
         note: str | None,
     ) -> dict[str, Any]:
         if flow_type not in {"DEPOSIT", "WITHDRAWAL"}:
             raise ManualTradingError("资金流水类型无效")
         if amount_cny <= 0:
             raise ManualTradingError("充值或取现金额必须大于0")
+        external_reference = external_reference.strip()
+        if not external_reference:
+            raise ManualTradingError("资金流水外部编号不能为空")
         if occurred_at.tzinfo is None:
             occurred_at = occurred_at.replace(tzinfo=SHANGHAI_TZ)
         occurred_at = occurred_at.astimezone(SHANGHAI_TZ)
@@ -1863,7 +2666,7 @@ class ManualTradingService:
                     amount,
                     before,
                     after,
-                    (external_reference or "").strip() or None,
+                    external_reference,
                     (note or "").strip() or None,
                     actor,
                 ),

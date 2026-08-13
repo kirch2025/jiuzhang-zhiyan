@@ -9,6 +9,7 @@ import {
   type SecuritySelection,
 } from "./SecurityResearchDrawer";
 import { ManualTradeWorkbench } from "./QuantCommandCenter";
+import { useTargetQuotes } from "./useTargetQuotes";
 
 const API_BASE = "/api/v1";
 
@@ -54,7 +55,7 @@ type TemplateState = {
   core_evidence: string[];
   gate_summary: string;
   availability: "available" | "research_only" | "blocked";
-  operational_stage: "manual_ready" | "live_observation" | "evidence_accumulated";
+  operational_stage: "manual_ready" | "refresh_required" | "live_observation" | "evidence_accumulated";
   release_sequence: number;
   release_plan: "released" | "next" | "queued" | "final";
   factors: FactorWeight[];
@@ -92,6 +93,13 @@ type IndustryLeader = {
   average_amount_20: string;
   report_period: string;
   report_known_at: string;
+  dragon_tiger_status?: "listed" | "not_listed" | "uncovered";
+  dragon_tiger_days_20?: number | null;
+  dragon_tiger_latest_date?: string | null;
+  broker_recommendation_status?: "recommended" | "not_recommended" | "uncovered";
+  broker_recommendation_month?: string | null;
+  broker_recommendation_count?: number | null;
+  broker_recommendation_brokers?: string[];
 };
 
 type IndustryLeaderObservation = {
@@ -112,7 +120,24 @@ type IndustryLeaderObservation = {
   evidence_fingerprint: string | null;
   automatic_execution_allowed: false;
   ranking_affected: false;
+  lifecycle_status: "draft" | "active" | "superseded";
+  effective_week_start: string | null;
+  activated_by: string | null;
+  activated_at: string | null;
+  activation_reason: string | null;
   leaders: IndustryLeader[];
+  weekly_comparison: {
+    entered_count?: number;
+    retained_count?: number;
+    exited_count?: number;
+    previous_ranks?: Record<string, number>;
+    exited?: Array<{
+      ts_code: string;
+      name: string;
+      industry_l1_name: string;
+      industry_rank: number;
+    }>;
+  };
   manual_performance: {
     status?: "no_manual_evidence" | "open_observation" | "realized_observation";
     precheck_count?: number;
@@ -397,6 +422,34 @@ function brokerRecommendationTitle(item: Evaluation["items"][number]): string {
   return `${month}共${item.broker_recommendation_count}家券商收录：${(item.broker_recommendation_brokers ?? []).join(" / ")}`;
 }
 
+function industryLeaderDragonTigerText(item: IndustryLeader): string {
+  if (!item.dragon_tiger_status || item.dragon_tiger_status === "uncovered") return "未覆盖";
+  return `${item.dragon_tiger_days_20 ?? 0}次`;
+}
+
+function industryLeaderDragonTigerTitle(item: IndustryLeader): string {
+  if (!item.dragon_tiger_status || item.dragon_tiger_status === "uncovered") {
+    return "研究截止日之前最近20个交易日的龙虎榜证据尚未完整覆盖";
+  }
+  if (item.dragon_tiger_status === "not_listed") return "最近20个交易日未发现该证券上榜记录";
+  return `最近20个交易日上榜${item.dragon_tiger_days_20 ?? 0}次；最新上榜${item.dragon_tiger_latest_date ?? "—"}`;
+}
+
+function industryLeaderBrokerText(item: IndustryLeader): string {
+  if (!item.broker_recommendation_status || item.broker_recommendation_status === "uncovered") return "未覆盖";
+  if (item.broker_recommendation_status === "not_recommended") return "未上榜";
+  return `${item.broker_recommendation_count ?? 0}家`;
+}
+
+function industryLeaderBrokerTitle(item: IndustryLeader): string {
+  const month = item.broker_recommendation_month?.slice(0, 7) ?? "当月";
+  if (!item.broker_recommendation_status || item.broker_recommendation_status === "uncovered") {
+    return `${month}券商月度名单在信号可用日前尚未形成可验证覆盖`;
+  }
+  if (item.broker_recommendation_status === "not_recommended") return `${month}已覆盖名单中未发现该证券`;
+  return `${month}共${item.broker_recommendation_count ?? 0}家券商收录：${(item.broker_recommendation_brokers ?? []).join(" / ")}`;
+}
+
 function compactShareholderCount(value: number | null | undefined): string {
   if (!value) return "—";
   if (value >= 10_000) {
@@ -476,6 +529,8 @@ export function ScreenerWorkspace() {
     "all" | TemplateState["availability"]
   >("all");
   const [industryLeader, setIndustryLeader] = useState<IndustryLeaderObservation>();
+  const [industryLeaderDraft, setIndustryLeaderDraft] = useState<IndustryLeaderObservation>();
+  const [industryLeaderView, setIndustryLeaderView] = useState<"active" | "draft">("active");
   const [industryLeaderBusy, setIndustryLeaderBusy] = useState(false);
   const [industryLeaderMessage, setIndustryLeaderMessage] = useState("");
   const [industryFilter, setIndustryFilter] = useState("all");
@@ -498,6 +553,24 @@ export function ScreenerWorkspace() {
       })
       .catch((error: unknown) => {
         if (!cancelled) setMessage(errorMessage(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    authFetch(`${API_BASE}/screener/industry-leader-observation/draft`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("行业龙头周度草稿读取失败");
+        return response.json() as Promise<IndustryLeaderObservation | null>;
+      })
+      .then((next) => {
+        if (!cancelled && next) setIndustryLeaderDraft(next);
+      })
+      .catch(() => {
+        if (!cancelled) setIndustryLeaderDraft(undefined);
       });
     return () => {
       cancelled = true;
@@ -547,6 +620,12 @@ export function ScreenerWorkspace() {
       ),
     [configuration],
   );
+  const evaluationQuoteCodes = useMemo(
+    () => evaluation?.items.map((item) => item.ts_code) ?? [],
+    [evaluation],
+  );
+  const { batch: evaluationQuoteBatch, byCode: evaluationQuotes } =
+    useTargetQuotes(evaluationQuoteCodes);
   const weightTotal = factors.reduce((total, factor) => total + factor.weight, 0);
   const templates = configuration?.templates ?? [];
   const activeTemplate = activeTemplateCode
@@ -568,12 +647,23 @@ export function ScreenerWorkspace() {
     research_only: templates.filter((template) => template.availability === "research_only").length,
     blocked: templates.filter((template) => template.availability === "blocked").length,
   };
+  const displayedIndustryLeader =
+    industryLeaderView === "draft" && industryLeaderDraft
+      ? industryLeaderDraft
+      : industryLeader;
   const industryNames = useMemo(
-    () => Array.from(new Set((industryLeader?.leaders ?? []).map((item) => item.industry_l1_name))).sort(),
-    [industryLeader],
+    () => Array.from(new Set((displayedIndustryLeader?.leaders ?? []).map((item) => item.industry_l1_name))).sort(),
+    [displayedIndustryLeader],
   );
-  const visibleIndustryLeaders = (industryLeader?.leaders ?? []).filter(
-    (item) => industryFilter === "all" || item.industry_l1_name === industryFilter,
+  const resolvedIndustry = industryNames.includes(industryFilter)
+    ? industryFilter
+    : (industryNames[0] ?? "");
+  const industryPageIndex = Math.max(0, industryNames.indexOf(resolvedIndustry));
+  const visibleIndustryLeaders = (displayedIndustryLeader?.leaders ?? []).filter(
+    (item) => item.industry_l1_name === resolvedIndustry,
+  );
+  const displayedPerIndustry = Number(
+    displayedIndustryLeader?.summary.selected_per_industry ?? 10,
   );
 
   function applyTemplate(template: TemplateState) {
@@ -584,7 +674,11 @@ export function ScreenerWorkspace() {
     if (template.template_code === "industry_leader") {
       setActiveTemplateCode(template.template_code);
       setEvaluation(undefined);
-      setMessage("行业龙头Top6独立观察池已装载；普通候选排名保持不变");
+      setMessage(
+        industryLeader
+          ? "行业龙头周度观察池已装载；普通候选排名保持不变"
+          : "行业龙头策略已放行；请生成本周Top10草稿并人工确认",
+      );
       window.requestAnimationFrame(() => {
         document.getElementById("industry-leader-workbench")?.scrollIntoView({
           behavior: "smooth",
@@ -685,7 +779,7 @@ export function ScreenerWorkspace() {
   async function refreshIndustryLeader() {
     if (industryLeaderBusy) return;
     setIndustryLeaderBusy(true);
-    setIndustryLeaderMessage("正在按统一研究截止重建行业Top6观察池");
+    setIndustryLeaderMessage("正在按统一研究截止生成本周行业Top10草稿");
     try {
       const response = await authFetch(`${API_BASE}/screener/industry-leader-observation`, {
         method: "POST",
@@ -697,11 +791,60 @@ export function ScreenerWorkspace() {
         throw new Error("detail" in body ? body.detail : "行业龙头观察池刷新失败");
       }
       const next = body as IndustryLeaderObservation;
-      setIndustryLeader(next);
+      if (next.lifecycle_status === "active") {
+        setIndustryLeader(next);
+        setIndustryLeaderDraft(undefined);
+        setIndustryLeaderView("active");
+      } else {
+        setIndustryLeaderDraft(next);
+        setIndustryLeaderView("draft");
+      }
+      const configurationResponse = await authFetch(`${API_BASE}/screener/configuration`);
+      if (configurationResponse.ok) {
+        setConfiguration((await configurationResponse.json()) as Configuration);
+      }
       setIndustryLeaderMessage(
-        `${next.industry_count}个行业 · 每行业Top${next.summary.selected_per_industry ?? 6} · ${next.leaders.length}只观察证券`,
+        next.lifecycle_status === "active"
+          ? "本周Top10已生效，无需重复生成或更换"
+          : `${next.industry_count}个行业 · 每行业Top${next.summary.selected_per_industry ?? 10} · 草稿待人工确认`,
       );
-      setMessage("行业龙头观察池已刷新；未改变普通候选排名");
+      setMessage(
+        next.lifecycle_status === "active"
+          ? "本周行业Top10名单已生效；周内成员保持冻结"
+          : "本周行业Top10草稿已生成；尚未替换当前生效批次",
+      );
+    } catch (error: unknown) {
+      setIndustryLeaderMessage(errorMessage(error));
+    } finally {
+      setIndustryLeaderBusy(false);
+    }
+  }
+
+  async function activateIndustryLeaderDraft() {
+    if (!industryLeaderDraft || industryLeaderBusy) return;
+    setIndustryLeaderBusy(true);
+    setIndustryLeaderMessage("正在人工确认并启用本周Top10观察池");
+    try {
+      const response = await authFetch(
+        `${API_BASE}/screener/industry-leader-observation/${industryLeaderDraft.id}/activate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: "人工复核周度Top10草稿后确认启用" }),
+        },
+      );
+      const body = (await response.json().catch(() => ({}))) as
+        | IndustryLeaderObservation
+        | { detail?: string };
+      if (!response.ok) {
+        throw new Error("detail" in body ? body.detail : "周度Top10草稿启用失败");
+      }
+      const next = body as IndustryLeaderObservation;
+      setIndustryLeader(next);
+      setIndustryLeaderDraft(undefined);
+      setIndustryLeaderView("active");
+      setIndustryLeaderMessage(`本周Top10已由人工启用 · ${next.leaders.length}只观察证券`);
+      setMessage("行业龙头周度名单已人工更换；自动交易仍永久关闭");
     } catch (error: unknown) {
       setIndustryLeaderMessage(errorMessage(error));
     } finally {
@@ -721,7 +864,7 @@ export function ScreenerWorkspace() {
       const next = body as IndustryLeaderObservation;
       setIndustryLeader(next);
       setIndustryLeaderMessage(
-        `${next.industry_count}个行业 · 每行业Top${next.summary.selected_per_industry ?? 6} · ${next.leaders.length}只观察证券`,
+        `${next.industry_count}个行业 · 每行业Top${next.summary.selected_per_industry ?? 10} · ${next.leaders.length}只观察证券`,
       );
     } catch (error: unknown) {
       setIndustryLeaderMessage(errorMessage(error));
@@ -968,13 +1111,13 @@ export function ScreenerWorkspace() {
           action={
             <button className="screener-header-button" onClick={evaluate} disabled={evaluationDisabled}>
               {industryLeaderBusy
-                ? "重建Top6中"
+                ? "生成Top10中"
                 : loading
                   ? "计算中"
                   : activeTemplateBlocked
                     ? "研究未放行"
                   : activeTemplateCode === "industry_leader"
-                    ? "刷新行业Top6"
+                    ? "生成Top10草稿"
                     : "执行可信筛选"}
             </button>
           }
@@ -1086,7 +1229,7 @@ export function ScreenerWorkspace() {
                 title={template.boundary}
               >
                 <div className="screener-template-card-head">
-                  <span>{template.release_plan === "next" ? `第 ${template.release_sequence} 放行 · 下一项` : template.release_plan === "final" ? "最终放行序列" : template.availability === "available" ? "可人工实操" : template.availability === "research_only" ? "实战观察中" : "研究未放行"}</span>
+                  <span>{template.operational_stage === "refresh_required" ? "策略已放行 · 证据待刷新" : template.release_plan === "next" ? `第 ${template.release_sequence} 放行 · 下一项` : template.release_plan === "final" ? "最终放行序列" : template.availability === "available" ? "可人工实操" : template.availability === "research_only" ? "实战观察中" : "研究未放行"}</span>
                   <em>{template.holding_period}</em>
                 </div>
                 <strong>{template.name}</strong>
@@ -1102,62 +1245,73 @@ export function ScreenerWorkspace() {
         </section>
 
         {activeTemplateCode === "industry_leader" ? (
-          industryLeader ? (
+          displayedIndustryLeader ? (
             <section className="screener-industry-leader-workbench" id="industry-leader-workbench">
             <header>
               <div>
                 <span>02A · INDUSTRY LEADER OBSERVATION</span>
-                <h2>行业龙头Top6观察池</h2>
-                <p>在SW2021历史有效行业成员内比较规模、公告日PIT ROE与20日平均成交额；独立于普通候选排名。</p>
+                <h2>行业龙头Top10周度观察池</h2>
+                <p>每个SW2021一级行业固定10只、一个行业一页；新周度名单只有人工确认后才替换当前批次。</p>
               </div>
               <div className="screener-industry-leader-actions">
-                <select aria-label="筛选一级行业" onChange={(event) => setIndustryFilter(event.target.value)} value={industryFilter}>
-                  <option value="all">全部行业 · {industryLeader.industry_count}</option>
+                <button className={industryLeaderView === "active" ? "is-selected" : ""} onClick={() => setIndustryLeaderView("active")} type="button">当前生效</button>
+                <button className={industryLeaderView === "draft" ? "is-selected" : ""} disabled={!industryLeaderDraft} onClick={() => setIndustryLeaderView("draft")} type="button">本周草稿</button>
+                <select aria-label="选择一级行业" onChange={(event) => setIndustryFilter(event.target.value)} value={resolvedIndustry}>
                   {industryNames.map((name) => <option key={name} value={name}>{name}</option>)}
                 </select>
                 <button disabled={industryLeaderBusy} onClick={() => void refreshIndustryLeader()} type="button">
-                  {industryLeaderBusy ? "正在重建" : "刷新Top6观察池"}
+                  {industryLeaderBusy ? "正在生成" : "生成本周Top10草稿"}
                 </button>
+                {industryLeaderView === "draft" && industryLeaderDraft ? (
+                  <button disabled={industryLeaderBusy} onClick={() => void activateIndustryLeaderDraft()} type="button">人工确认启用</button>
+                ) : null}
               </div>
             </header>
             <div className="screener-industry-leader-summary">
-              <div><span>研究截止</span><strong>{industryLeader.as_of_date}</strong><em>信号可用 {industryLeader.signal_available_date}</em></div>
-              <div><span>覆盖范围</span><strong>{industryLeader.scored_count.toLocaleString()}/{industryLeader.universe_count.toLocaleString()}</strong><em>{industryLeader.industry_count}个一级行业</em></div>
-              <div><span>观察证券</span><strong>{industryLeader.leaders.length}</strong><em>每行业前{industryLeader.summary.selected_per_industry ?? 6}名</em></div>
-              <div><span>人工门禁</span><strong>{industryLeader.manual_performance.precheck_count ?? 0}</strong><em>自动交易永久关闭</em></div>
-              <div><span>人工成交</span><strong>{industryLeader.manual_performance.direct_fill_count ?? 0}</strong><em>当前持有{industryLeader.manual_performance.open_security_count ?? 0}只</em></div>
-              <div><span>归因盈亏</span><strong>{formatNumber(industryLeader.manual_performance.realized_pnl_cny ?? "0")}元</strong><em>浮动 {formatNumber(industryLeader.manual_performance.unrealized_pnl_cny ?? "0")}元</em></div>
+              <div><span>批次状态</span><strong>{displayedIndustryLeader.lifecycle_status === "active" ? "当前生效" : "待人工确认"}</strong><em>周起始 {displayedIndustryLeader.effective_week_start ?? "—"}</em></div>
+              <div><span>研究截止</span><strong>{displayedIndustryLeader.as_of_date}</strong><em>信号可用 {displayedIndustryLeader.signal_available_date}</em></div>
+              <div><span>覆盖范围</span><strong>{displayedIndustryLeader.scored_count.toLocaleString()}/{displayedIndustryLeader.universe_count.toLocaleString()}</strong><em>{displayedIndustryLeader.industry_count}个一级行业</em></div>
+              <div><span>当前行业</span><strong>{resolvedIndustry}</strong><em>第{industryPageIndex + 1}/{industryNames.length}页 · 固定{displayedPerIndustry}只</em></div>
+              <div><span>周度变化</span><strong>{displayedIndustryLeader.weekly_comparison.entered_count ?? 0}进 / {displayedIndustryLeader.weekly_comparison.exited_count ?? 0}出</strong><em>保留 {displayedIndustryLeader.weekly_comparison.retained_count ?? displayedIndustryLeader.leaders.length}只</em></div>
+              <div><span>人工成交</span><strong>{displayedIndustryLeader.manual_performance.direct_fill_count ?? 0}</strong><em>当前持有{displayedIndustryLeader.manual_performance.open_security_count ?? 0}只</em></div>
+              <div><span>归因盈亏</span><strong>{formatNumber(displayedIndustryLeader.manual_performance.realized_pnl_cny ?? "0")}元</strong><em>浮动 {formatNumber(displayedIndustryLeader.manual_performance.unrealized_pnl_cny ?? "0")}元</em></div>
             </div>
             {industryLeaderMessage ? <p className="screener-industry-leader-message">{industryLeaderMessage}</p> : null}
+            <div className="screener-industry-leader-pagination">
+              <button disabled={industryPageIndex <= 0} onClick={() => setIndustryFilter(industryNames[industryPageIndex - 1] ?? resolvedIndustry)} type="button">上一行业</button>
+              <span>{resolvedIndustry} · {displayedPerIndustry}只/页</span>
+              <button disabled={industryPageIndex >= industryNames.length - 1} onClick={() => setIndustryFilter(industryNames[industryPageIndex + 1] ?? resolvedIndustry)} type="button">下一行业</button>
+            </div>
             <div className="screener-industry-leader-table">
-              <div className="is-header"><span>行业排名 / 证券</span><span>一级行业</span><span>综合分</span><span>规模分位</span><span>盈利分位</span><span>流动性分位</span><span>研究操作</span></div>
+              <div className="is-header"><span>行业排名 / 证券</span><span>综合分</span><span>规模分位</span><span>盈利分位</span><span>流动性分位</span><span>20日龙虎榜</span><span>{currentBrokerRecommendationLabel()}</span><span>研究操作</span></div>
               {visibleIndustryLeaders.map((item) => (
                 <div key={`${item.industry_l1_code}-${item.ts_code}`}>
-                  <span><b>{String(item.industry_rank).padStart(2, "0")}</b><strong>{item.name}</strong><small>{item.ts_code}</small></span>
-                  <span>{item.industry_l1_name}<small>{item.industry_member_count}只可比证券</small></span>
+                  <span><b>{String(item.industry_rank).padStart(2, "0")}</b><strong>{item.name}</strong><small>{item.ts_code} · {item.industry_l1_name}{displayedIndustryLeader.lifecycle_status === "draft" ? ` · ${displayedIndustryLeader.weekly_comparison.previous_ranks?.[item.ts_code] ? `上周${displayedIndustryLeader.weekly_comparison.previous_ranks[item.ts_code]}名` : "新进入"}` : ""}</small></span>
                   <span className="score">{Number(item.composite_score).toFixed(1)}</span>
                   <span>{Number(item.scale_percentile).toFixed(1)}%</span>
                   <span>{Number(item.profitability_percentile).toFixed(1)}%<small>ROE {Number(item.roe).toFixed(2)}%</small></span>
                   <span>{Number(item.liquidity_percentile).toFixed(1)}%</span>
+                  <span className="evidence" title={industryLeaderDragonTigerTitle(item)}>{industryLeaderDragonTigerText(item)}<small>截至{displayedIndustryLeader.signal_available_date}</small></span>
+                  <span className="evidence" title={industryLeaderBrokerTitle(item)}>{industryLeaderBrokerText(item)}<small>{item.broker_recommendation_month?.slice(0, 7) ?? "证据待核验"}</small></span>
                   <span className="actions">
                     <button onClick={() => setSelection({ ts_code: item.ts_code, name: item.name, industry: item.industry_l1_name })} type="button">完整证据</button>
-                    <button onClick={() => setLeaderTrade(item)} type="button">人工门禁</button>
+                    <button disabled={displayedIndustryLeader.lifecycle_status !== "active"} onClick={() => setLeaderTrade(item)} type="button">{displayedIndustryLeader.lifecycle_status === "active" ? "人工门禁" : "启用后门禁"}</button>
                   </span>
                 </div>
               ))}
             </div>
             <footer>
-              <span>批次 {industryLeader.id.slice(0, 8)} · {industryLeader.observation_version}</span>
-              <strong>{industryLeader.manual_performance.boundary ?? "研究观察不构成买卖指令"}</strong>
+              <span>批次 {displayedIndustryLeader.id.slice(0, 8)} · {displayedIndustryLeader.observation_version}</span>
+              <strong>{displayedIndustryLeader.manual_performance.boundary ?? "研究观察不构成买卖指令"}</strong>
             </footer>
             </section>
           ) : (
             <section className="screener-empty-state" id="industry-leader-workbench">
-              <span>INDUSTRY LEADER · TOP6</span>
+              <span>INDUSTRY LEADER · TOP10 WEEKLY</span>
               <h2>行业龙头观察池尚未生成</h2>
-              <p>{industryLeaderMessage || "请按当前统一研究截止构建Top6观察池；该观察池独立于普通候选排名。"}</p>
+              <p>{industryLeaderMessage || "请生成每行业Top10周度草稿；人工确认后才成为当前生效名单。"}</p>
               <button disabled={industryLeaderBusy} onClick={() => void refreshIndustryLeader()} type="button">
-                {industryLeaderBusy ? "正在构建Top6" : "构建Top6观察池"}
+                {industryLeaderBusy ? "正在生成Top10" : "生成本周Top10草稿"}
               </button>
             </section>
           )
@@ -1307,7 +1461,17 @@ export function ScreenerWorkspace() {
 
           <section className="screener-panel screener-results-panel" id="candidate-results">
             <div className="screener-panel-title screener-results-heading">
-              <div><span>03 · RANKED UNIVERSE</span><h2>{resultView === "ranking" ? "候选证券排名" : "财报与质量核验"}</h2></div>
+              <div>
+                <span>03 · RANKED UNIVERSE</span>
+                <h2>{resultView === "ranking" ? "候选证券排名" : "财报与质量核验"}</h2>
+                {resultView === "ranking" && evaluationQuoteBatch ? (
+                  <small className="screener-live-quote-status" data-state={evaluationQuoteBatch.status}>
+                    目标行情 {evaluationQuoteBatch.received_count}/{evaluationQuoteBatch.requested_count}
+                    {' · '}{evaluationQuoteBatch.session === "open" ? "3秒刷新" : "最新快照"}
+                    {' · '}{evaluationQuoteBatch.items[0]?.source.toUpperCase() ?? "等待来源"}
+                  </small>
+                ) : null}
+              </div>
               <div className="screener-result-actions">
                 <div className="screener-result-tabs" role="tablist" aria-label="候选证券结果视图">
                   <button className={resultView === "ranking" ? "is-active" : ""} onClick={() => setResultView("ranking")} role="tab">候选排名</button>
@@ -1325,13 +1489,19 @@ export function ScreenerWorkspace() {
             </div>
             {resultView === "ranking" ? <>
               <div className="screener-results-table">
-                <div className="is-header"><span>排名 / 证券</span><span>行业</span><span>LightGBM主分位</span><span>涨跌幅</span><span>市值 / PE</span><span>股东户数变化</span><span>20日龙虎榜</span><span>{currentBrokerRecommendationLabel()}</span><span>辅助模型证据</span></div>
-                {evaluation.items.map((item) => (
+                <div className="is-header"><span>排名 / 证券</span><span>行业</span><span>LightGBM主分位</span><span>实时价 / 涨跌幅</span><span>市值 / PE</span><span>股东户数变化</span><span>20日龙虎榜</span><span>{currentBrokerRecommendationLabel()}</span><span>辅助模型证据</span></div>
+                {evaluation.items.map((item) => {
+                  const liveQuote = evaluationQuotes.get(item.ts_code);
+                  const change = liveQuote?.pct_change ?? item.pct_change;
+                  return (
                   <button key={item.ts_code} onClick={() => setSelection({ ts_code: item.ts_code, name: item.name, industry: item.industry ?? "未分类" })}>
                     <span><b>{String(item.rank).padStart(2, "0")}</b><strong>{item.name}</strong><small>{item.ts_code}</small></span>
                     <span>{item.industry ?? "未分类"}</span>
                     <span className="score">{item.primary_model_score === null ? `降级 ${item.auxiliary_factor_score >= 0 ? "+" : ""}${item.auxiliary_factor_score.toFixed(4)}` : `${item.primary_model_score.toFixed(1)}%`}</span>
-                    <span className={Number(item.pct_change) >= 0 ? "is-up" : "is-down"}>{item.pct_change === null ? "—" : `${Number(item.pct_change) >= 0 ? "+" : ""}${formatNumber(item.pct_change)}%`}</span>
+                    <span className={Number(change) >= 0 ? "is-up" : "is-down"}>
+                      {liveQuote ? formatNumber(liveQuote.price) : formatNumber(item.close)}
+                      <small>{change === null ? "—" : `${Number(change) >= 0 ? "+" : ""}${formatNumber(change)}%`}{liveQuote ? ` · ${liveQuote.age_seconds}秒` : " · 收盘"}</small>
+                    </span>
                     <span>{formatNumber(item.total_market_value_yi)} 亿<small>PE {formatNumber(item.pe_ttm)}</small></span>
                     <span className={`market-evidence is-${shareholderCountTone(item)}`} title={shareholderCountTitle(item)}>{shareholderCountText(item)}<small>{shareholderCountMeta(item)}</small></span>
                     <span className={`market-evidence is-${item.dragon_tiger_status ?? "uncovered"}`} title={dragonTigerTitle(item)}>{dragonTigerText(item)}<small>{item.dragon_tiger_latest_date ? `最新 ${item.dragon_tiger_latest_date.slice(5)}` : "去重交易日"}</small></span>
@@ -1343,7 +1513,7 @@ export function ScreenerWorkspace() {
                       {item.challenger_scores?.algorithms?.xgboost_ranker ? <em>XGBoost {Number(item.challenger_scores.algorithms.xgboost_ranker.universe_percentile).toFixed(1)}%</em> : <em>XGBoost —</em>}
                     </span>
                   </button>
-                ))}
+                );})}
               </div>
               <footer><span>快照 {evaluation.snapshot_id} · {evaluation.ranking_policy_version}</span><strong>{evaluation.ranking_fallback_reason ?? evaluation.result_boundary}</strong></footer>
             </> : <>
@@ -1394,7 +1564,7 @@ export function ScreenerWorkspace() {
         }}>
           <section className="manual-account-modal screener-leader-trade-modal" role="dialog" aria-modal="true" aria-label="行业龙头人工交易门禁">
             <header>
-              <div><span>INDUSTRY LEADER · TOP6</span><strong>{leaderTrade.name}人工门禁与成交回报</strong></div>
+              <div><span>INDUSTRY LEADER · TOP{industryLeader.summary.selected_per_industry ?? 10}</span><strong>{leaderTrade.name}人工门禁与成交回报</strong></div>
               <button aria-label="关闭人工门禁" onClick={() => setLeaderTrade(undefined)} type="button">×</button>
             </header>
             <ManualTradeWorkbench

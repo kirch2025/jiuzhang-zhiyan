@@ -473,8 +473,8 @@ def load_task_control_state(
             "code": "daily-close",
             "name": "交易日盘后完整收口",
             "schedule": (
-                f"交易日 {automation.get('primary_time', '17:30')}；"
-                f"{automation.get('retry_time', '19:00')} 有界补偿"
+                f"交易日 {automation.get('primary_time', '15:30')}；"
+                f"{automation.get('retry_time', '17:30')} 有界补偿"
             ),
             "enabled": automation_enabled,
             "running": scheduler_running,
@@ -779,7 +779,7 @@ def load_task_control_state(
     close_target = latest_open_date
     close_available = bool(
         close_target is not None
-        and (close_target < today or (close_target == today and local_time >= time(17, 0)))
+        and (close_target < today or (close_target == today and local_time >= time(15, 30)))
     )
     daily_workflows = [
         workflow_item(
@@ -796,7 +796,7 @@ def load_task_control_state(
             description="同步权威日线与研究输入，并按供应商窗口对齐龙虎榜和资金证据。",
             target_date=close_target,
             available=close_available,
-            availability_boundary="当日17:00后可启动；18:00/18:15前显示等待供应商，次晨两融独立补齐。",
+            availability_boundary="当日15:30后可启动基础收口；17:30只补核心缺口，18:00/18:15独立补齐龙虎榜与资金，次晨补两融。",
         ),
     ]
 

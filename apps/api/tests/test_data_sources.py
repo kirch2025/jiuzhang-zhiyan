@@ -5,7 +5,70 @@ import pytest
 
 from app.data_sources.base import DataSourceError
 from app.data_sources.tdx import TdxAdapter
-from app.data_sources.tushare import TushareAdapter
+from app.data_sources.tushare import (
+    TushareAdapter,
+    _hostname_uses_fake_ip,
+    _normalise_proxy_url,
+    _valid_public_ips,
+)
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("127.0.0.1:10090", "http://127.0.0.1:10090"),
+        ("http=127.0.0.1:10090;https=127.0.0.1:10091", "http://127.0.0.1:10090"),
+        ("https://proxy.example:443", "https://proxy.example:443"),
+        ("", None),
+        ("not-a-proxy", None),
+        ("http://127.0.0.1:bad", None),
+    ],
+)
+def test_tushare_proxy_value_is_normalised_without_credentials(
+    raw_value: str,
+    expected: str | None,
+) -> None:
+    assert _normalise_proxy_url(raw_value) == expected
+
+
+def test_tushare_fallback_ips_reject_private_and_invalid_values() -> None:
+    assert _valid_public_ips(
+        "60.205.198.20,127.0.0.1,not-an-ip,8.140.225.26,60.205.198.20"
+    ) == ("60.205.198.20", "8.140.225.26")
+
+
+def test_tushare_fake_ip_detection_requires_all_answers_in_reserved_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.data_sources.tushare.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (2, 1, 6, "", ("198.18.0.128", 80)),
+            (2, 1, 6, "", ("198.18.0.129", 80)),
+        ],
+    )
+    assert _hostname_uses_fake_ip("api.tushare.pro", 80) is True
+
+
+def test_tushare_fake_ip_routes_use_proxy_then_public_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.data_sources.tushare._hostname_uses_fake_ip",
+        lambda hostname, port: True,
+    )
+    monkeypatch.setattr(
+        "app.data_sources.tushare._windows_configured_proxy",
+        lambda: "http://127.0.0.1:10090",
+    )
+    routes = TushareAdapter("test-token")._request_routes()
+
+    assert [route[3] for route in routes] == [
+        "windows_or_explicit_proxy",
+        "public_ip_direct:60.205.198.20",
+        "public_ip_direct:8.140.225.26",
+    ]
+    assert routes[1][2] == {"Host": "api.tushare.pro"}
 
 
 def test_tushare_adapter_maps_fields_without_exposing_token() -> None:

@@ -105,6 +105,35 @@ WEB_WATCHDOG = ROOT / "tools" / "web_watchdog.py"
 WEB_PROCESS_HEARTBEAT = RUN_ROOT / "web-process.heartbeat.json"
 WEB_EXIT_RECORD = RUN_ROOT / "web.last-exit.json"
 WEB_STOP_REQUEST = RUN_ROOT / "web.stop-request.json"
+DEFAULT_LOOPBACK_PROXY = "http://127.0.0.1:10090"
+
+
+def available_loopback_proxy() -> str | None:
+    """Return the operator-configured or locally reachable outbound proxy.
+
+    Detached API and Worker processes may not see the interactive user's
+    WinINET registry view.  Preserve an explicit environment override first;
+    otherwise use the known loopback proxy only when its TCP listener is live.
+    No credential, TLS, or supplier response validation is bypassed here.
+    """
+    explicit = os.getenv("JIUZHANG_OUTBOUND_PROXY", "").strip()
+    if explicit:
+        return explicit
+    try:
+        with socket.create_connection(("127.0.0.1", 10090), timeout=0.25):
+            return DEFAULT_LOOPBACK_PROXY
+    except OSError:
+        return None
+
+
+def data_service_environment(tushare_endpoint: str | None) -> dict[str, str]:
+    environment: dict[str, str] = {}
+    if tushare_endpoint:
+        environment["JIUZHANG_TUSHARE_ENDPOINT"] = tushare_endpoint
+    outbound_proxy = available_loopback_proxy()
+    if outbound_proxy:
+        environment["JIUZHANG_OUTBOUND_PROXY"] = outbound_proxy
+    return environment
 
 
 def definitions() -> dict[str, ServiceDefinition]:
@@ -619,8 +648,8 @@ def main() -> int:
     try:
         for name in names:
             environment = (
-                {"JIUZHANG_TUSHARE_ENDPOINT": args.tushare_endpoint}
-                if name == "api" and args.tushare_endpoint
+                data_service_environment(args.tushare_endpoint)
+                if name in {"api", "worker"}
                 else None
             )
             was_started = start_service(

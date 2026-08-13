@@ -1,8 +1,10 @@
 import json
 import re
+from datetime import datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -35,12 +37,14 @@ from .strategy_ai_service import (
     _evidence_hash,
     _json_safe,
 )
+from .trading_activity_service import load_trading_activity_contexts
 
 STANDARD_PROMPT_VERSION = "jz-security-analysis-v2.1.0"
 DEEP_PROMPT_VERSION = "jz-security-comprehensive-research-v3.0.0"
 DEEP_MAX_OUTPUT_TOKENS = 7200
 DEEP_REQUEST_TIMEOUT_SECONDS = 180.0
 DEEP_NARRATIVE_CHAR_LIMIT = 3600
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 _RESEARCH_SENTENCE = re.compile(r"[^。！？!?；;\n]+(?:[。！？!?；;]+|$)")
 
@@ -68,7 +72,10 @@ SOURCE_NAMES = {
     "peer_and_index": ("PostgreSQL · daily_bar / index_constituent_weight + TDX index daily"),
     "factor_portrait": "PostgreSQL · daily_factor_snapshot / daily_factor_processed",
     "tradeability_snapshot": "PostgreSQL · daily_tradeability_snapshot",
-    "technical_position": ("PostgreSQL复权日线技术指标 + Tushare盘后筹码模型（可用时）"),
+    "technical_position": (
+        "PostgreSQL复权日线技术指标、daily_basic换手与量比 + "
+        "Tushare盘后筹码模型（可用时）"
+    ),
     "events_and_data": (
         "PostgreSQL · dividend_event / disclosure_schedule / share_float / dragon_tiger"
     ),
@@ -624,6 +631,33 @@ class SecurityAiService(StrategyAiService):
             fetch_security_chip_state(self.store, ts_code, cutoff) if cutoff is not None else None
         )
 
+        trading_activity_payload: dict[str, Any] = {
+            "status": "unavailable",
+            "unavailable_reason": "研究截止日尚无可计算的权威量比与换手率证据。",
+        }
+        latest_bar = max(bars, key=lambda row: row["trade_date"]) if bars else None
+        if cutoff is not None and latest_bar is not None:
+            activity_by_code = load_trading_activity_contexts(
+                self.store,
+                [
+                    {
+                        "ts_code": ts_code,
+                        "trade_date": cutoff,
+                        "volume": latest_bar.get("volume"),
+                        "pct_change": latest_bar.get("pct_change"),
+                    }
+                ],
+                session="closed",
+                checked_at=datetime.combine(cutoff, time(15), tzinfo=SHANGHAI_TZ),
+            )
+            trading_activity_payload = _json_safe(
+                activity_by_code.get(ts_code)
+                or {
+                    "status": "unavailable",
+                    "unavailable_reason": "研究截止日尚无可计算的权威量比与换手率证据。",
+                }
+            )
+
         try:
             correlations = index_correlations(bars, _INDEX_SERVICE.snapshot())
             correlation_status = "available"
@@ -794,12 +828,14 @@ class SecurityAiService(StrategyAiService):
                 {
                     **technical_payload,
                     "chip_distribution": chip_payload,
+                    "trading_activity": trading_activity_payload,
                 }
                 if technical_payload is not None
                 else {
                     "status": "unavailable",
                     "unavailable_reason": "证券尚无有效研究档案截止日",
                     "chip_distribution": {"status": "unavailable"},
+                    "trading_activity": trading_activity_payload,
                 }
             ),
             "events_and_data": events,

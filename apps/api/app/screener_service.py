@@ -1842,11 +1842,10 @@ class ScreenerService:
                    universe_count, scored_count, industry_count, coverage_ratio,
                    readiness_status, summary, evidence_fingerprint, completed_at
             from industry_leader_observation_run
-            where status='succeeded' and as_of_date=%s
+            where status='succeeded' and lifecycle_status='active'
             order by completed_at desc nulls last, started_at desc
             limit 1
             """,
-            (as_of_date,),
         ).fetchone()
         return dict(row) if row else {}
 
@@ -1987,17 +1986,21 @@ class ScreenerService:
                 "独立观察结果和人工成交绩效按批次留痕；不改变通用候选池或"
                 "20日LightGBM排序，不以收益为正作为人工放行条件，永不自动交易。"
             )
-            if selected_per_industry == 6:
+            if selected_per_industry in {6, 10}:
                 industry_availability = "available"
                 industry_stage = "manual_ready"
                 industry_release_plan = "released"
         elif industry_history_ready:
+            industry_availability = "available"
+            industry_stage = "refresh_required"
+            industry_release_plan = "released"
             industry_gate_summary = (
-                "SW2021历史行业契约已完成；行业内龙头复合评分与样本外验证尚未验收。"
+                "行业龙头策略已放行；当前可沿用已启用周度批次，并生成Top10草稿人工换周。"
             )
             industry_boundary = (
-                "研究未放行：历史行业成员及有效期已具备；不得用总市值或媒体概念"
-                "直接冒充龙头，仍需完成行业内规模、盈利、流动性复合排名和集中度约束。"
+                "策略已放行但当日证据待刷新：只允许按当前统一研究截止重建SW2021"
+                "行业内规模、公告日PIT ROE与20日平均成交额Top10周度草稿；"
+                "未经人工确认不得替换当前批次，不改变LightGBM排序，永不自动交易。"
             )
         else:
             industry_gate_summary = (

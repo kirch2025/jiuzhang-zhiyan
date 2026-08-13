@@ -1,5 +1,6 @@
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
+from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -9,8 +10,17 @@ from .base import DataSourceError, RawRow
 class AkshareAdapter:
     source = "akshare"
 
-    def __init__(self, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        client: Any | None = None,
+        *,
+        realtime_cache_seconds: float = 30.0,
+    ) -> None:
         self._client = client
+        self._realtime_cache_seconds = max(1.0, realtime_cache_seconds)
+        self._realtime_cache_at = 0.0
+        self._realtime_cache: list[RawRow] = []
+        self._em_retry_after = 0.0
 
     def _akshare(self) -> Any:
         if self._client is not None:
@@ -129,6 +139,99 @@ class AkshareAdapter:
                     "pct_chg": self._clean(record.get("涨跌幅")),
                     "vol": self._clean(record.get("成交量")),
                     "amount": amount / Decimal("1000") if amount else amount,
+                }
+            )
+        return rows
+
+    def fetch_realtime_quotes(self, stock_list: list[str]) -> list[RawRow]:
+        """Return target A-share quotes from a bounded full-market public snapshot.
+
+        Eastmoney is attempted first.  The Sina-backed AKShare endpoint is the
+        secondary endpoint inside the same P3 provider.  The full snapshot is
+        cached because polling it every few seconds is both slow and likely to
+        trigger upstream throttling.
+        """
+        if not stock_list:
+            return []
+        now_point = monotonic()
+        if (
+            self._realtime_cache
+            and now_point - self._realtime_cache_at <= self._realtime_cache_seconds
+        ):
+            rows = self._realtime_cache
+        else:
+            errors: list[str] = []
+            rows = []
+            if now_point >= self._em_retry_after:
+                try:
+                    rows = self._normalize_realtime_frame(
+                        self._akshare().stock_zh_a_spot_em(),
+                        provider="akshare_em",
+                        volume_unit="auto",
+                    )
+                except Exception as exc:
+                    errors.append(type(exc).__name__)
+                    self._em_retry_after = monotonic() + 60.0
+            if not rows:
+                try:
+                    rows = self._normalize_realtime_frame(
+                        self._akshare().stock_zh_a_spot(),
+                        provider="akshare_sina",
+                        volume_unit="share",
+                    )
+                except Exception as exc:
+                    errors.append(type(exc).__name__)
+            if not rows:
+                detail = "/".join(errors) if errors else "empty"
+                raise DataSourceError(f"AKShare实时行情双端点调用失败（{detail}）")
+            self._realtime_cache = rows
+            self._realtime_cache_at = now_point
+        targets = set(stock_list)
+        return [row for row in rows if str(row.get("ts_code")) in targets]
+
+    @classmethod
+    def _normalize_realtime_frame(
+        cls,
+        frame: Any,
+        *,
+        provider: str,
+        volume_unit: str,
+    ) -> list[RawRow]:
+        required = {"代码", "最新价", "昨收", "今开", "最高", "最低", "成交量", "成交额"}
+        if frame is None or frame.empty or not required.issubset(frame.columns):
+            return []
+        rows: list[RawRow] = []
+        for record in frame.to_dict("records"):
+            raw_code = str(record.get("代码") or "").lower()
+            symbol = "".join(character for character in raw_code if character.isdigit()).zfill(6)
+            exchange = cls._exchange(symbol)
+            if exchange is None:
+                continue
+            price = cls._decimal(record.get("最新价"))
+            volume = cls._decimal(record.get("成交量"))
+            amount = cls._decimal(record.get("成交额"))
+            resolved_volume_unit = volume_unit
+            if volume_unit == "auto" and price and volume and amount and price > 0 and volume > 0:
+                turnover_ratio = amount / (price * volume)
+                resolved_volume_unit = (
+                    "hand"
+                    if Decimal("50") <= turnover_ratio <= Decimal("150")
+                    else "share"
+                )
+            rows.append(
+                {
+                    "ts_code": f"{symbol}.{exchange}",
+                    "close": cls._clean(record.get("最新价")),
+                    "pre_close": cls._clean(record.get("昨收")),
+                    "open": cls._clean(record.get("今开")),
+                    "high": cls._clean(record.get("最高")),
+                    "low": cls._clean(record.get("最低")),
+                    "vol": cls._clean(record.get("成交量")),
+                    "amount": cls._clean(record.get("成交额")),
+                    "pct_chg": cls._clean(record.get("涨跌幅")),
+                    "trade_time": cls._clean(record.get("时间戳")),
+                    "provider": provider,
+                    "volume_unit": resolved_volume_unit,
                 }
             )
         return rows

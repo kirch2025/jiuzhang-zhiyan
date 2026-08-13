@@ -1,18 +1,49 @@
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from .config_store import ConfigStoreError, EncryptedBootstrapStore
+from .data_repository import DataRepository
 from .data_sources.base import DataSourceError
 from .data_sources.tushare import TushareAdapter
-from .schemas import SecurityChipDistributionPoint, SecurityChipDistributionState
+from .database import DatabaseUnavailableError, open_database
+from .migrations import MigrationError, apply_migrations
+from .schemas import (
+    SecurityChipDistributionPoint,
+    SecurityChipDistributionState,
+    SecurityChipHistoryState,
+)
 
 FOUR_DECIMALS = Decimal("0.0001")
 ZERO = Decimal("0")
+TRANSIENT_SUPPLIER_RETRY_DELAY = timedelta(minutes=5)
+CONFIGURATION_RETRY_DELAY = timedelta(hours=2)
 
 
 class SecurityChipError(RuntimeError):
     """Raised when governed supplier chip evidence cannot be produced."""
+
+
+def unavailable_retry_after(
+    reason: str | None,
+    *,
+    checked_at: datetime | None = None,
+) -> datetime:
+    """Keep transient supplier failures recoverable without hammering the API."""
+    normalized = (reason or "").lower()
+    transient_markers = (
+        "connecterror",
+        "connectionerror",
+        "network",
+        "remoteprotocolerror",
+        "timeout",
+    )
+    delay = (
+        TRANSIENT_SUPPLIER_RETRY_DELAY
+        if any(marker in normalized for marker in transient_markers)
+        else CONFIGURATION_RETRY_DELAY
+    )
+    return (checked_at or datetime.now(UTC)) + delay
 
 
 def _decimal(value: Any) -> Decimal | None:
@@ -139,4 +170,226 @@ def fetch_security_chip_state(
         requested_cutoff,
         performance,
         distribution,
+    )
+
+
+def _cached_state(row: dict[str, Any]) -> SecurityChipDistributionState:
+    return SecurityChipDistributionState(
+        status=row["status"],
+        ts_code=row["ts_code"],
+        requested_cutoff=row["requested_cutoff"],
+        trade_date=row["trade_date"] if row["status"] == "ready" else None,
+        source=row["source"],
+        availability_scope=row["availability_scope"],
+        model_estimate=row["model_estimate"],
+        algorithm_version=row["algorithm_version"],
+        historical_low=row["historical_low"],
+        historical_high=row["historical_high"],
+        cost_5pct=row["cost_5pct"],
+        cost_15pct=row["cost_15pct"],
+        cost_50pct=row["cost_50pct"],
+        cost_85pct=row["cost_85pct"],
+        cost_95pct=row["cost_95pct"],
+        weighted_average=row["weighted_average"],
+        winner_rate=row["winner_rate"],
+        distribution=[
+            SecurityChipDistributionPoint(price=item["price"], percent=item["percent"])
+            for item in row.get("distribution", [])
+        ],
+        unavailable_reason=row["unavailable_reason"],
+        evidence_boundary=row["evidence_boundary"],
+    )
+
+
+def build_security_chip_history_state(
+    ts_code: str,
+    requested_cutoff: date,
+    requested_dates: list[date],
+    states: list[SecurityChipDistributionState],
+) -> SecurityChipHistoryState:
+    ready = sorted(
+        (state for state in states if state.status == "ready" and state.trade_date),
+        key=lambda state: state.trade_date or date.min,
+    )
+    ready_dates = {state.trade_date for state in ready}
+    missing_dates = [item for item in requested_dates if item not in ready_dates]
+    status = "ready" if ready and not missing_dates else "partial" if ready else "unavailable"
+    return SecurityChipHistoryState(
+        status=status,
+        ts_code=ts_code,
+        requested_cutoff=requested_cutoff,
+        requested_window=len(requested_dates),
+        available_count=len(ready),
+        missing_dates=missing_dates,
+        snapshots=ready,
+        evidence_boundary=(
+            "历史轨迹仅连接Tushare逐交易日三角分布模型缓存；缺失交易日保持缺口，"
+            "不插值、不使用未来数据补齐，也不改变LightGBM、评级或交易门禁。"
+        ),
+    )
+
+
+def fetch_security_chip_history(
+    store: EncryptedBootstrapStore,
+    ts_code: str,
+    requested_cutoff: date,
+    window: int = 20,
+) -> SecurityChipHistoryState:
+    bounded_window = max(1, min(window, 20))
+    try:
+        with open_database(store) as connection:
+            apply_migrations(connection)
+            repository = DataRepository(connection)
+            requested_dates = repository.security_recent_trade_dates(
+                ts_code, requested_cutoff, bounded_window
+            )
+            cached_dates = repository.security_chip_cached_dates(ts_code, requested_dates)
+    except (DatabaseUnavailableError, MigrationError) as exc:
+        raise SecurityChipError(str(exc)) from exc
+    if not requested_dates:
+        return build_security_chip_history_state(ts_code, requested_cutoff, [], [])
+
+    missing = [item for item in requested_dates if item not in cached_dates]
+    if missing:
+        try:
+            config = store.raw_data_sources()
+        except ConfigStoreError as exc:
+            raise SecurityChipError(str(exc)) from exc
+        if config is not None and config.get("tushare_token"):
+            adapter = TushareAdapter(str(config["tushare_token"]))
+            performance_rows: list[dict[str, Any]] = []
+            distribution_rows: list[dict[str, Any]] = []
+            supplier_error: str | None = None
+            try:
+                performance_rows = adapter.fetch_chip_performance_range(
+                    ts_code, min(missing), max(missing)
+                )
+                distribution_rows = adapter.fetch_chip_distribution_range(
+                    ts_code, min(missing), max(missing)
+                )
+            except DataSourceError as exc:
+                supplier_error = str(exc)
+            try:
+                with open_database(store) as connection:
+                    apply_migrations(connection)
+                    repository = DataRepository(connection)
+                    job_id = repository.create_job(
+                        "security_chip_history_sync",
+                        {
+                            "ts_code": ts_code,
+                            "requested_cutoff": requested_cutoff,
+                            "requested_window": bounded_window,
+                        },
+                    )
+                    repository.mark_job_running(job_id)
+                    batch_id = repository.create_batch(
+                        job_id=job_id,
+                        source="tushare",
+                        dataset="security_chip_history",
+                        mode="pit_cache",
+                        requested_start=min(missing),
+                        requested_end=max(missing),
+                    )
+                    repository.store_raw_rows(
+                        batch_id, "tushare", "security_chip_performance",
+                        performance_rows, ("ts_code", "trade_date"),
+                    )
+                    repository.store_raw_rows(
+                        batch_id, "tushare", "security_chip_distribution",
+                        distribution_rows, ("ts_code", "trade_date", "price"),
+                    )
+                    accepted = 0
+                    for trade_date in missing:
+                        state = unavailable_chip_state(
+                            ts_code,
+                            trade_date,
+                            supplier_error or "Tushare Token尚未配置",
+                        ) if supplier_error or config is None else build_security_chip_state(
+                            ts_code, trade_date, performance_rows, distribution_rows
+                        )
+                        if state.status == "ready":
+                            accepted += 1
+                        repository.upsert_security_chip_state(
+                            state,
+                            batch_id,
+                            retry_after=(
+                                unavailable_retry_after(state.unavailable_reason)
+                                if state.status == "unavailable" else None
+                            ),
+                        )
+                    batch_status = "succeeded" if accepted == len(missing) else "partial"
+                    repository.complete_batch(
+                        batch_id,
+                        status=batch_status,
+                        row_count=len(performance_rows) + len(distribution_rows),
+                        accepted_count=accepted,
+                        rejected_count=len(missing) - accepted,
+                        metadata={"requested_dates": missing, "supplier_error": supplier_error},
+                        error_message=supplier_error,
+                    )
+                    repository.complete_job(
+                        job_id,
+                        batch_status,
+                        {"accepted_dates": accepted, "requested_dates": len(missing)},
+                        supplier_error,
+                    )
+            except (DatabaseUnavailableError, MigrationError) as exc:
+                raise SecurityChipError(str(exc)) from exc
+        else:
+            try:
+                with open_database(store) as connection:
+                    apply_migrations(connection)
+                    repository = DataRepository(connection)
+                    job_id = repository.create_job(
+                        "security_chip_history_sync",
+                        {
+                            "ts_code": ts_code,
+                            "requested_cutoff": requested_cutoff,
+                            "requested_window": bounded_window,
+                        },
+                    )
+                    repository.mark_job_running(job_id)
+                    batch_id = repository.create_batch(
+                        job_id=job_id,
+                        source="tushare",
+                        dataset="security_chip_history",
+                        mode="pit_cache",
+                        requested_start=min(missing),
+                        requested_end=max(missing),
+                    )
+                    for trade_date in missing:
+                        repository.upsert_security_chip_state(
+                            unavailable_chip_state(ts_code, trade_date, "Tushare Token尚未配置"),
+                            batch_id,
+                            retry_after=unavailable_retry_after("Tushare Token尚未配置"),
+                        )
+                    repository.complete_batch(
+                        batch_id,
+                        status="partial",
+                        row_count=0,
+                        accepted_count=0,
+                        rejected_count=len(missing),
+                        metadata={"requested_dates": missing},
+                        error_message="Tushare Token尚未配置",
+                    )
+                    repository.complete_job(
+                        job_id,
+                        "partial",
+                        {"accepted_dates": 0, "requested_dates": len(missing)},
+                        "Tushare Token尚未配置",
+                    )
+            except (DatabaseUnavailableError, MigrationError) as exc:
+                raise SecurityChipError(str(exc)) from exc
+
+    try:
+        with open_database(store) as connection:
+            apply_migrations(connection)
+            rows = DataRepository(connection).security_chip_history_rows(ts_code, requested_dates)
+    except (DatabaseUnavailableError, MigrationError) as exc:
+        raise SecurityChipError(str(exc)) from exc
+    return build_security_chip_history_state(
+        ts_code,
+        requested_cutoff,
+        requested_dates,
+        [_cached_state(row) for row in rows],
     )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -14,10 +14,10 @@ from .database import open_database
 from .migrations import apply_migrations
 from .research_snapshot_service import ResearchSnapshotService
 
-OBSERVATION_VERSION = "jz-industry-leader-pit-v1.1-top6"
+OBSERVATION_VERSION = "jz-industry-leader-pit-v1.2-top10-weekly"
 MINIMUM_COVERAGE = Decimal("0.80")
 MINIMUM_INDUSTRIES = 20
-SELECTED_PER_INDUSTRY = 6
+SELECTED_PER_INDUSTRY = 10
 
 
 class IndustryLeaderObservationError(RuntimeError):
@@ -28,14 +28,23 @@ class IndustryLeaderObservationService:
     def __init__(self, store: EncryptedBootstrapStore | None = None) -> None:
         self.store = store or EncryptedBootstrapStore()
 
-    def latest(self, *, as_of_date: date | None = None) -> dict[str, Any] | None:
+    def latest(
+        self,
+        *,
+        as_of_date: date | None = None,
+        lifecycle_status: str | None = None,
+    ) -> dict[str, Any] | None:
         with open_database(self.store) as connection:
             apply_migrations(connection)
-            parameters: tuple[Any, ...] = ()
-            predicate = ""
+            parameters: list[Any] = []
+            predicates: list[str] = []
             if as_of_date is not None:
-                predicate = "where as_of_date=%s"
-                parameters = (as_of_date,)
+                predicates.append("as_of_date=%s")
+                parameters.append(as_of_date)
+            if lifecycle_status is not None:
+                predicates.append("lifecycle_status=%s")
+                parameters.append(lifecycle_status)
+            predicate = f"where {' and '.join(predicates)}" if predicates else ""
             row = connection.execute(
                 f"""
                 select * from industry_leader_observation_run
@@ -44,33 +53,155 @@ class IndustryLeaderObservationService:
                          started_at desc
                 limit 1
                 """,
-                parameters,
+                tuple(parameters),
             ).fetchone()
             if not row:
                 return None
-            leaders = connection.execute(
+            return self._load(connection, row)
+
+    def latest_active(self) -> dict[str, Any] | None:
+        return self.latest(lifecycle_status="active")
+
+    def latest_draft_current_week(self) -> dict[str, Any] | None:
+        _, signal_available_date = self._current_target_dates()
+        if signal_available_date is None:
+            return None
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            week_start = self._week_start(signal_available_date)
+            row = connection.execute(
                 """
-                select result.ts_code, security.name, result.industry_l1_code,
-                       result.industry_l1_name, result.industry_member_count,
-                       result.industry_rank, result.scale_percentile,
-                       result.profitability_percentile,
-                       result.liquidity_percentile, result.composite_score,
-                       result.total_market_value, result.roe,
-                       result.average_amount_20, result.report_period,
-                       result.report_known_at, result.selected_for_observation
-                from industry_leader_observation_result result
-                join security_master security on security.ts_code=result.ts_code
-                where result.run_id=%s and result.selected_for_observation=true
-                order by result.industry_l1_name, result.industry_rank, result.ts_code
+                select * from industry_leader_observation_run
+                where lifecycle_status='draft' and status='succeeded'
+                  and effective_week_start=%s
+                order by completed_at desc nulls last, started_at desc
+                limit 1
                 """,
-                (row["id"],),
-            ).fetchall()
-            performance = self._manual_performance(connection, row["id"])
+                (week_start,),
+            ).fetchone()
+            return self._load(connection, row) if row else None
+
+    @classmethod
+    def _load(cls, connection: Any, row: Any) -> dict[str, Any]:
+        leader_rows = connection.execute(
+            """
+            select result.ts_code, security.name, result.industry_l1_code,
+                   result.industry_l1_name, result.industry_member_count,
+                   result.industry_rank, result.scale_percentile,
+                   result.profitability_percentile,
+                   result.liquidity_percentile, result.composite_score,
+                   result.total_market_value, result.roe,
+                   result.average_amount_20, result.report_period,
+                   result.report_known_at, result.selected_for_observation
+            from industry_leader_observation_result result
+            join security_master security on security.ts_code=result.ts_code
+            where result.run_id=%s and result.selected_for_observation=true
+            order by result.industry_l1_name, result.industry_rank, result.ts_code
+            """,
+            (row["id"],),
+        ).fetchall()
+        leaders = [dict(item) for item in leader_rows]
+        # 龙虎榜与券商月度推荐仅作为时点证据展示，不参与行业龙头排名、
+        # 名单成员选择或综合分计算。复用智能选股的统一证据口径，避免
+        # 两个页面对“最近20个交易日”和“当月”的解释发生漂移。
+        from .screener_service import ScreenerService
+
+        ScreenerService._attach_market_evidence(
+            connection,
+            row["as_of_date"],
+            row.get("signal_available_date"),
+            leaders,
+        )
+        performance = cls._manual_performance(connection, row["id"])
+        weekly_comparison = cls._weekly_comparison(connection, row, leaders)
+        return {
+            **dict(row),
+            "leaders": leaders,
+            "weekly_comparison": weekly_comparison,
+            "manual_performance": performance,
+        }
+
+    @staticmethod
+    def _weekly_comparison(
+        connection: Any,
+        row: Any,
+        leaders: list[Any],
+    ) -> dict[str, Any]:
+        if row.get("lifecycle_status") != "draft":
+            return {}
+        active = connection.execute(
+            """
+            select id from industry_leader_observation_run
+            where lifecycle_status='active' and status='succeeded' and id<>%s
+            limit 1
+            """,
+            (row["id"],),
+        ).fetchone()
+        if active is None:
             return {
-                **dict(row),
-                "leaders": [dict(item) for item in leaders],
-                "manual_performance": performance,
+                "entered_count": len(leaders),
+                "retained_count": 0,
+                "exited_count": 0,
+                "previous_ranks": {},
+                "exited": [],
             }
+        previous = connection.execute(
+            """
+            select result.ts_code, security.name, result.industry_l1_name,
+                   result.industry_rank
+            from industry_leader_observation_result result
+            join security_master security on security.ts_code=result.ts_code
+            where result.run_id=%s and result.selected_for_observation=true
+            """,
+            (active["id"],),
+        ).fetchall()
+        previous_by_code = {str(item["ts_code"]): dict(item) for item in previous}
+        current_codes = {str(item["ts_code"]) for item in leaders}
+        retained = current_codes.intersection(previous_by_code)
+        exited = [
+            item
+            for ts_code, item in previous_by_code.items()
+            if ts_code not in current_codes
+        ]
+        return {
+            "entered_count": len(current_codes - set(previous_by_code)),
+            "retained_count": len(retained),
+            "exited_count": len(exited),
+            "previous_ranks": {
+                ts_code: int(previous_by_code[ts_code]["industry_rank"])
+                for ts_code in retained
+            },
+            "exited": exited,
+        }
+
+    def latest_current(self) -> dict[str, Any] | None:
+        """Return the explicitly activated weekly batch, never an implicit draft."""
+        return self.latest_active()
+
+    @staticmethod
+    def _week_start(value: date) -> date:
+        return value - timedelta(days=value.weekday())
+
+    def _current_target_dates(self) -> tuple[date | None, date | None]:
+        snapshot = ResearchSnapshotService(store=self.store).current()
+        as_of_date = snapshot.get("as_of_date")
+        if not isinstance(as_of_date, date):
+            return None, None
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            signal_row = connection.execute(
+                """
+                select max(signal_available_date) as signal_available_date
+                from daily_factor_snapshot
+                where trade_date=%s and quality_status='valid'
+                """,
+                (as_of_date,),
+            ).fetchone()
+        signal_available_date = signal_row.get("signal_available_date") if signal_row else None
+        return (
+            as_of_date,
+            signal_available_date if isinstance(signal_available_date, date) else None,
+        )
 
     @staticmethod
     def _manual_performance(connection: Any, run_id: Any) -> dict[str, Any]:
@@ -202,12 +333,14 @@ class IndustryLeaderObservationService:
                 )
                 if not isinstance(signal_available_date, date):
                     raise IndustryLeaderObservationError("研究截止日缺少可用因子快照")
+                effective_week_start = self._week_start(signal_available_date)
                 connection.execute(
                     """
                     insert into industry_leader_observation_run(
                         id, observation_version, as_of_date,
-                        signal_available_date, status, requested_by
-                    ) values (%s, %s, %s, %s, 'running', %s)
+                        signal_available_date, status, requested_by,
+                        lifecycle_status, effective_week_start
+                    ) values (%s, %s, %s, %s, 'running', %s, 'draft', %s)
                     """,
                     (
                         run_id,
@@ -215,6 +348,7 @@ class IndustryLeaderObservationService:
                         as_of_date,
                         signal_available_date,
                         requested_by,
+                        effective_week_start,
                     ),
                 )
                 connection.commit()
@@ -262,6 +396,8 @@ class IndustryLeaderObservationService:
                     "readiness_status": readiness,
                     "weights": {"scale": 35, "profitability": 35, "liquidity": 30},
                     "selected_per_industry": SELECTED_PER_INDUSTRY,
+                    "effective_week_start": effective_week_start.isoformat(),
+                    "membership_refresh_policy": "weekly_manual_activation",
                     "profitability_definition": "公告日PIT最近一期ROE，行业内百分位",
                     "scale_definition": "研究截止日总市值，行业内百分位",
                     "liquidity_definition": "截至研究截止日最近20个交易日平均成交额，行业内百分位",
@@ -270,6 +406,7 @@ class IndustryLeaderObservationService:
                     "boundary": (
                         "行业龙头观察池只按SW2021历史有效成员做行业内比较。"
                         "它不改变通用候选池、20日LightGBM主排序或其他模板；"
+                        "周度草稿必须人工确认后才替换当前观察池；"
                         "只开放人工实操观察与核验，不生成、路由或提交交易指令。"
                     ),
                 }
@@ -298,11 +435,103 @@ class IndustryLeaderObservationService:
                         run_id,
                     ),
                 )
+                connection.execute(
+                    """
+                    update industry_leader_observation_run
+                    set lifecycle_status='superseded', superseded_by=%s
+                    where effective_week_start=%s and lifecycle_status='draft'
+                      and status='succeeded' and id<>%s
+                    """,
+                    (run_id, effective_week_start, run_id),
+                )
                 connection.commit()
-                return {**summary, "id": str(run_id), "evidence_fingerprint": fingerprint}
+                return {
+                    **summary,
+                    "id": str(run_id),
+                    "lifecycle_status": "draft",
+                    "evidence_fingerprint": fingerprint,
+                }
         except Exception as exc:
             self._mark_failed(run_id, exc)
             raise
+
+    def ensure_weekly_draft(
+        self,
+        *,
+        requested_by: str = "daily_workflow",
+    ) -> dict[str, Any]:
+        existing = self.latest_draft_current_week()
+        if existing is not None:
+            return existing
+        active = self.latest_active()
+        if active is not None:
+            summary = dict(active.get("summary") or {})
+            _, target_signal_date = self._current_target_dates()
+            signal_week = active.get("effective_week_start")
+            if (
+                isinstance(target_signal_date, date)
+                and isinstance(signal_week, date)
+                and signal_week == self._week_start(target_signal_date)
+                and int(summary.get("selected_per_industry") or 0)
+                == SELECTED_PER_INDUSTRY
+            ):
+                return active
+        self.run(requested_by=requested_by)
+        draft = self.latest_draft_current_week()
+        if draft is None:
+            raise IndustryLeaderObservationError("周度Top10草稿生成后无法读取")
+        return draft
+
+    def activate(
+        self,
+        run_id: Any,
+        *,
+        approved_by: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        with open_database(self.store) as connection:
+            apply_migrations(connection)
+            row = connection.execute(
+                """
+                select * from industry_leader_observation_run
+                where id=%s and status='succeeded'
+                  and readiness_status='research_only'
+                for update
+                """,
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise IndustryLeaderObservationError("待启用的周度草稿不存在或证据未就绪")
+            summary = dict(row.get("summary") or {})
+            if (
+                row.get("lifecycle_status") != "draft"
+                or int(summary.get("selected_per_industry") or 0)
+                != SELECTED_PER_INDUSTRY
+            ):
+                raise IndustryLeaderObservationError("仅允许启用已核验的周度Top10草稿")
+            connection.execute(
+                """
+                update industry_leader_observation_run
+                set lifecycle_status='superseded', superseded_by=%s
+                where lifecycle_status='active' and id<>%s
+                """,
+                (run_id, run_id),
+            )
+            connection.execute(
+                """
+                update industry_leader_observation_run
+                set lifecycle_status='active', activated_by=%s,
+                    activated_at=clock_timestamp(), activation_reason=%s,
+                    superseded_by=null
+                where id=%s
+                """,
+                (approved_by, reason.strip(), run_id),
+            )
+            connection.commit()
+        active = self.latest_active()
+        if active is None or str(active.get("id")) != str(run_id):
+            raise IndustryLeaderObservationError("周度Top10草稿启用后状态复核失败")
+        return active
 
     @staticmethod
     def _universe_count(connection: Any, as_of_date: date) -> int:

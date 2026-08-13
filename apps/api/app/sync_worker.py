@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import multiprocessing
 import os
 import signal
@@ -189,6 +190,14 @@ def _write_heartbeat(*, state: str, job_id: UUID | None = None) -> None:
 
 def main() -> int:
     multiprocessing.freeze_support()
+    logging.basicConfig(
+        level=getattr(
+            logging,
+            os.getenv("JIUZHANG_LOG_LEVEL", "INFO").strip().upper(),
+            logging.INFO,
+        ),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     stopping = False
 
     def request_stop(*_: object) -> None:

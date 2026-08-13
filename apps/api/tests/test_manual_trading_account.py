@@ -12,20 +12,30 @@ from app.manual_trading_service import (
     INITIAL_CAPITAL,
     MAXIMUM_HOLDING_COUNT,
     MINIMUM_COMMISSION_CNY,
+    PER_TRADE_RISK_BUDGET_RATE,
+    SHANGHAI_TZ,
     SINGLE_POSITION_LIMIT,
     STAMP_DUTY_SELL_RATE,
     TOTAL_POSITION_LIMIT,
+    _advisory_budget,
+    _board_lot_floor,
+    _is_a_share_execution_time,
+    _is_a_share_order_entry_time,
     _manual_fee_quote,
+    _next_trade_calendar_floor,
+    _suggested_position_range,
 )
 from app.schemas import (
     ManualAccountInitializeRequest,
     ManualBrokerStatementLineRequest,
     ManualCashFlowRequest,
+    ManualDailyCashConfirmationRequest,
     ManualOperationalReadiness,
     ManualPositionEventItem,
     ManualPositionEventState,
     ManualResearchActionItem,
     ManualTradeFeeQuoteRequest,
+    ManualTradeFillRequest,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,12 +59,62 @@ def test_manual_account_routes_are_exposed() -> None:
     paths = app.openapi()["paths"]
     assert "/api/v1/trading/manual-account/initialize" in paths
     assert "/api/v1/trading/manual-account/overview" in paths
+    assert "/api/v1/trading/manual-account/daily-cash-confirmation" in paths
+    assert "/api/v1/trading/manual-account/daily-candidate-freeze" in paths
+    assert "/api/v1/trading/manual-account/position-risk-manager" in paths
     assert "/api/v1/trading/manual-account/precheck" in paths
     assert "/api/v1/trading/manual-account/fee-quote" in paths
     assert "/api/v1/trading/manual-account/fills" in paths
     assert "/api/v1/trading/manual-account/cash-flows" in paths
     assert "/api/v1/trading/manual-account/broker-reconciliation" in paths
     assert "/api/v1/trading/manual-account/reviews" in paths
+
+
+def test_position_risk_manager_policy_is_bounded_and_manual_only() -> None:
+    assert PER_TRADE_RISK_BUDGET_RATE == Decimal("0.005")
+    assert _board_lot_floor(Decimal("399.99")) == 300
+    assert _board_lot_floor(Decimal("99.99")) == 0
+    assert _board_lot_floor(Decimal("-1")) == 0
+
+    expected = {
+        "broad_risk_on": (Decimal("0.12"), Decimal("0.20")),
+        "trend_pullback": (Decimal("0.08"), Decimal("0.16")),
+        "breadth_rebound": (Decimal("0.06"), Decimal("0.12")),
+        "risk_off": (Decimal("0.00"), Decimal("0.08")),
+    }
+    for regime, position_range in expected.items():
+        assert _suggested_position_range(regime) == position_range
+        assert position_range[1] <= TOTAL_POSITION_LIMIT
+
+    service = (ROOT / "app" / "manual_trading_service.py").read_text(encoding="utf-8")
+    assert '"automatic_order_allowed": False' in service
+    assert '"position_decision_sheet"' in service
+    assert "soft_gate_override_penalty" in service
+    manager_source = service.split("def position_risk_manager", 1)[1].split(
+        "@staticmethod", 1
+    )[0]
+    assert "other_fee_cny+transfer_fee_cny" not in manager_source
+    assert "reconciled_at::date" in manager_source
+
+
+def test_position_budgets_follow_current_observable_nav() -> None:
+    nav = Decimal("400000.00")
+    assert _advisory_budget(nav, SINGLE_POSITION_LIMIT) == Decimal("20000.00")
+    assert _advisory_budget(nav, TOTAL_POSITION_LIMIT) == Decimal("80000.00")
+
+    service = (ROOT / "app" / "manual_trading_service.py").read_text(
+        encoding="utf-8"
+    )
+    precheck_source = service.split("def precheck", 1)[1]
+    assert "INITIAL_CAPITAL * SINGLE_POSITION_LIMIT" not in precheck_source
+    assert "INITIAL_CAPITAL * TOTAL_POSITION_LIMIT" not in precheck_source
+
+
+def test_next_trade_calendar_floor_advances_after_market_close() -> None:
+    before_close = datetime(2026, 8, 12, 14, 59, tzinfo=SHANGHAI_TZ)
+    after_close = datetime(2026, 8, 12, 15, 1, tzinfo=SHANGHAI_TZ)
+    assert _next_trade_calendar_floor(before_close) == date(2026, 8, 12)
+    assert _next_trade_calendar_floor(after_close) == date(2026, 8, 13)
 
 
 def test_manual_fill_fees_are_decimal_versioned_and_side_aware() -> None:
@@ -93,6 +153,52 @@ def test_manual_fill_fees_are_decimal_versioned_and_side_aware() -> None:
     assert "system_standard_estimate_confirmed" in migration
 
 
+@pytest.mark.parametrize(
+    ("hour", "minute"),
+    [(9, 15), (9, 25), (9, 30), (11, 30), (13, 0), (14, 57), (15, 0)],
+)
+def test_manual_trading_accepts_all_exchange_order_entry_windows(
+    hour: int,
+    minute: int,
+) -> None:
+    from datetime import time
+
+    assert _is_a_share_order_entry_time(time(hour, minute)) is True
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute"),
+    [(9, 14), (9, 26), (11, 31), (12, 0), (15, 1)],
+)
+def test_manual_trading_rejects_non_trading_sessions(hour: int, minute: int) -> None:
+    from datetime import time
+
+    assert _is_a_share_order_entry_time(time(hour, minute)) is False
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute"),
+    [(9, 25), (9, 30), (11, 30), (13, 0), (14, 57), (15, 0)],
+)
+def test_manual_fill_accepts_real_auction_execution_times(hour: int, minute: int) -> None:
+    from datetime import time
+
+    assert _is_a_share_execution_time(time(hour, minute)) is True
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute"),
+    [(9, 15), (9, 20), (9, 26), (11, 31), (14, 58), (14, 59)],
+)
+def test_manual_fill_rejects_order_only_or_non_execution_times(
+    hour: int,
+    minute: int,
+) -> None:
+    from datetime import time
+
+    assert _is_a_share_execution_time(time(hour, minute)) is False
+
+
 def test_database_contract_hard_disables_automatic_ordering() -> None:
     migration = (ROOT / "migrations" / "0064_manual_trading_account.sql").read_text(
         encoding="utf-8"
@@ -118,6 +224,13 @@ def test_cash_flow_and_advisory_risk_contract() -> None:
             occurred_at=datetime(2026, 8, 8, 10, tzinfo=UTC),
             amount_cny=Decimal("0"),
         )
+    with pytest.raises(ValidationError):
+        ManualCashFlowRequest(
+            flow_type="DEPOSIT",
+            occurred_at=datetime(2026, 8, 8, 10, tzinfo=UTC),
+            amount_cny=Decimal("1"),
+            external_reference="",
+        )
 
     migration = (ROOT / "migrations" / "0066_manual_account_primary_and_cashflow.sql").read_text(
         encoding="utf-8"
@@ -127,6 +240,49 @@ def test_cash_flow_and_advisory_risk_contract() -> None:
     assert "manual_account_cash_flow" in migration
     assert "manual_cash_flow_append_only" in migration
     assert "external_cash_flow_excluded" not in migration
+
+
+def test_live_manual_execution_hardening_contract() -> None:
+    confirmation = ManualDailyCashConfirmationRequest(
+        trade_date=date(2026, 8, 13),
+        broker_cash_balance_cny=Decimal("200000.00"),
+        broker_account_reference="broker-tail-0001",
+    )
+    assert confirmation.broker_cash_balance_cny == Decimal("200000.00")
+    migration = (
+        ROOT / "migrations" / "0107_manual_live_execution_hardening.sql"
+    ).read_text(encoding="utf-8")
+    assert "manual_account_daily_cash_confirmation" in migration
+    assert "manual_trade_fill_precheck_unique_idx" in migration
+    assert "manual_daily_cash_confirmation_append_only" in migration
+
+    service = (ROOT / "app" / "manual_trading_service.py").read_text(
+        encoding="utf-8"
+    )
+    precheck = service.split("def precheck", 1)[1].split("def fee_quote", 1)[0]
+    fill = service.split("def record_fill", 1)[1].split(
+        "def _allocate_sale_and_review", 1
+    )[0]
+    assert "当日券商可用资金尚未与系统账本完成一致性确认" in precheck
+    assert "盘中行情日期与当前交易日不一致" in precheck
+    assert "盘中涨跌停价格边界不完整" in precheck
+    assert "预交易门禁已过期，请重新获取实时行情并执行门禁" in fill
+    assert "券商成交编号不能为空" in fill
+    with pytest.raises(ValidationError):
+        ManualTradeFillRequest(
+            pretrade_check_id="69d25cf8-6e8f-45a7-bb77-7eb06b2548c1",
+            executed_at=datetime(2026, 8, 13, 10, tzinfo=SHANGHAI_TZ),
+            execution_price=Decimal("10"),
+            fee_quote_fingerprint="a" * 64,
+            fee_quote_confirmed=True,
+            broker_reference="",
+        )
+
+    freeze_migration = (
+        ROOT / "migrations" / "0108_manual_daily_candidate_freeze.sql"
+    ).read_text(encoding="utf-8")
+    assert "manual_daily_candidate_freeze" in freeze_migration
+    assert "screener_signal_snapshot" in freeze_migration
 
 
 def test_manual_research_action_and_rating_snapshot_contract() -> None:

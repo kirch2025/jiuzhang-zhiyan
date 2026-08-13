@@ -10,7 +10,44 @@ import {
 
 const API = "/api/v1/trading/manual-account";
 
-type AccountView = "overview" | "funds" | "risk" | "strategies" | "audit";
+type AccountView = "overview" | "funds" | "manager" | "risk" | "strategies" | "audit";
+
+type PositionRiskManager = {
+  as_of: string | null;
+  observable_nav_cny: string;
+  equity_market_value_cny: string;
+  cash_cny: string;
+  current_position_rate: string;
+  suggested_position_min_rate: string;
+  suggested_position_max_rate: string;
+  total_position_limit_rate: string;
+  single_position_limit_rate: string;
+  industry_position_limit_rate: string;
+  per_trade_risk_budget_rate: string;
+  per_trade_risk_budget_cny: string;
+  market_regime: { status: "ready" | "unavailable"; regime_label?: string; trade_date?: string };
+  concentrations: {
+    single_security_rate: string;
+    top3_rate: string;
+    largest_industry_code: string;
+    largest_industry_name: string;
+    largest_industry_rate: string;
+  };
+  performance_periods: Array<{
+    period: "day" | "week" | "month";
+    started_on: string;
+    ended_on: string;
+    fill_count: number;
+    realized_pnl_cny: string;
+    fee_cny: string;
+    soft_gate_override_count: number;
+    reconciliation_issue_count: number;
+    discipline_score: number;
+  }>;
+  discipline_policy: { meaning: string };
+  automatic_order_allowed: false;
+  result_boundary: string;
+};
 
 type BrokerReconciliation = {
   statement_line_count: number;
@@ -32,6 +69,7 @@ type BrokerReconciliation = {
 const views: Array<{ id: AccountView; label: string; code: string }> = [
   { id: "overview", label: "账户概况", code: "OVERVIEW" },
   { id: "funds", label: "资金管理", code: "CASH FLOW" },
+  { id: "manager", label: "仓位与风险管家", code: "POSITION & RISK" },
   { id: "risk", label: "风险偏好", code: "RISK POLICY" },
   { id: "strategies", label: "策略绑定", code: "STRATEGY" },
   { id: "audit", label: "审计记录", code: "AUDIT" },
@@ -55,24 +93,56 @@ export function ManualAccountSettings() {
   const [fundMode, setFundMode] = useState<"DEPOSIT" | "WITHDRAWAL">("DEPOSIT");
   const [account, setAccount] = useState<ManualAccountOverview>();
   const [reconciliation, setReconciliation] = useState<BrokerReconciliation>();
+  const [riskManager, setRiskManager] = useState<PositionRiskManager>();
+  const [reconciliationError, setReconciliationError] = useState("");
+  const [riskManagerError, setRiskManagerError] = useState("");
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [message, setMessage] = useState("正在读取人工账户权威状态…");
+  const [brokerCash, setBrokerCash] = useState("");
+  const [brokerAccountReference, setBrokerAccountReference] = useState("");
+  const [cashConfirmationBusy, setCashConfirmationBusy] = useState(false);
+  const [cashConfirmationMessage, setCashConfirmationMessage] = useState("");
+  const [candidateFreezeBusy, setCandidateFreezeBusy] = useState(false);
+  const [candidateFreezeMessage, setCandidateFreezeMessage] = useState("");
 
   const load = useCallback(async () => {
     setState("loading");
+    setReconciliationError("");
+    setRiskManagerError("");
     try {
-      const [response, reconciliationResponse] = await Promise.all([
-        authFetch(`${API}/overview`),
-        authFetch(`${API}/broker-reconciliation`),
-      ]);
+      const response = await authFetch(`${API}/overview`);
       const result = (await response.json()) as ManualAccountOverview & { detail?: string };
-      const reconciliationResult = (await reconciliationResponse.json()) as BrokerReconciliation & { detail?: string };
       if (!response.ok) throw new Error(result.detail ?? "人工账户状态读取失败");
-      if (!reconciliationResponse.ok) throw new Error(reconciliationResult.detail ?? "券商逐笔对账读取失败");
       setAccount(result);
-      setReconciliation(reconciliationResult);
+
+      const [reconciliationOutcome, riskManagerOutcome] = await Promise.allSettled([
+        authFetch(`${API}/broker-reconciliation`),
+        authFetch(`${API}/position-risk-manager`),
+      ]);
+      if (reconciliationOutcome.status === "fulfilled") {
+        const reconciliationResult = (await reconciliationOutcome.value.json()) as BrokerReconciliation & { detail?: string };
+        if (reconciliationOutcome.value.ok) setReconciliation(reconciliationResult);
+        else {
+          setReconciliation(undefined);
+          setReconciliationError(reconciliationResult.detail ?? "券商逐笔对账读取失败");
+        }
+      } else {
+        setReconciliation(undefined);
+        setReconciliationError("券商逐笔对账服务暂不可用");
+      }
+      if (riskManagerOutcome.status === "fulfilled") {
+        const riskManagerResult = (await riskManagerOutcome.value.json()) as PositionRiskManager & { detail?: string };
+        if (riskManagerOutcome.value.ok) setRiskManager(riskManagerResult);
+        else {
+          setRiskManager(undefined);
+          setRiskManagerError(riskManagerResult.detail ?? "仓位与风险状态读取失败");
+        }
+      } else {
+        setRiskManager(undefined);
+        setRiskManagerError("仓位与风险服务暂不可用");
+      }
       setState("ready");
-      setMessage("人工账户与PostgreSQL追加式账本已对齐");
+      setMessage("人工账户主账本已就绪；子视图按各自接口独立核验");
     } catch (error) {
       setState("error");
       setMessage((error as Error).message);
@@ -86,13 +156,65 @@ export function ManualAccountSettings() {
 
   const current = account?.account;
 
+  const confirmBrokerCash = async () => {
+    setCashConfirmationBusy(true);
+    setCashConfirmationMessage("");
+    try {
+      const response = await authFetch(`${API}/daily-cash-confirmation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          trade_date: new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }),
+          broker_cash_balance_cny: brokerCash,
+          broker_account_reference: brokerAccountReference.trim(),
+          note: "每日首笔交易前人工核对券商可用资金",
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string; confirmation_status?: string; difference_cny?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail ?? "券商可用资金确认失败");
+      setCashConfirmationMessage(
+        payload?.confirmation_status === "matched"
+          ? "核对一致：今日资金门禁已解锁；发生充值或取现后须重新确认。"
+          : `核对不一致：差额 ${money(payload?.difference_cny)}，请先登记真实冲正流水。`,
+      );
+      await load();
+    } catch (error) {
+      setCashConfirmationMessage((error as Error).message);
+    } finally {
+      setCashConfirmationBusy(false);
+    }
+  };
+
+  const freezeDailyCandidates = async () => {
+    setCandidateFreezeBusy(true);
+    setCandidateFreezeMessage("");
+    try {
+      const response = await authFetch(`${API}/daily-candidate-freeze`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          trade_date: new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }),
+          screener_run_id: null,
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string; candidate_count?: number; ranking_model?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail ?? "今日候选池冻结失败");
+      setCandidateFreezeMessage(`今日候选池已冻结：${payload?.candidate_count ?? "—"}只 · ${payload?.ranking_model ?? "模型待核验"}`);
+      await load();
+    } catch (error) {
+      setCandidateFreezeMessage((error as Error).message);
+    } finally {
+      setCandidateFreezeBusy(false);
+    }
+  };
+
   return (
     <div className="manual-settings-console">
       <div className="settings-content-header">
         <div>
           <span className="settings-kicker">MANUAL ACCOUNT · PRIMARY PERFORMANCE</span>
           <h2>实操账户</h2>
-          <p>管理20万元人工实操账户、外部资金流水、研究预警、策略绑定与审计证据；系统永不连接券商自动下单。</p>
+          <p>管理以20万元为初始资金、随真实充值取现动态变化的人工实操账户；仓位建议按当前可观察净值计算，系统永不连接券商自动下单。</p>
         </div>
         <span className={`config-badge ${state === "ready" ? "ready" : ""}`}>
           {state === "loading" ? "核验中" : state === "error" ? "状态不可用" : current?.lifecycle_status === "active" ? "人工运行中" : "已初始化"}
@@ -149,6 +271,23 @@ export function ManualAccountSettings() {
                 <div><dt>自动卖后复盘</dt><dd>{account.completed_review_count}次</dd></div>
               </dl>
             </article>
+            <article className="settings-card settings-card-wide">
+              <div className="settings-section-label"><span>DAILY EXECUTION LINEAGE</span><strong>当日候选证据</strong></div>
+              <dl className="manual-account-definition">
+                <div><dt>交易日</dt><dd>{account.daily_candidate_freeze?.trade_date ?? "未冻结"}</dd></div>
+                <div><dt>候选数量</dt><dd>{account.daily_candidate_freeze?.candidate_count ?? "—"}</dd></div>
+                <div><dt>主排序模型</dt><dd>{account.daily_candidate_freeze?.ranking_model ?? "—"}</dd></div>
+                <div><dt>因子日</dt><dd>{account.daily_candidate_freeze?.factor_trade_date ?? "—"}</dd></div>
+                <div><dt>信号可用日</dt><dd>{account.daily_candidate_freeze?.signal_available_date ?? "—"}</dd></div>
+                <div><dt>冻结时间</dt><dd>{dateTime(account.daily_candidate_freeze?.frozen_at)}</dd></div>
+              </dl>
+              <div className="manual-daily-freeze-actions">
+                <button type="button" onClick={() => void freezeDailyCandidates()} disabled={candidateFreezeBusy || Boolean(account.daily_candidate_freeze?.freeze_id)}>
+                  {candidateFreezeBusy ? "正在冻结…" : account.daily_candidate_freeze?.freeze_id ? "今日候选池已冻结" : "冻结今日候选池"}
+                </button>
+                <span>{candidateFreezeMessage || "每天只冻结一次；池外证券仍可人工研究，但须保留预交易说明。"}</span>
+              </div>
+            </article>
           </section>
           <section className="settings-card manual-position-register">
             <div className="settings-section-label"><span>POSITION REGISTER</span><strong>当前持仓登记</strong></div>
@@ -192,7 +331,88 @@ export function ManualAccountSettings() {
             <p>充值和取现只登记外部券商账户的真实资金变化，不连接银行，不产生付款或转账。</p>
             <p>外部资金流从投资盈亏中剔除；取现不得超过当前可用现金。</p>
           </aside>
+          <article className="settings-card manual-daily-cash-confirmation">
+            <div className="settings-section-label"><span>DAILY BROKER CASH GATE</span><strong>每日券商可用资金确认</strong></div>
+            <p>首笔交易前，将券商端“可用资金”与系统账本逐分核对。该操作不改账；不一致时必须先用有流水号的充值、取现或冲正记录修复。</p>
+            <div className="manual-confirmation-grid">
+              <label>系统账本现金<input disabled value={current.cash_balance_cny} /></label>
+              <label>券商可用资金<input min="0" onChange={(event) => setBrokerCash(event.target.value)} required step="0.01" type="number" value={brokerCash} /></label>
+              <label>券商账户参考编号<input maxLength={128} onChange={(event) => setBrokerAccountReference(event.target.value)} placeholder="建议填写脱敏尾号或账户别名" required value={brokerAccountReference} /></label>
+              <button disabled={cashConfirmationBusy || !brokerCash || !brokerAccountReference.trim()} onClick={() => void confirmBrokerCash()} type="button">{cashConfirmationBusy ? "核对中" : "确认今日可用资金"}</button>
+            </div>
+            {cashConfirmationMessage && <div className="manual-settings-message">{cashConfirmationMessage}</div>}
+            <div className="manual-policy-note">
+              当前状态：{account.daily_cash_confirmation?.valid_for_pretrade ? "已一致确认" : "未解锁"}
+              {account.daily_cash_confirmation?.confirmed_at ? ` · ${dateTime(account.daily_cash_confirmation.confirmed_at)}` : ""}
+            </div>
+          </article>
         </section>
+      )}
+
+      {state === "ready" && account && current && riskManager && view === "manager" && (
+        <section className="manual-position-manager">
+          <div className="manual-manager-hero">
+            <article>
+              <span>当前总仓位</span>
+              <strong>{(Number(riskManager.current_position_rate) * 100).toFixed(1)}%</strong>
+              <em>建议区间 {(Number(riskManager.suggested_position_min_rate) * 100).toFixed(0)}%–{(Number(riskManager.suggested_position_max_rate) * 100).toFixed(0)}% · 硬上限 {(Number(riskManager.total_position_limit_rate) * 100).toFixed(0)}%</em>
+              <div className="manual-position-track"><i style={{ width: `${Math.min(100, Number(riskManager.current_position_rate) / Number(riskManager.total_position_limit_rate) * 100)}%` }} /></div>
+            </article>
+            <article>
+              <span>单笔风险预算</span>
+              <strong>{money(riskManager.per_trade_risk_budget_cny)}</strong>
+              <em>净值的 {(Number(riskManager.per_trade_risk_budget_rate) * 100).toFixed(2)}% · 每次预检按真实价格重算</em>
+            </article>
+            <article>
+              <span>市场状态</span>
+              <strong>{riskManager.market_regime.regime_label ?? "证据不足"}</strong>
+              <em>{riskManager.market_regime.trade_date ?? riskManager.as_of ?? "—"} · 只调仓位建议，不代替人工判断</em>
+            </article>
+          </div>
+          <div className="manual-manager-grid">
+            <article className="settings-card">
+              <div className="settings-section-label"><span>CONCENTRATION</span><strong>集中度体检</strong></div>
+              <div className="manual-concentration-list">
+                <div><span>最大单券</span><strong>{(Number(riskManager.concentrations.single_security_rate) * 100).toFixed(1)}%</strong><em>建议上限 {(Number(riskManager.single_position_limit_rate) * 100).toFixed(0)}%</em></div>
+                <div><span>最大行业</span><strong>{(Number(riskManager.concentrations.largest_industry_rate) * 100).toFixed(1)}%</strong><em>{riskManager.concentrations.largest_industry_name} · 建议上限 {(Number(riskManager.industry_position_limit_rate) * 100).toFixed(0)}%</em></div>
+                <div><span>前三大持仓</span><strong>{(Number(riskManager.concentrations.top3_rate) * 100).toFixed(1)}%</strong><em>用于识别名义分散、实际集中的组合</em></div>
+                <div><span>可用现金</span><strong>{money(riskManager.cash_cny)}</strong><em>不使用杠杆，不自动补仓</em></div>
+              </div>
+            </article>
+            <article className="settings-card">
+              <div className="settings-section-label"><span>DECISION RULES</span><strong>生存优先的执行口径</strong></div>
+              <div className="manual-hard-rule-list">
+                <span>单笔建议数量由风险预算、现金、总仓、单券、行业五项约束共同决定</span>
+                <span>硬门禁严格执行；软预警可人工覆盖，但必须填写理由并进入审计</span>
+                <span>市场状态只改变建议区间，不修改候选排名，不产生买卖指令</span>
+                <span>盈利不是纪律分；纪律只评价是否按既定流程执行与对账</span>
+              </div>
+            </article>
+          </div>
+          <article className="settings-card manual-performance-review">
+            <div className="settings-section-label"><span>PERFORMANCE & DISCIPLINE</span><strong>日 / 周 / 月绩效与纪律复盘</strong></div>
+            <div className="manual-performance-periods">
+              {riskManager.performance_periods.map((period) => (
+                <article key={period.period}>
+                  <header><span>{period.period === "day" ? "今日" : period.period === "week" ? "本周" : "本月"}</span><strong>{period.discipline_score}分</strong></header>
+                  <div><span>已实现盈亏</span><b>{money(period.realized_pnl_cny)}</b></div>
+                  <div><span>费用</span><b>{money(period.fee_cny)}</b></div>
+                  <div><span>成交</span><b>{period.fill_count}笔</b></div>
+                  <div><span>软预警覆盖</span><b>{period.soft_gate_override_count}次</b></div>
+                  <div><span>对账问题</span><b>{period.reconciliation_issue_count}项</b></div>
+                  <em>{period.started_on} 至 {period.ended_on}</em>
+                </article>
+              ))}
+            </div>
+            <p className="manual-policy-note">{riskManager.discipline_policy.meaning} {riskManager.result_boundary}</p>
+          </article>
+        </section>
+      )}
+
+      {state === "ready" && account && current && !riskManager && view === "manager" && (
+        <div className="manual-settings-state error">
+          {riskManagerError || "仓位与风险服务暂不可用"}；账户概况与资金账本不受影响，请刷新后重试。
+        </div>
       )}
 
       {state === "ready" && account && current && view === "risk" && (
@@ -272,6 +492,7 @@ export function ManualAccountSettings() {
           </article>
           <article className="settings-card">
             <div className="settings-section-label"><span>BROKER RECONCILIATION</span><strong>券商逐笔成交核对</strong></div>
+            {reconciliationError && <p className="manual-settings-state error">{reconciliationError}；不影响主账本读取。</p>}
             {reconciliation?.items.length ? (
               <div className="manual-flow-list">
                 {reconciliation.items.slice(0, 6).map((item) => (

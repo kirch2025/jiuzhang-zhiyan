@@ -1174,11 +1174,22 @@ def normalize_shareholder_number(row: dict[str, Any]) -> NormalizedResult:
     report_period = _date(row.get("end_date"), "end_date", issues)
     holder_count = _decimal(row.get("holder_num"), "holder_num", issues)
     if report_period is None or holder_count is None:
+        missing_fields = [
+            field
+            for field, value in (
+                ("end_date", report_period),
+                ("holder_num", holder_count),
+            )
+            if value is None
+        ]
         issues.append(
             QualityIssue(
                 "REQUIRED_FIELD_MISSING",
                 "error",
-                {"field": "end_date_or_holder_num"},
+                {
+                    "field": "end_date_or_holder_num",
+                    "missing_fields": missing_fields,
+                },
             )
         )
     elif holder_count <= 0 or holder_count != holder_count.to_integral_value():

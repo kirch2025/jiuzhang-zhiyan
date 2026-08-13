@@ -228,6 +228,7 @@ from .schemas import (
     FoundationSyncRequest,
     FundamentalFactorResearchState,
     HealthResult,
+    IndustryLeaderActivationRequest,
     IndustryLeaderObservationState,
     IntradayBatchVerificationState,
     IntradayMarketState,
@@ -251,6 +252,11 @@ from .schemas import (
     ManualBrokerStatementLineRequest,
     ManualCashFlowRequest,
     ManualCashFlowState,
+    ManualDailyCandidateFreezeRequest,
+    ManualDailyCandidateFreezeState,
+    ManualDailyCashConfirmationRequest,
+    ManualDailyCashConfirmationState,
+    ManualPositionRiskManagerState,
     ManualPostExitReviewListState,
     ManualPretradeCheckRequest,
     ManualPretradeCheckState,
@@ -311,6 +317,7 @@ from .schemas import (
     SecurityAnalysisRequest,
     SecurityAnalysisState,
     SecurityChipDistributionState,
+    SecurityChipHistoryState,
     SecurityFinancialState,
     SecurityListResponse,
     SecurityResearchContext,
@@ -323,6 +330,8 @@ from .schemas import (
     StrategyAnalysisState,
     SyncJobCreated,
     SyncJobState,
+    TargetQuoteBatchState,
+    TargetQuoteRequest,
     TaskControlState,
     TaskRunnerState,
     TdxConnectivityState,
@@ -358,7 +367,11 @@ from .score_stability_service import (
 )
 from .screener_service import ScreenerError, ScreenerService
 from .security_ai_service import SecurityAiService
-from .security_chip_service import fetch_security_chip_state
+from .security_chip_service import (
+    SecurityChipError,
+    fetch_security_chip_history,
+    unavailable_chip_state,
+)
 from .security_radar_service import load_security_research_radar
 from .security_technical_service import build_security_technical_position
 from .shareholder_structure_service import (
@@ -367,6 +380,7 @@ from .shareholder_structure_service import (
 )
 from .strategy_ai_service import StrategyAiError, StrategyAiService
 from .sync_worker import read_worker_heartbeat
+from .target_quote_service import TargetQuoteError, target_quote_service
 from .task_control_service import load_task_control_state
 from .tdx_connectivity_service import TdxConnectivityService
 from .terminal_position_service import (
@@ -1412,7 +1426,7 @@ def model_horizon_stability_run(request: Request) -> ModelHorizonStabilityState:
 )
 def industry_leader_observation_latest() -> IndustryLeaderObservationState | None:
     try:
-        result = industry_leader_observation_service.latest()
+        result = industry_leader_observation_service.latest_current()
         return IndustryLeaderObservationState.model_validate(result) if result else None
     except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
         raise HTTPException(
@@ -1428,8 +1442,9 @@ def industry_leader_observation_latest() -> IndustryLeaderObservationState | Non
 def industry_leader_observation_run(request: Request) -> IndustryLeaderObservationState:
     principal = current_principal(request)
     try:
-        industry_leader_observation_service.run(requested_by=principal.username)
-        result = industry_leader_observation_service.latest()
+        result = industry_leader_observation_service.ensure_weekly_draft(
+            requested_by=principal.username
+        )
         return IndustryLeaderObservationState.model_validate(result)
     except IndustryLeaderObservationError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -1437,6 +1452,47 @@ def industry_leader_observation_run(request: Request) -> IndustryLeaderObservati
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="行业龙头观察池计算失败",
+        ) from exc
+
+
+@app.get(
+    "/api/v1/screener/industry-leader-observation/draft",
+    response_model=IndustryLeaderObservationState | None,
+)
+def industry_leader_observation_draft() -> IndustryLeaderObservationState | None:
+    try:
+        result = industry_leader_observation_service.latest_draft_current_week()
+        return IndustryLeaderObservationState.model_validate(result) if result else None
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="行业龙头周度草稿暂不可用",
+        ) from exc
+
+
+@app.post(
+    "/api/v1/screener/industry-leader-observation/{run_id}/activate",
+    response_model=IndustryLeaderObservationState,
+)
+def industry_leader_observation_activate(
+    run_id: UUID,
+    payload: IndustryLeaderActivationRequest,
+    request: Request,
+) -> IndustryLeaderObservationState:
+    principal = current_principal(request)
+    try:
+        result = industry_leader_observation_service.activate(
+            run_id,
+            approved_by=principal.username,
+            reason=payload.reason,
+        )
+        return IndustryLeaderObservationState.model_validate(result)
+    except IndustryLeaderObservationError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="行业龙头周度草稿启用失败",
         ) from exc
 
 
@@ -1548,6 +1604,34 @@ def intraday_security_snapshot(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="证券盘中实时参考暂不可用",
+        ) from exc
+
+
+@app.post(
+    "/api/v1/market/quotes/targets",
+    response_model=TargetQuoteBatchState,
+)
+def target_security_quotes(
+    payload: TargetQuoteRequest,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> TargetQuoteBatchState:
+    try:
+        return TargetQuoteBatchState.model_validate(
+            target_quote_service.snapshot(
+                store,
+                payload.ts_codes,
+                include_trading_activity=payload.include_trading_activity,
+            )
+        )
+    except TargetQuoteError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="目标证券实时行情暂不可用",
         ) from exc
 
 
@@ -2361,7 +2445,53 @@ def market_security_chip_distribution(
             detail="证券尚无有效研究档案截止日",
         )
     cutoff = min(end_date, authority_date) if end_date else authority_date
-    return fetch_security_chip_state(store, ts_code, cutoff)
+    try:
+        history = fetch_security_chip_history(store, ts_code, cutoff, 1)
+    except SecurityChipError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    if history.snapshots:
+        return history.snapshots[-1]
+    return unavailable_chip_state(ts_code, cutoff, "供应商尚无该截止日筹码模型数据")
+
+
+@app.get(
+    "/api/v1/market/securities/{ts_code}/chip-history",
+    response_model=SecurityChipHistoryState,
+)
+def market_security_chip_history(
+    ts_code: str,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+    end_date: date | None = None,
+    window: Annotated[int, Query(ge=1, le=20)] = 20,
+) -> SecurityChipHistoryState:
+    try:
+        with open_database(store) as connection:
+            apply_migrations(connection)
+            profile = DataRepository(connection).security_research_profile(ts_code)
+    except (DatabaseUnavailableError, MigrationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    if profile is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="证券主数据不存在")
+    authority_date = profile.get("trade_date")
+    if authority_date is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="证券尚无有效研究档案截止日",
+        )
+    cutoff = min(end_date, authority_date) if end_date else authority_date
+    try:
+        return fetch_security_chip_history(store, ts_code, cutoff, window)
+    except SecurityChipError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
 
 
 @app.get(
@@ -4190,6 +4320,71 @@ def manual_trading_account_overview(
 
 
 @app.post(
+    "/api/v1/trading/manual-account/daily-cash-confirmation",
+    response_model=ManualDailyCashConfirmationState,
+)
+def confirm_manual_account_daily_cash(
+    payload: ManualDailyCashConfirmationRequest,
+    request: Request,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> ManualDailyCashConfirmationState:
+    principal = current_principal(request)
+    try:
+        result = ManualTradingService(store=store).confirm_daily_cash(
+            actor=principal.username,
+            trade_date_value=payload.trade_date,
+            broker_cash_balance_cny=payload.broker_cash_balance_cny,
+            broker_account_reference=payload.broker_account_reference,
+            note=payload.note,
+        )
+    except (ManualTradingError, DatabaseUnavailableError, MigrationError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return ManualDailyCashConfirmationState.model_validate(result)
+
+
+@app.post(
+    "/api/v1/trading/manual-account/daily-candidate-freeze",
+    response_model=ManualDailyCandidateFreezeState,
+)
+def freeze_manual_account_daily_candidates(
+    payload: ManualDailyCandidateFreezeRequest,
+    request: Request,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> ManualDailyCandidateFreezeState:
+    principal = current_principal(request)
+    try:
+        result = ManualTradingService(store=store).freeze_daily_candidates(
+            actor=principal.username,
+            trade_date_value=payload.trade_date,
+            screener_run_id=payload.screener_run_id,
+        )
+    except (ManualTradingError, DatabaseUnavailableError, MigrationError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return ManualDailyCandidateFreezeState.model_validate(result)
+
+
+@app.get(
+    "/api/v1/trading/manual-account/position-risk-manager",
+    response_model=ManualPositionRiskManagerState,
+)
+def manual_position_risk_manager(
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> ManualPositionRiskManagerState:
+    try:
+        result = ManualTradingService(store=store).position_risk_manager()
+    except (
+        ManualTradingError,
+        DatabaseUnavailableError,
+        MigrationError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    return ManualPositionRiskManagerState.model_validate(result)
+
+
+@app.post(
     "/api/v1/trading/manual-account/precheck",
     response_model=ManualPretradeCheckState,
 )
@@ -4200,9 +4395,15 @@ def manual_trading_precheck(
 ) -> ManualPretradeCheckState:
     principal = current_principal(request)
     try:
-        quote = build_intraday_security_payload(
-            load_intraday_security_quote(store, payload.ts_code),
-            intraday_market_scheduler.snapshot(),
+        quote_batch = target_quote_service.snapshot(store, [payload.ts_code])
+        quote = (
+            quote_batch["items"][0]
+            if quote_batch.get("items")
+            else {
+                "status": "unavailable",
+                "source": None,
+                "source_error": quote_batch.get("source_error"),
+            }
         )
         result = ManualTradingService(store=store).precheck(
             actor=principal.username,

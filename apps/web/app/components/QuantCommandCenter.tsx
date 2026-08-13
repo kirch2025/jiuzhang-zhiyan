@@ -15,6 +15,7 @@ import {
 } from "../lib/apiContract.mjs";
 import type { MarketRegimeState } from "./MarketRegimeCenter";
 import type { MarketTreemapSelection } from "./MarketTreemap";
+import { useTargetQuotes } from "./useTargetQuotes";
 
 const BROKER_API =
   "/api/v1/models/broker-execution/overview";
@@ -24,6 +25,28 @@ const RISK_API = "/api/v1/models/risk-monitor";
 const CAPITAL_FLOW_API = "/api/v1/market/capital-flow";
 const MACRO_CALENDAR_API = "/api/v1/market/macro-calendar/cockpit";
 const MANUAL_ACCOUNT_API = "/api/v1/trading/manual-account";
+const TDX_HEALTH_API = "/api/v1/system/data-sources/tdx-health";
+const TASK_CONTROL_API = "/api/v1/system/task-control";
+
+type TdxConnectivityState = {
+  status: "ok" | "error" | "unconfigured";
+  message: string;
+  checked_at: string;
+  latency_ms: number | null;
+};
+
+type OperationsSupportState = {
+  worker: {
+    status: "healthy" | "stale" | "offline";
+    state: string;
+    heartbeat_at: string | null;
+  };
+  summary: {
+    queued_jobs: number;
+    running_jobs: number;
+    today_attention: number;
+  };
+};
 
 type BrokerOverview = {
   governance_status: string | null;
@@ -125,6 +148,8 @@ type CommandEvidence = {
   capitalFlow?: CapitalFlowState;
   macroCalendar?: MacroCalendarState;
   manualAccount?: ManualAccountOverview;
+  tdx?: TdxConnectivityState;
+  operationsSupport?: OperationsSupportState;
 };
 
 export type ManualStrategy = {
@@ -184,6 +209,8 @@ export type ManualAccountOverview = {
   capital_based_return: string;
   initial_position_budget_cny: string;
   single_position_budget_cny: string;
+  current_position_budget_cny?: string;
+  current_single_position_budget_cny?: string;
   fill_count: number;
   closed_episode_count: number;
   completed_review_count: number;
@@ -214,6 +241,29 @@ export type ManualAccountOverview = {
     }>;
     conclusion: string;
   } | null;
+  daily_cash_confirmation: {
+    trade_date?: string;
+    broker_cash_balance_cny?: string;
+    ledger_cash_balance_cny?: string;
+    difference_cny?: string;
+    confirmation_status?: "matched" | "mismatch";
+    valid_for_pretrade?: boolean;
+    confirmed_at?: string;
+    confirmed_by?: string;
+  };
+  daily_candidate_freeze: {
+    freeze_id?: string;
+    trade_date?: string;
+    screener_run_id?: string;
+    result_digest?: string;
+    candidate_count?: number;
+    factor_trade_date?: string;
+    signal_available_date?: string;
+    ranking_model?: string;
+    ranking_policy_version?: string;
+    frozen_by?: string;
+    frozen_at?: string;
+  };
   performance_policy: {
     release_stage: "live_observation";
     profitability_required_for_manual_release: false;
@@ -281,6 +331,30 @@ type ManualPrecheck = {
     trade_date?: string;
     regime_label?: string;
     affects_ranking: false;
+  };
+  decision_sheet: {
+    status: "ready" | "limited_evidence";
+    side: "BUY" | "SELL";
+    risk_budget_rate: string;
+    risk_budget_cny: string;
+    risk_reference_price: string;
+    risk_reference_source: string;
+    risk_per_share_cny: string;
+    suggested_share_quantity: number | null;
+    requested_share_quantity: number;
+    requested_exceeds_suggestion: boolean;
+    current_position_rate: string;
+    post_trade_position_rate: string;
+    post_trade_security_rate: string;
+    industry_l1_code: string;
+    industry_l1_name: string;
+    post_trade_industry_rate: string;
+    suggested_position_min_rate: string;
+    suggested_position_max_rate: string;
+    constraint_share_allowances: Record<string, number>;
+    evidence_trade_date: string | null;
+    automatic_order_allowed: false;
+    conclusion: string;
   };
 };
 
@@ -505,6 +579,7 @@ export function ManualTradeWorkbench({
   const [feeBusy, setFeeBusy] = useState(false);
   const [feeMessage, setFeeMessage] = useState("");
   const [gateExceptionReason, setGateExceptionReason] = useState("");
+  const [brokerReference, setBrokerReference] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -559,6 +634,7 @@ export function ManualTradeWorkbench({
     setMessage("");
     setPrecheck(undefined);
     setFeeQuote(undefined);
+    setGateExceptionReason("");
     try {
       const response = await authFetch(`${MANUAL_ACCOUNT_API}/precheck`, {
         method: "POST",
@@ -608,6 +684,7 @@ export function ManualTradeWorkbench({
           execution_price: executionPrice,
           fee_quote_fingerprint: feeQuote.quote_fingerprint,
           fee_quote_confirmed: true,
+          broker_reference: brokerReference.trim(),
           gate_exception_reason: gateExceptionReason.trim() || null,
         }),
       });
@@ -626,6 +703,7 @@ export function ManualTradeWorkbench({
       setPrecheck(undefined);
       setFeeQuote(undefined);
       setGateExceptionReason("");
+      setBrokerReference("");
       onUpdated();
     } catch (error) {
       setMessage((error as Error).message);
@@ -686,6 +764,19 @@ export function ManualTradeWorkbench({
           {precheck.warnings.map((reason) => <li key={reason}>{reason}</li>)}
         </ul>
       )}
+      {precheck?.allowed && precheck.acknowledgement_required && (
+        <label className="manual-pretrade-acknowledgement">
+          <span>软预警人工确认理由（必填）</span>
+          <input
+            maxLength={500}
+            onChange={(event) => setGateExceptionReason(event.target.value)}
+            placeholder="说明已复核上述预警及仍决定成交的原因"
+            required
+            value={gateExceptionReason}
+          />
+          <em>{gateExceptionReason.trim() ? "确认理由已填写，可以登记真实成交回报。" : "硬门禁已通过；填写后即可登记真实成交，不会向券商发送订单。"}</em>
+        </label>
+      )}
       {precheck?.quant_rating_label && (
         <div className="manual-rating-evidence">
           <span>冻结20日研究评级</span>
@@ -705,6 +796,25 @@ export function ManualTradeWorkbench({
           <em>{precheck.market_regime.trade_date} · 只作实战分组观察，不改变门禁与订单</em>
         </div>
       )}
+      {precheck?.decision_sheet && (
+        <section className="manual-decision-sheet" aria-label="买入前一页决策单">
+          <header>
+            <div><span>ONE-PAGE DECISION SHEET</span><strong>买入前一页决策单</strong></div>
+            <em>{precheck.decision_sheet.evidence_trade_date ?? "证据日待核验"} · 仅供人工决策</em>
+          </header>
+          <div className="manual-decision-sheet-grid">
+            <article><span>单笔风险预算</span><strong>{money(precheck.decision_sheet.risk_budget_cny)}</strong><em>账户净值的 {(Number(precheck.decision_sheet.risk_budget_rate) * 100).toFixed(2)}%</em></article>
+            <article><span>研究风险线</span><strong>{Number(precheck.decision_sheet.risk_reference_price).toFixed(2)}</strong><em>{precheck.decision_sheet.risk_reference_source}</em></article>
+            <article><span>系统建议数量</span><strong>{precheck.decision_sheet.suggested_share_quantity == null ? "卖出不适用" : `${precheck.decision_sheet.suggested_share_quantity}股`}</strong><em>五项约束取最小并向下取整手</em></article>
+            <article data-warning={precheck.decision_sheet.requested_exceeds_suggestion || undefined}><span>申请数量</span><strong>{precheck.decision_sheet.requested_share_quantity}股</strong><em>{precheck.decision_sheet.requested_exceeds_suggestion ? "超过建议，须说明理由" : "未超过系统建议"}</em></article>
+            <article><span>成交后总仓位</span><strong>{(Number(precheck.decision_sheet.post_trade_position_rate) * 100).toFixed(1)}%</strong><em>建议区间 {(Number(precheck.decision_sheet.suggested_position_min_rate) * 100).toFixed(0)}%–{(Number(precheck.decision_sheet.suggested_position_max_rate) * 100).toFixed(0)}%</em></article>
+            <article><span>成交后单券</span><strong>{(Number(precheck.decision_sheet.post_trade_security_rate) * 100).toFixed(1)}%</strong><em>以当前账户净值计算</em></article>
+            <article><span>成交后行业</span><strong>{(Number(precheck.decision_sheet.post_trade_industry_rate) * 100).toFixed(1)}%</strong><em>{precheck.decision_sheet.industry_l1_name}</em></article>
+            <article><span>执行边界</span><strong>人工确认</strong><em>系统永久不向券商发送订单</em></article>
+          </div>
+          <p>{precheck.decision_sheet.conclusion}</p>
+        </section>
+      )}
       {precheck?.allowed && (
         <div aria-label="券商成交回报录入" className="manual-fill-form">
           <header className="manual-fill-heading">
@@ -718,6 +828,7 @@ export function ManualTradeWorkbench({
               setFeeQuote(undefined);
               setFeeMessage("");
             }} step="0.01" type="number" value={executionPrice} /></label>
+            <label>券商成交编号<input maxLength={128} onChange={(event) => setBrokerReference(event.target.value)} placeholder="必填，与券商成交回报一致" required value={brokerReference} /></label>
           </div>
           <div className="manual-fill-section-title">
             <strong>系统自动费用 · 由你确认</strong>
@@ -734,28 +845,16 @@ export function ManualTradeWorkbench({
             <span><em>{side === "BUY" ? "预计现金支出" : "预计现金收入"}</em><strong>{feeQuote ? money(feeQuote.cash_delta_cny.replace("-", "")) : "—"}</strong></span>
             <p>{feeMessage || feeQuote?.result_boundary || "正在按成交价读取后端费用口径…"}</p>
           </div>
-          {precheck.acknowledgement_required && (
-            <label className="manual-gate-acknowledgement">
-              人工确认理由（必填）
-              <input
-                maxLength={500}
-                onChange={(event) => setGateExceptionReason(event.target.value)}
-                placeholder="说明已复核的预警及仍决定成交的原因"
-                required
-                value={gateExceptionReason}
-              />
-            </label>
-          )}
           <footer className="manual-fill-actions">
             <div>
-              <strong>提交边界</strong>
-              <em>门禁5分钟有效；仅登记已成交回报，不会向券商发送订单。</em>
+              <strong>{!brokerReference.trim() ? "还需填写券商成交编号" : precheck.acknowledgement_required && !gateExceptionReason.trim() ? "还需填写软预警确认理由" : feeQuote ? "可以登记真实成交回报" : "正在核算交易费用"}</strong>
+              <em>门禁5分钟有效；系统仅登记券商已成交回报，不会向券商发送订单。</em>
             </div>
             <button
-              disabled={busy || feeBusy || !feeQuote || (precheck.acknowledgement_required && !gateExceptionReason.trim())}
+              disabled={busy || feeBusy || !feeQuote || !brokerReference.trim() || (precheck.acknowledgement_required && !gateExceptionReason.trim())}
               onClick={() => void recordFill()}
               type="button"
-            >确认费用并录入成交回报</button>
+            >{!brokerReference.trim() ? "请填写券商成交编号" : precheck.acknowledgement_required && !gateExceptionReason.trim() ? "请先填写人工确认理由" : "确认费用并录入成交回报"}</button>
           </footer>
         </div>
       )}
@@ -793,7 +892,7 @@ export function ManualCashFlowWorkbench({
           flow_type: flowType,
           occurred_at: new Date(occurredAt).toISOString(),
           amount_cny: amountCny,
-          external_reference: reference.trim() || null,
+          external_reference: reference.trim(),
           note: note.trim() || null,
         }),
       });
@@ -827,7 +926,7 @@ export function ManualCashFlowWorkbench({
         <form onSubmit={submit}>
           <label>金额（元）<input min="0.01" onChange={(event) => setAmountCny(event.target.value)} required step="0.01" type="number" value={amountCny} /></label>
           <label>发生时间<input onChange={(event) => setOccurredAt(event.target.value)} required type="datetime-local" value={occurredAt} /></label>
-          <label>银行/券商流水号<input maxLength={128} onChange={(event) => setReference(event.target.value)} placeholder="选填，用于去重与审计" value={reference} /></label>
+          <label>银行/券商流水号<input maxLength={128} onChange={(event) => setReference(event.target.value)} placeholder="必填，用于去重与审计" required value={reference} /></label>
           <label>备注<input maxLength={500} onChange={(event) => setNote(event.target.value)} placeholder="选填" value={note} /></label>
           <button disabled={busy} type="submit">确认登记{flowType === "DEPOSIT" ? "充值" : "取现"}</button>
           {!expandedByDefault && <button className="manual-cash-cancel" onClick={() => setExpanded(false)} type="button">取消</button>}
@@ -874,6 +973,8 @@ export function MarketOperationsPanel({
           capitalFlow,
           macroCalendar,
           manualAccount,
+          tdx,
+          operationsSupport,
         ] = await Promise.all([
           optionalJson<BrokerOverview>(BROKER_API, controller.signal),
           optionalJson<AdvancementOverview>(ADVANCEMENT_API, controller.signal),
@@ -888,6 +989,8 @@ export function MarketOperationsPanel({
             `${MANUAL_ACCOUNT_API}/overview`,
             controller.signal,
           ),
+          optionalJson<TdxConnectivityState>(TDX_HEALTH_API, controller.signal),
+          optionalJson<OperationsSupportState>(TASK_CONTROL_API, controller.signal),
         ]);
         setEvidence({
           broker,
@@ -897,6 +1000,8 @@ export function MarketOperationsPanel({
           capitalFlow,
           macroCalendar,
           manualAccount,
+          tdx,
+          operationsSupport,
         });
         setUnavailable(!broker && !advancement && !risk);
       } catch (error) {
@@ -911,7 +1016,23 @@ export function MarketOperationsPanel({
     };
   }, [accountRefresh]);
 
-  const { broker, advancement, risk, alerts, capitalFlow, macroCalendar, manualAccount } = evidence;
+  const {
+    broker,
+    advancement,
+    risk,
+    alerts,
+    capitalFlow,
+    macroCalendar,
+    manualAccount,
+    tdx,
+    operationsSupport,
+  } = evidence;
+  const manualPositionCodes = useMemo(
+    () => manualAccount?.positions.map((position) => position.ts_code) ?? [],
+    [manualAccount],
+  );
+  const { batch: manualQuoteBatch, byCode: manualPositionQuotes } =
+    useTargetQuotes(manualPositionCodes);
   const cashWeight = Number(risk?.latest_cash_weight);
   const exposure = Number.isFinite(cashWeight)
     ? Math.max(0, Math.min(100, (1 - cashWeight) * 100))
@@ -932,8 +1053,67 @@ export function MarketOperationsPanel({
   const manualExposure = Number.isFinite(manualNav) && manualNav > 0 && Number.isFinite(manualEquity)
     ? Math.max(0, Math.min(100, (manualEquity / manualNav) * 100))
     : 0;
+  const manualReadiness = manualAccount?.operational_readiness;
+  const manualReadinessItems = manualReadiness?.items ?? [];
+  const manualBlockingItems = manualReadinessItems.filter(
+    (item) => item.blocking && item.status === "blocked",
+  );
+  const manualWaitingItems = manualReadinessItems.filter((item) => item.status === "waiting");
+  const manualTotalBudget =
+    manualAccount?.current_position_budget_cny ?? manualAccount?.initial_position_budget_cny;
+  const manualSingleBudget =
+    manualAccount?.current_single_position_budget_cny ?? manualAccount?.single_position_budget_cny;
+  const manualExposureStyle = {
+    "--manual-exposure": `${manualExposure * 3.6}deg`,
+  } as CSSProperties;
   const positionEventCount = manualAccount?.position_event_state?.event_count ?? 0;
   const positionEventState = manualAccount?.position_event_state;
+  const manualCash = Number(manualAccount?.account?.cash_balance_cny);
+  const manualCashRate = Number.isFinite(manualNav) && manualNav > 0 && Number.isFinite(manualCash)
+    ? Math.max(0, Math.min(100, (manualCash / manualNav) * 100))
+    : null;
+  const remainingHoldingCapacity = manualAccount?.account
+    ? Math.max(0, manualAccount.account.maximum_holding_count - manualAccount.position_count)
+    : null;
+  const totalActionCount =
+    (manualAccount?.action_items.length ?? 0) +
+    positionEventCount +
+    (risk?.latest_alert_count ?? 0);
+  const decisionPriority = !manualAccount || !risk
+    ? {
+        state: "loading",
+        label: "决策证据读取中",
+        detail: "账户或风险证据尚未完整返回，不形成优先级结论。",
+      }
+    : manualBlockingItems.length > 0
+    ? {
+        state: "blocked",
+        label: "先处理硬阻断",
+        detail: `${manualBlockingItems.length} 项静态证据未通过，暂不进入人工成交登记。`,
+      }
+    : (manualAccount?.action_items.length ?? 0) > 0
+      ? {
+          state: "attention",
+          label: "先复核候选与持仓",
+          detail: `${manualAccount?.action_items.length ?? 0} 项研究评级已进入人工复核队列。`,
+        }
+      : (risk?.latest_alert_count ?? 0) > 0
+        ? {
+            state: "attention",
+            label: "先检查风险告警",
+            detail: `${risk?.latest_alert_count ?? 0} 项风险阈值需要人工判读。`,
+          }
+        : positionEventCount > 0
+          ? {
+              state: "attention",
+              label: "先核对持仓事件",
+              detail: `${positionEventCount} 项未来持仓事件等待关注。`,
+            }
+          : {
+              state: "clear",
+              label: "当前无优先阻断",
+              detail: "可继续观察市场与候选证据；任何成交仍由人工决定。",
+            };
   const regimeTimestamp =
     mode === "intraday" && capturedAt
       ? new Date(capturedAt).toLocaleString("zh-CN", {
@@ -954,56 +1134,101 @@ export function MarketOperationsPanel({
     >
       <header className="market-operations-header">
         <div>
-          <span>MANUAL DECISION DESK</span>
-          <h2>人工决策工作台</h2>
-          <p>把账户、市场状态和待处理风险收敛为同一人工工作流。</p>
+          <span>01 · MANUAL DECISION DECK</span>
+          <h2>人工决策主甲板</h2>
+          <p>先确认当前优先事项，再核验账户、仓位、市场与行动证据；系统只给证据，不替用户下单。</p>
         </div>
-        <strong>自动交易永久关闭</strong>
+        <div className="market-operations-actions">
+          <strong>自动交易永久关闭</strong>
+          <button onClick={() => { setSelectedManualAction(undefined); setManualDialog("TRADE"); }} type="button">登记人工成交</button>
+          <button onClick={() => setActionCenterTab("risk")} type="button">查看风险</button>
+        </div>
       </header>
-      <div className="quant-command-summary" aria-label="人工决策关键摘要">
-        <article>
-          <span>账户总资产</span>
-          <strong>{money(manualAccount?.observable_nav_cny)}</strong>
-          <em>{manualAccount?.account?.lifecycle_status === "active" ? "人工账户运行中" : "等待账户初始化"}</em>
-        </article>
-        <article>
-          <span>可用现金</span>
-          <strong>{money(manualAccount?.account?.cash_balance_cny)}</strong>
-          <em>只登记外部券商真实资金</em>
-        </article>
-        <article data-state={(manualAccount?.action_items.length ?? 0) > 0 ? "attention" : "clear"}>
-          <span>待人工复核</span>
-          <strong>{manualAccount ? `${manualAccount.action_items.length} 项` : "—"}</strong>
-          <em>评级与持仓交集，不形成订单</em>
-        </article>
-        <article data-state={(risk?.latest_alert_count ?? 0) > 0 ? "attention" : "clear"}>
-          <span>当日风险告警</span>
-          <strong>{risk ? `${risk.latest_alert_count} 项` : "—"}</strong>
-          <em>{risk?.latest_trade_date ?? "等待风险证据"}</em>
-        </article>
-        <article data-state={positionEventCount > 0 ? "attention" : "clear"}>
-          <span>未来持仓事件</span>
-          <strong>{manualAccount ? `${positionEventCount} 项` : "—"}</strong>
-          <em>{positionEventState?.status === "no_positions" ? "当前无持仓" : `未来45日 · 截止 ${positionEventState?.as_of ?? "—"}`}</em>
-        </article>
+      <div className="cockpit-decision-brief" data-state={decisionPriority.state} aria-label="人工决策摘要">
+        <div className="cockpit-decision-priority">
+          <span>CURRENT PRIORITY · 当前优先事项</span>
+          <strong>{decisionPriority.label}</strong>
+          <em>{decisionPriority.detail}</em>
+        </div>
+        <div className="cockpit-decision-signals" aria-label="人工决策四项核验">
+          <article data-state={manualBlockingItems.length > 0 ? "blocked" : "ready"}>
+            <span>账户门禁</span>
+            <strong>{manualBlockingItems.length > 0 ? `${manualBlockingItems.length} 项阻断` : "可人工实操"}</strong>
+            <em>{manualReadiness ? `${manualReadiness.passed_count}/${manualReadiness.total_count} 项通过` : "等待证据"}</em>
+          </article>
+          <article data-state="ready">
+            <span>单券预算</span>
+            <strong>{money(manualSingleBudget)}</strong>
+            <em>{manualAccount ? `权益 ${manualExposure.toFixed(1)}% · 现金 ${manualCashRate === null ? "—" : `${manualCashRate.toFixed(1)}%`}` : "等待仓位"}</em>
+          </article>
+          <article data-state={fallback ? "attention" : "ready"}>
+            <span>市场状态</span>
+            <strong>{regime?.temperature_label ?? "等待截面"}</strong>
+            <em>{mode === "intraday" && !fallback ? `盘中 ${regimeTimestamp ?? "—"}` : `收盘 ${regime?.trade_date ?? "—"}`}</em>
+          </article>
+          <article data-state={totalActionCount > 0 ? "attention" : "clear"}>
+            <span>行动队列</span>
+            <strong>{manualAccount && risk ? `${totalActionCount} 项` : "—"}</strong>
+            <em>复核 {manualAccount?.action_items.length ?? "—"} · 事件 {manualAccount ? positionEventCount : "—"} · 风险 {risk?.latest_alert_count ?? "—"}</em>
+          </article>
+        </div>
+        <div className="cockpit-execution-boundary">
+          <span>EXECUTION BOUNDARY</span>
+          <strong>仅人工决策</strong>
+          <em>券商成交后登记 · 全程审计</em>
+          <b>{remainingHoldingCapacity === null ? "容量待读取" : `剩余容量 ${remainingHoldingCapacity} 只`}</b>
+        </div>
       </div>
       <div className="quant-command-grid">
-        <article className="quant-strategy-card">
-          <header>
+        <article className="quant-strategy-card manual-account-command-card">
+          <header className="manual-command-card-header">
             <div>
               <span>MANUAL ACCOUNT · PRIMARY PERFORMANCE</span>
               <h3>人工实操账户</h3>
+              <p>真实资金、人工成交、动态仓位与复盘绩效统一口径</p>
             </div>
-            <em data-state={manualAccount?.account?.lifecycle_status === "active" ? "ready" : "pending"}>
-              {manualAccount?.account?.lifecycle_status === "active" ? "人工运行中" : "等待初始化"}
-            </em>
+            <div className="manual-account-status-stack">
+              <em data-state={manualAccount?.account?.lifecycle_status === "active" ? "ready" : "pending"}>
+                {manualAccount?.account?.lifecycle_status === "active" ? "人工账户运行中" : "等待初始化"}
+              </em>
+              <b>自动下单永久关闭</b>
+            </div>
           </header>
+
+          <section className="manual-command-hero" aria-label="人工实操账户核心状态">
+            <div className="manual-command-primary">
+              <span>OBSERVABLE NET ASSET VALUE</span>
+              <strong>{money(manualAccount?.observable_nav_cny)}</strong>
+              <div>
+                <b className={tone(manualAccount?.capital_based_return)}>
+                  {percent(manualAccount?.capital_based_return)}
+                </b>
+                <em>累计投资收益 · {money(manualAccount?.account_pnl_cny)}</em>
+              </div>
+            </div>
+            <div className="manual-allocation-visual">
+              <div className="manual-allocation-ring" style={manualExposureStyle}>
+                <div><strong>{manualExposure.toFixed(1)}%</strong><span>权益仓位</span></div>
+              </div>
+              <p>
+                <span><i data-kind="equity" />权益 {money(manualAccount?.equity_market_value_cny)}</span>
+                <span><i data-kind="cash" />现金 {money(manualAccount?.account?.cash_balance_cny)}</span>
+              </p>
+            </div>
+            <div className="manual-command-status-grid">
+              <div><span>可用现金</span><strong>{money(manualAccount?.account?.cash_balance_cny)}</strong><em>券商实有资金</em></div>
+              <div><span>待人工复核</span><strong data-state={(manualAccount?.action_items.length ?? 0) > 0 ? "attention" : "clear"}>{manualAccount?.action_items.length ?? "—"} 项</strong><em>只提示，不下单</em></div>
+              <div><span>下一交易日</span><strong>{manualReadiness?.next_open_trade_date ?? "—"}</strong><em>交易日历权威口径</em></div>
+              <div><span>持仓 / 成交</span><strong>{manualAccount?.position_count ?? "—"} / {manualAccount?.fill_count ?? "—"}</strong><em>证券数 / 真实回报</em></div>
+            </div>
+          </section>
+
           <nav className="manual-account-tabs" role="tablist" aria-label="人工账户视图">
             {[
-              ["overview", "账户总览", "OVERVIEW"],
-              ["funds", "实操与资金", "OPERATIONS"],
-              ["performance", "策略与绩效", "PERFORMANCE"],
-              ["reference", "研究对照", "REFERENCE"],
+              ["overview", "决策总览", "DECISION"],
+              ["funds", "资金与交易", "FUNDS & FILLS"],
+              ["performance", "持仓与绩效", "POSITION & PNL"],
+              ["reference", "规则与对照", "RULES & REFERENCE"],
             ].map(([id, label, code]) => (
               <button
                 className={manualAccountTab === id ? "active" : ""}
@@ -1021,56 +1246,31 @@ export function MarketOperationsPanel({
 
           {manualAccountTab === "overview" && (
             <div className="manual-account-tab-panel" role="tabpanel">
-              <div className="quant-strategy-kpis">
-                <div><span>账户总资产</span><strong>{money(manualAccount?.observable_nav_cny)}</strong><em>现金 + 权威收盘市值</em></div>
-                <div><span>累计投资收益</span><strong className={tone(manualAccount?.capital_based_return)}>{percent(manualAccount?.capital_based_return)}</strong><em>{money(manualAccount?.account_pnl_cny)}</em></div>
-                <div><span>权益暴露</span><strong>{manualExposure.toFixed(1)}%</strong><em>{money(manualAccount?.equity_market_value_cny)}</em></div>
-                <div><span>持仓证券</span><strong>{manualAccount?.position_count ?? "—"}</strong><em>{activeManualStrategy?.strategy_name ?? "等待策略绑定"}</em></div>
+              <div className="manual-decision-strip" aria-label="人工账户决策边界">
+                <div><span>组合仓位预算</span><strong>{money(manualTotalBudget)}</strong><em>随当前净值动态计算</em></div>
+                <div><span>单券仓位预算</span><strong>{money(manualSingleBudget)}</strong><em>超限仅预警，人工确认</em></div>
+                <div><span>当前执行策略</span><strong>{activeManualStrategy?.strategy_name ?? "等待策略绑定"}</strong><em>{activeManualStrategy?.version ?? "—"}</em></div>
+                <div><span>持仓事件</span><strong data-state={positionEventCount > 0 ? "attention" : "clear"}>{positionEventCount} 项</strong><em>未来45日已知事项</em></div>
               </div>
-              <div className="quant-exposure-bar" aria-label="人工账户权益与现金权重">
-                <i style={{ width: `${manualExposure}%` }} />
-                <div><span>权益 {manualExposure.toFixed(1)}%</span><span>现金 {(100 - manualExposure).toFixed(1)}%</span></div>
-              </div>
-              <div className="quant-attribution-row">
-                <div><span>已实现盈亏</span><strong className={tone(manualAccount?.realized_pnl_cny)}>{money(manualAccount?.realized_pnl_cny)}</strong><em>已闭合交易周期</em></div>
-                <div><span>未实现盈亏</span><strong className={tone(manualAccount?.unrealized_pnl_cny)}>{money(manualAccount?.unrealized_pnl_cny)}</strong><em>最新权威收盘估值</em></div>
-              </div>
-              {manualAccount?.operational_readiness && (
-                <section className="manual-pilot-readiness" aria-label="人工实操就绪核检">
-                  <header>
-                    <div><span>MANUAL PILOT READINESS</span><strong>人工实操就绪核检</strong></div>
-                    <b data-state={manualAccount.operational_readiness.ready_for_manual_pilot ? "ready" : "blocked"}>
-                      {manualAccount.operational_readiness.ready_for_manual_pilot ? "静态证据就绪" : "存在阻断"}
-                    </b>
-                  </header>
-                  <div>
-                    {manualAccount.operational_readiness.items.map((item) => (
-                      <article key={item.code} data-state={item.status}>
-                        <i />
-                        <span>{item.name}</span>
-                        <strong>{item.status === "passed" ? "通过" : item.status === "waiting" ? "盘中/成交后核验" : "阻断"}</strong>
-                        <em>{item.evidence}</em>
-                      </article>
-                    ))}
-                  </div>
-                  <footer>{manualAccount.operational_readiness.conclusion}</footer>
-                </section>
-              )}
               <section className="manual-account-activity-deck" aria-label="当前持仓与账户活动">
                 <header>
                   <div><span>LIVE ACCOUNT LEDGER</span><strong>当前持仓与账户活动</strong></div>
-                  <b>{manualAccount ? `${manualAccount.position_count} 只持仓 · ${manualAccount.fill_count} 笔成交` : "读取中"}</b>
+                  <b>
+                    {manualAccount ? `${manualAccount.position_count} 只持仓 · ${manualAccount.fill_count} 笔成交` : "读取中"}
+                    {manualQuoteBatch ? ` · 行情 ${manualQuoteBatch.received_count}/${manualQuoteBatch.requested_count}` : ""}
+                  </b>
                 </header>
                 <div>
                   <article className="manual-position-preview">
                     <span>POSITION SNAPSHOT</span>
-                    {manualAccount?.positions.slice(0, 3).map((position) => (
-                      <p key={position.ts_code}>
+                    {manualAccount?.positions.slice(0, 3).map((position) => {
+                      const liveQuote = manualPositionQuotes.get(position.ts_code);
+                      return <p key={position.ts_code}>
                         <strong>{position.name}</strong>
-                        <em>{position.ts_code} · {Number(position.shares).toLocaleString("zh-CN")} 股 · 已观察{position.observed_trade_days}日</em>
-                        <b className={tone(position.unrealized_return)}>{percent(position.unrealized_return)}</b>
-                      </p>
-                    ))}
+                        <em>{position.ts_code} · {Number(position.shares).toLocaleString("zh-CN")} 股 · {liveQuote ? `实时 ¥${Number(liveQuote.price).toFixed(2)} · ${liveQuote.age_seconds}秒` : `收盘估值 · 已观察${position.observed_trade_days}日`}</em>
+                        <b className={tone(liveQuote?.pct_change ?? position.unrealized_return)}>{liveQuote ? percent(liveQuote.pct_change) : percent(position.unrealized_return)}</b>
+                      </p>;
+                    })}
                     {manualAccount && manualAccount.positions.length === 0 && (
                       <div className="manual-activity-empty"><strong>当前无持仓</strong><em>现金100%；首次真实成交登记后自动形成持仓快照</em></div>
                     )}
@@ -1089,16 +1289,67 @@ export function MarketOperationsPanel({
                   </article>
                 </div>
               </section>
+              {manualReadiness && (
+                <details className="manual-readiness-details" open={!manualReadiness.ready_for_manual_pilot}>
+                  <summary>
+                    <div><span>OPERATIONAL EVIDENCE</span><strong>实操证据与交易边界</strong></div>
+                    <p>
+                      <b data-state={manualBlockingItems.length > 0 ? "blocked" : "ready"}>
+                        {manualBlockingItems.length > 0 ? `${manualBlockingItems.length} 项阻断` : "静态证据就绪"}
+                      </b>
+                      <em>{manualReadiness.passed_count} 项通过 · {manualWaitingItems.length} 项盘中/成交后核验</em>
+                    </p>
+                  </summary>
+                  <div className="manual-readiness-evidence-grid">
+                    {manualReadinessItems.map((item) => (
+                      <article key={item.code} data-state={item.status}>
+                        <i />
+                        <span>{item.name}</span>
+                        <strong>{item.status === "passed" ? "通过" : item.status === "waiting" ? "动态核验" : "阻断"}</strong>
+                        <em>{item.evidence}</em>
+                      </article>
+                    ))}
+                  </div>
+                  <footer>{manualReadiness.conclusion}</footer>
+                </details>
+              )}
+              <section className="manual-operations-support" aria-label="实盘支持环境">
+                <header>
+                  <div><span>OPERATIONS SUPPORT</span><strong>实盘支持环境</strong></div>
+                  <em>仅用于运行提示；真正成交仍以逐笔门禁和券商回报为准</em>
+                </header>
+                <div>
+                  <article data-state={tdx?.status === "ok" ? "passed" : "blocked"}>
+                    <span>通达信通信</span>
+                    <strong>{tdx?.status === "ok" ? "正常" : tdx ? "异常" : "读取中"}</strong>
+                    <em>{tdx?.latency_ms != null ? `${tdx.latency_ms}ms · ${new Date(tdx.checked_at).toLocaleTimeString("zh-CN", { hour12: false })}` : tdx?.message ?? "等待探测"}</em>
+                  </article>
+                  <article data-state={operationsSupport?.worker.status === "healthy" ? "passed" : "blocked"}>
+                    <span>任务执行器</span>
+                    <strong>{operationsSupport?.worker.status === "healthy" ? "心跳正常" : operationsSupport ? "需要检查" : "读取中"}</strong>
+                    <em>{operationsSupport?.worker.heartbeat_at ? new Date(operationsSupport.worker.heartbeat_at).toLocaleString("zh-CN", { hour12: false }) : operationsSupport?.worker.state ?? "等待心跳"}</em>
+                  </article>
+                  <article data-state={(operationsSupport?.summary.today_attention ?? 0) === 0 ? "passed" : "waiting"}>
+                    <span>任务队列</span>
+                    <strong>{operationsSupport ? `${operationsSupport.summary.running_jobs} 运行 / ${operationsSupport.summary.queued_jobs} 排队` : "读取中"}</strong>
+                    <em>今日异常关注 {operationsSupport?.summary.today_attention ?? "—"} 项</em>
+                  </article>
+                </div>
+              </section>
             </div>
           )}
 
           {manualAccountTab === "funds" && manualAccount?.initialized && manualAccount.account && (
             <div className="manual-account-tab-panel" role="tabpanel">
-              <div className="manual-account-fund-grid">
-                <span><b>{money(manualAccount.account.initial_capital_cny)}</b>初始资金</span>
-                <span><b>{money(manualAccount.account.cash_balance_cny)}</b>可用现金</span>
-                <span><b>{money(manualAccount.deposit_cny)}</b>累计充值</span>
-                <span><b>{money(manualAccount.withdrawal_cny)}</b>累计取现</span>
+              <div className="manual-account-fund-grid manual-account-fund-grid-v2">
+                <span><em>INITIAL CAPITAL</em><b>{money(manualAccount.account.initial_capital_cny)}</b>初始资金</span>
+                <span><em>AVAILABLE CASH</em><b>{money(manualAccount.account.cash_balance_cny)}</b>可用现金</span>
+                <span><em>NET CASH FLOW</em><b>{money(manualAccount.net_external_cash_flow_cny)}</b>外部净入金</span>
+                <span><em>DEPOSIT / WITHDRAWAL</em><b>{money(manualAccount.deposit_cny)} / {money(manualAccount.withdrawal_cny)}</b>累计充值 / 取现</span>
+              </div>
+              <div className="manual-operation-callout">
+                <div><span>人工成交登记</span><strong>先在券商端成交，再录入真实回报</strong><em>系统执行门禁、费用核算和审计留痕，但不会向券商发送订单。</em></div>
+                <b>交易所硬规则强制执行 · 研究风控仅友情提示</b>
               </div>
               <div className="manual-account-actions" aria-label="人工账户快捷操作">
                 <button type="button" onClick={() => setManualDialog("DEPOSIT")}>充值</button>
@@ -1116,24 +1367,29 @@ export function MarketOperationsPanel({
 
           {manualAccountTab === "performance" && (
             <div className="manual-account-tab-panel" role="tabpanel">
-              <div className="manual-performance-grid">
-                <article><span>当前策略</span><strong>{activeManualStrategy?.strategy_name ?? "等待策略绑定"}</strong><em>{activeManualStrategy ? `${activeManualStrategy.version} · 持仓期间持续观察` : "—"}</em></article>
-                <article><span>成交回报</span><strong>{manualAccount?.fill_count ?? 0}</strong><em>只统计人工录入真实成交</em></article>
-                <article><span>闭合交易周期</span><strong>{manualAccount?.closed_episode_count ?? 0}</strong><em>单券卖清后闭合</em></article>
-                <article><span>自动卖后复盘</span><strong>{manualAccount?.completed_review_count ?? 0}</strong><em>冻结参数同区间回放</em></article>
+              <div className="manual-performance-grid manual-performance-grid-v2">
+                <article><span>已实现盈亏</span><strong className={tone(manualAccount?.realized_pnl_cny)}>{money(manualAccount?.realized_pnl_cny)}</strong><em>已闭合交易周期</em></article>
+                <article><span>未实现盈亏</span><strong className={tone(manualAccount?.unrealized_pnl_cny)}>{money(manualAccount?.unrealized_pnl_cny)}</strong><em>最新权威收盘估值</em></article>
+                <article><span>真实成交 / 闭合周期</span><strong>{manualAccount?.fill_count ?? 0} / {manualAccount?.closed_episode_count ?? 0}</strong><em>只统计人工录入真实成交</em></article>
+                <article><span>自动卖后复盘</span><strong>{manualAccount?.completed_review_count ?? 0}</strong><em>卖清后冻结参数同区间回放</em></article>
               </div>
-              <p>{manualAccount?.performance_policy.conclusion ?? "绩效主口径为人工实操账户；充值与取现作为外部资金流剔除，不把入金误计为收益。"}</p>
+              <div className="manual-performance-policy">
+                <span>PERFORMANCE POLICY</span>
+                <strong>{activeManualStrategy?.strategy_name ?? "等待策略绑定"} · {activeManualStrategy?.version ?? "—"}</strong>
+                <p>{manualAccount?.performance_policy.conclusion ?? "绩效主口径为人工实操账户；充值与取现作为外部资金流剔除，不把入金误计为收益。"}</p>
+              </div>
               {!!manualAccount?.positions.length && (
                 <div className="manual-live-performance-list">
-                  {manualAccount.positions.map((position) => (
-                    <article key={position.ts_code}>
+                  {manualAccount.positions.map((position) => {
+                    const liveQuote = manualPositionQuotes.get(position.ts_code);
+                    return <article key={position.ts_code}>
                       <span>{position.name} · {position.ts_code}</span>
-                      <strong className={tone(position.unrealized_return)}>{percent(position.unrealized_return)}</strong>
+                      <strong className={tone(liveQuote?.pct_change ?? position.unrealized_return)}>{liveQuote ? `¥${Number(liveQuote.price).toFixed(2)} · ${percent(liveQuote.pct_change)}` : percent(position.unrealized_return)}</strong>
                       <em>
-                        已观察{position.observed_trade_days}个交易日 · MFE {percent(position.maximum_favorable_excursion)} · MAE {percent(position.maximum_adverse_excursion)}
+                        {liveQuote ? `${liveQuote.source.toUpperCase()} · ${liveQuote.age_seconds}秒` : "权威收盘"} · 已观察{position.observed_trade_days}个交易日 · MFE {percent(position.maximum_favorable_excursion)} · MAE {percent(position.maximum_adverse_excursion)}
                       </em>
-                    </article>
-                  ))}
+                    </article>;
+                  })}
                 </div>
               )}
             </div>
@@ -1141,13 +1397,28 @@ export function MarketOperationsPanel({
 
           {manualAccountTab === "reference" && (
             <div className="manual-account-tab-panel" role="tabpanel">
-              <div className="manual-reference-grid">
-                <span><b>{money(broker?.latest_observable_nav)}</b>参考净值</span>
-                <span><b className={tone(risk?.latest_observable_return)}>{percent(risk?.latest_observable_return)}</b>最近日收益</span>
-                <span><b>{exposure === null ? "—" : `${exposure.toFixed(1)}%`}</b>权益暴露</span>
-                <span><b>{advancement?.account?.position_count ?? "—"}</b>情景持仓</span>
+              <div className="manual-reference-layout">
+                <section>
+                  <span>ACCOUNT BOUNDARY</span>
+                  <strong>人工账户是唯一正式绩效口径</strong>
+                  <ul>
+                    <li>自动下单永久关闭，所有买卖由人决定并在券商端执行。</li>
+                    <li>交易所、资金、持仓与T+1属于硬约束；研究风控仅提示。</li>
+                    <li>充值与取现作为外部资金流剔除，不计入投资收益。</li>
+                    <li>卖清后自动生成复盘证据，不自动产生下一笔交易。</li>
+                  </ul>
+                </section>
+                <section>
+                  <span>RESEARCH REFERENCE</span>
+                  <strong>旧研究账户仅用于模型对照</strong>
+                  <div className="manual-reference-grid">
+                    <span><b>{money(broker?.latest_observable_nav)}</b>参考净值</span>
+                    <span><b className={tone(risk?.latest_observable_return)}>{percent(risk?.latest_observable_return)}</b>最近日收益</span>
+                    <span><b>{exposure === null ? "—" : `${exposure.toFixed(1)}%`}</b>权益暴露</span>
+                    <span><b>{advancement?.account?.position_count ?? "—"}</b>情景持仓</span>
+                  </div>
+                </section>
               </div>
-              <p>旧研究参考账户只用于模型与标准化策略对照，不再作为首页绩效主口径，也不会产生自动交易。</p>
             </div>
           )}
 
@@ -1244,7 +1515,7 @@ export function MarketOperationsPanel({
           <header>
             <div>
               <span>ACTION CENTER</span>
-              <h3>人工行动中心</h3>
+              <h3>行动、事件与风险</h3>
             </div>
             <em data-state={actionCenterTab === "manual" ? "ready" : actionCenterTab === "events" ? (positionEventCount ? "warning" : "ready") : risk?.latest_alert_count ? "warning" : "ready"}>
               {actionCenterTab === "manual"
@@ -1261,8 +1532,8 @@ export function MarketOperationsPanel({
           </div>
           <nav className="quant-action-tabs" role="tablist" aria-label="人工行动、持仓事件与风险视图">
             <button className={actionCenterTab === "manual" ? "active" : ""} onClick={() => setActionCenterTab("manual")} role="tab" aria-selected={actionCenterTab === "manual"} type="button">人工复核</button>
-            <button className={actionCenterTab === "events" ? "active" : ""} onClick={() => setActionCenterTab("events")} role="tab" aria-selected={actionCenterTab === "events"} type="button">持仓事件</button>
             <button className={actionCenterTab === "risk" ? "active" : ""} onClick={() => setActionCenterTab("risk")} role="tab" aria-selected={actionCenterTab === "risk"} type="button">风险告警</button>
+            <button className={actionCenterTab === "events" ? "active" : ""} onClick={() => setActionCenterTab("events")} role="tab" aria-selected={actionCenterTab === "events"} type="button">持仓事件</button>
           </nav>
           {actionCenterTab === "manual" ? (
             <div className="quant-manual-action-list">
@@ -1349,6 +1620,10 @@ export function MarketOperationsPanel({
         </article>
       </div>
 
+      <header className="cockpit-support-heading">
+        <div><span>SUPPORTING EVIDENCE</span><h3>资金与事件证据</h3></div>
+        <p>只展示已验证事实；缺失数据保持可信空状态，不以模型或样例补齐。</p>
+      </header>
       <div className="quant-evidence-reserve">
         <article>
           <header>

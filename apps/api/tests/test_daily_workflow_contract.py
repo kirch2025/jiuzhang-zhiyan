@@ -1,10 +1,24 @@
 from datetime import date
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from app.daily_workflow_service import DailyWorkflowService
 from app.schemas import AutomationScheduleInput, DailyWorkflowRequest, FoundationSyncRequest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_daily_workflow_has_database_level_active_idempotency_guard() -> None:
+    migration = (
+        ROOT / "migrations" / "0109_daily_workflow_active_uniqueness.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "sync_job_daily_workflow_active_unique_idx" in migration
+    assert "parameters->>'workflow_type'" in migration
+    assert "parameters->>'target_trade_date'" in migration
+    assert "status IN ('queued', 'running')" in migration
 
 
 def test_midday_schedule_is_bounded_to_lunch_window() -> None:
@@ -93,3 +107,11 @@ def test_post_close_workflow_trusts_runtime_network_without_preflight() -> None:
     assert "external_http_blocked" not in source
     assert "external_http_preflight_failed" not in source
     assert source.index("运行时直连放行") < source.index("_ensure_foundation")
+
+
+def test_post_close_builds_weekly_industry_leader_top10_draft() -> None:
+    source = __import__("inspect").getsource(DailyWorkflowService._run_post_close)
+    assert '"industry_leader_top10_weekly_draft"' in source
+    assert "IndustryLeaderObservationService" in source
+    assert "ensure_weekly_draft" in source
+    assert "request.advance_research" in source

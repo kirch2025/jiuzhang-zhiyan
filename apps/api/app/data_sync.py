@@ -1857,6 +1857,7 @@ class FoundationSyncService:
                             )
                         )
                     if "industry_moneyflow" in request.datasets:
+                        industry_moneyflow_allow_empty = request.trigger != "automatic"
                         specifications.append(
                             (
                                 "market_industry_moneyflow_daily",
@@ -1864,10 +1865,11 @@ class FoundationSyncService:
                                 normalize_industry_moneyflow,
                                 repository.upsert_industry_moneyflows,
                                 ("trade_date", "ts_code"),
-                                True,
+                                industry_moneyflow_allow_empty,
                             )
                         )
                     if "concept_moneyflow" in request.datasets:
+                        concept_moneyflow_allow_empty = request.trigger != "automatic"
                         specifications.append(
                             (
                                 "market_concept_moneyflow_daily",
@@ -1875,7 +1877,7 @@ class FoundationSyncService:
                                 normalize_concept_moneyflow,
                                 repository.upsert_concept_moneyflows,
                                 ("trade_date", "ts_code"),
-                                True,
+                                concept_moneyflow_allow_empty,
                             )
                         )
                     if "margin_detail" in request.datasets:

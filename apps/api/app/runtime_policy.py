@@ -31,13 +31,16 @@ RUNTIME_REFRESH_POLICIES: tuple[dict[str, object], ...] = (
     },
     {
         "code": "security-intraday-reference",
-        "name": "个股盘中参考",
-        "source": "TDX全市场最新合格快照",
-        "source_refresh_seconds": int(INTRADAY_FULL_MARKET_REFRESH_SECONDS),
-        "client_poll_seconds": 15,
-        "stale_after_seconds": INTRADAY_STALE_AFTER_SECONDS,
-        "active_window": "证券研究抽屉打开期间",
-        "usage_boundary": "15秒是页面检查频率，不代表底层每15秒产生新行情。",
+        "name": "目标证券实时行情",
+        "source": "TDX目标直连 → Tushare授权接口 → AKShare公共快照 → 已核验快照",
+        "source_refresh_seconds": 2,
+        "client_poll_seconds": 3,
+        "stale_after_seconds": 5,
+        "active_window": "持仓、智能选股Top50或证券研究抽屉存在目标证券期间",
+        "usage_boundary": (
+            "盘中时效按TDX 5秒、Tushare 90秒、AKShare 45秒分层；"
+            "只更新行情与门禁参考，不改写日线、因子、排名或订单。"
+        ),
         "state": "active",
     },
     {
