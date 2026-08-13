@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import shutil
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,8 +20,10 @@ from app.key_provider import _protect_windows, _unprotect_windows
 
 CONFIG_NAMES = (
     "bootstrap-config.json",
+    "database-migration.json",
     "data-sources.json",
     "ai-model.json",
+    "automation-schedule.json",
 )
 MASTER_KEY_NAME = "master-key.dpapi"
 
@@ -28,6 +32,43 @@ def _atomic_write(path: Path, content: bytes) -> None:
     temp_path = path.with_suffix(f"{path.suffix}.migrate.tmp")
     temp_path.write_bytes(content)
     os.replace(temp_path, path)
+
+
+def _run_checked(command: list[str]) -> str:
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"Windows ACL command failed with code {result.returncode}")
+    return result.stdout
+
+
+def harden_config_acl(config_dir: Path) -> None:
+    if os.name != "nt":
+        raise RuntimeError("Config ACL hardening is only supported on Windows")
+    resolved = config_dir.resolve()
+    allowed_root = (ROOT / "var").resolve()
+    if not resolved.is_relative_to(allowed_root) or resolved.name != "config":
+        raise RuntimeError("Refusing to change ACL outside the repository var/config directory")
+
+    identity_output = _run_checked(["whoami", "/user", "/fo", "csv", "/nh"])
+    identity_row = next(csv.reader([identity_output.strip()]), None)
+    if identity_row is None or len(identity_row) < 2 or not identity_row[1].startswith("S-"):
+        raise RuntimeError("Cannot resolve the deployment account SID")
+    deployment_sid = identity_row[1]
+    effective_grants = [
+        f"*{deployment_sid}:F",
+        "*S-1-5-18:F",
+        "*S-1-5-32-544:F",
+    ]
+    inheritable_grants = [
+        f"*{deployment_sid}:(OI)(CI)F",
+        "*S-1-5-18:(OI)(CI)F",
+        "*S-1-5-32-544:(OI)(CI)F",
+    ]
+    _run_checked(["icacls", str(resolved), "/inheritance:r", "/T", "/C"])
+    _run_checked(
+        ["icacls", str(resolved), "/grant:r", *effective_grants, "/T", "/C"]
+    )
+    _run_checked(["icacls", str(resolved), "/grant", *inheritable_grants])
 
 
 def migrate(config_dir: Path, backup_root: Path) -> Path:
@@ -86,6 +127,7 @@ def migrate(config_dir: Path, backup_root: Path) -> Path:
             json.loads(
                 verified_cipher.decrypt(envelope.ciphertext.encode("ascii"))
             )
+        harden_config_acl(config_dir)
     except Exception:
         for source in source_paths:
             shutil.copy2(backup_dir / source.name, source)
@@ -96,7 +138,7 @@ def migrate(config_dir: Path, backup_root: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Migrate Jiuzhang encrypted settings to machine-scope DPAPI."
+        description="Rotate Jiuzhang settings under machine-scope DPAPI and harden ACLs."
     )
     parser.add_argument(
         "--config-dir",

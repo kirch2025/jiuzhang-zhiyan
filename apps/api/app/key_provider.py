@@ -1,5 +1,3 @@
-# mypy: ignore-errors
-
 import ctypes
 import os
 from ctypes import wintypes

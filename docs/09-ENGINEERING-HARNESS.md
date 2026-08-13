@@ -646,13 +646,24 @@ HARNESS的终端、自动执行器或维护进程结束后连带回收API与Web�
 
 2026-07-31加密上下文故障复盘：旧主密钥由受限开发进程使用用户级DPAPI创建，
 导致该进程能够解密但不能访问外网，而普通本机服务能够访问外网却不能解密配置。
-现已在完整密文备份后迁移为机器级DPAPI，并要求配置目录ACL只授权部署账户与
-SYSTEM。HARNESS的API启动门禁改用 `/ready`，不得再以不读取配置的 `/health`
+现已在完整密文备份后迁移为机器级DPAPI，并要求配置目录ACL只授权部署账户、
+SYSTEM与本机Administrators。HARNESS的API启动门禁改用 `/ready`，不得再以不读取配置的 `/health`
 冒充业务就绪。
 
 迁移入口为 `.\tools\harness.ps1 migrate-master-key`。执行前必须停服；入口会在
 `var/config-backups` 创建带时间戳的完整密文备份，在内存中解密并整体重加密，
-成功后再次验证全部密文，不输出数据库密码、数据源Token或MiMo API Key。
+成功后再次验证全部密文并递归收敛ACL，不输出数据库密码、数据源Token或MiMo API Key。
+
+数据库运行与DDL身份首次拆分入口为：
+
+```powershell
+.\tools\harness.ps1 harden-database-roles
+```
+
+该任务必须使用当前受保护配置中的既有PostgreSQL超级用户执行一次；它创建或轮换
+`jiuzhang_app` 与 `jiuzhang_migrator`，转移目标数据库内 `public` 对象所有权，验证
+应用账户不能建表、写迁移台账或修改审计账本后，才替换运行配置。日常业务连接只能
+验证迁移状态；结构变更统一由 `.\tools\harness.ps1 migrate` 使用独立迁移密文执行。
 
 ### 挑战模型非重叠窗口稳定性
 

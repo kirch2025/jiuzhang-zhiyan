@@ -41,3 +41,4 @@ CREATE UNIQUE INDEX IF NOT EXISTS manual_cash_flow_external_reference_unique_idx
 
 COMMENT ON TABLE manual_account_daily_cash_confirmation IS
     'Append-only daily comparison of the manual ledger cash and the external broker available cash. A matched row is required before live manual precheck.';
+

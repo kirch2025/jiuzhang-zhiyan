@@ -7,6 +7,7 @@ param(
         "audit-status",
         "audit-initialize",
         "migrate-master-key",
+        "harden-database-roles",
         "check",
         "test",
         "build",
@@ -200,6 +201,11 @@ switch ($Task) {
             (Join-Path $PSScriptRoot "migrate_dpapi_machine_scope.py")
         ) $RepoRoot
     }
+    "harden-database-roles" {
+        Invoke-Checked $VenvPython @(
+            (Join-Path $PSScriptRoot "provision_database_roles.py")
+        ) $RepoRoot
+    }
     "check" {
         Invoke-Checked $VenvPython @("-m", "ruff", "check", "app", "tests") $ApiRoot
         Invoke-Checked $VenvPython @("-m", "mypy", "app") $ApiRoot
@@ -209,6 +215,7 @@ switch ($Task) {
             "tools\managed_process_wrapper.py",
             "tools\web_watchdog.py",
             "tools\migrate_dpapi_machine_scope.py"
+            "tools\provision_database_roles.py"
         ) $RepoRoot
         Invoke-Checked "npm.cmd" @("run", "lint") $WebRoot
         Invoke-Checked "npm.cmd" @("run", "typecheck") $WebRoot

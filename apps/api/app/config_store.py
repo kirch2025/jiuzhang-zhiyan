@@ -35,6 +35,7 @@ class EncryptedBootstrapStore:
         default_dir = Path(__file__).resolve().parents[3] / "var" / "config"
         configured_dir = config_dir or Path(os.getenv("JIUZHANG_CONFIG_DIR", default_dir))
         self._path = configured_dir / "bootstrap-config.json"
+        self._migration_path = configured_dir / "database-migration.json"
         self._data_sources_path = configured_dir / "data-sources.json"
         self._ai_model_path = configured_dir / "ai-model.json"
         self._automation_path = configured_dir / "automation-schedule.json"
@@ -91,6 +92,27 @@ class EncryptedBootstrapStore:
         if stored is None:
             return None
         config, _ = stored
+        payload = config.model_dump(mode="json")
+        payload["password"] = config.password.get_secret_value()
+        return payload
+
+    def save_migration_database(self, config: DatabaseConnectionInput) -> None:
+        payload = config.model_dump(mode="json")
+        payload["password"] = config.password.get_secret_value()
+        self._write_encrypted(self._migration_path, payload)
+
+    def raw_migration_database(self) -> dict[str, Any] | None:
+        stored = self._read_encrypted(
+            self._migration_path,
+            "无法读取已加密的数据库迁移配置",
+        )
+        if stored is None:
+            return None
+        plaintext, _ = stored
+        try:
+            config = DatabaseConnectionInput.model_validate_json(plaintext)
+        except ValueError as exc:
+            raise ConfigStoreError("已保存的数据库迁移配置格式无效") from exc
         payload = config.model_dump(mode="json")
         payload["password"] = config.password.get_secret_value()
         return payload

@@ -223,6 +223,24 @@ def test_encrypted_store_never_returns_password(tmp_path: Path) -> None:
     assert "never-return-this" not in (tmp_path / "bootstrap-config.json").read_text("utf-8")
 
 
+def test_migration_database_credential_is_separate_and_encrypted(tmp_path: Path) -> None:
+    store = EncryptedBootstrapStore(tmp_path, Fernet.generate_key().decode("ascii"))
+    config = DatabaseConnectionInput(
+        host="postgres.internal",
+        username="jiuzhang_migrator",
+        password="migration-password-never-returned",
+        database="jiuzhang_zhiyan",
+    )
+
+    store.save_migration_database(config)
+
+    raw = store.raw_migration_database()
+    assert raw is not None
+    assert raw["username"] == "jiuzhang_migrator"
+    encrypted = (tmp_path / "database-migration.json").read_text("utf-8")
+    assert "migration-password-never-returned" not in encrypted
+
+
 def test_empty_database_state(tmp_path: Path) -> None:
     store = EncryptedBootstrapStore(tmp_path, Fernet.generate_key().decode("ascii"))
     app.dependency_overrides[get_store] = lambda: store

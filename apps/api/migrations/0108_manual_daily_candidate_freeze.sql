@@ -35,3 +35,4 @@ ALTER TABLE manual_trade_fill
 
 COMMENT ON TABLE manual_daily_candidate_freeze IS
     'One immutable screener run selected for a manual account trade date. Later research runs cannot silently replace the daily execution evidence.';
+

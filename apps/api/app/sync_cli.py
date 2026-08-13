@@ -183,8 +183,9 @@ def main() -> int:
         return 0 if run and run["status"] == "succeeded" else 1
 
     if args.migrate_only:
-        with open_database(store, database_config) as connection:
-            applied = apply_migrations(connection)
+        migration_config = database_config or store.raw_migration_database()
+        with open_database(store, migration_config) as connection:
+            applied = apply_migrations(connection, allow_changes=True)
         print(json.dumps({"status": "ok", "applied_migrations": applied}, ensure_ascii=False))
         return 0
 
