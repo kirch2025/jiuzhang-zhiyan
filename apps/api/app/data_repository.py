@@ -1,16 +1,16 @@
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 
-import psycopg
 from psycopg.types.json import Jsonb
 
 from .data_quality import QualityIssue
+from .persistence import governed_json_value as _json_safe
+from .sync_job_repository import SyncJobRepository
 
 QUARANTINED_SUPPLIER_REASONS = frozenset(
     {
@@ -19,27 +19,6 @@ QUARANTINED_SUPPLIER_REASONS = frozenset(
         "SUPPLIER_SHAREHOLDER_COUNT_MISSING",
     }
 )
-
-
-def _json_safe(value: Any) -> Any:
-    """Convert governed persistence payloads without losing Decimal precision."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, Decimal):
-        return format(value, "f")
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if isinstance(value, UUID):
-        return str(value)
-    if isinstance(value, Enum):
-        return _json_safe(value.value)
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        return [_json_safe(item) for item in sorted(value, key=str)]
-    raise TypeError(f"Unsupported governed JSON value: {type(value).__name__}")
 
 
 def quality_issue_disposition(
@@ -97,10 +76,7 @@ def _canonical_json(value: dict[str, Any]) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
-class DataRepository:
-    def __init__(self, connection: psycopg.Connection[dict[str, Any]]) -> None:
-        self.connection = connection
-
+class DataRepository(SyncJobRepository):
     def intraday_timeseries_readiness(self) -> dict[str, Any]:
         summary = self.connection.execute(
             """
@@ -175,65 +151,6 @@ class DataRepository:
             "retention_policies": list(retention),
             "latest_run": latest_run,
         }
-
-    def create_job(self, job_type: str, parameters: dict[str, Any]) -> UUID:
-        job_id = uuid4()
-        self.connection.execute(
-            """
-            insert into sync_job(id, job_type, status, parameters)
-            values (%s, %s, 'queued', %s)
-            """,
-            (job_id, job_type, Jsonb(_json_safe(parameters))),
-        )
-        self.connection.commit()
-        return job_id
-
-    def mark_job_running(self, job_id: UUID) -> None:
-        self.connection.execute(
-            """
-            update sync_job
-            set status = 'running', started_at = now(), error_message = null
-            where id = %s
-            """,
-            (job_id,),
-        )
-        self.connection.commit()
-
-    def complete_job(
-        self,
-        job_id: UUID,
-        status: str,
-        result: dict[str, Any] | None = None,
-        error_message: str | None = None,
-    ) -> None:
-        self.connection.execute(
-            """
-            update sync_job
-            set status = %s,
-                result = %s,
-                error_message = %s,
-                completed_at = now()
-            where id = %s
-            """,
-            (
-                status,
-                Jsonb(_json_safe(result)) if result is not None else None,
-                error_message,
-                job_id,
-            ),
-        )
-        self.connection.commit()
-
-    def get_job(self, job_id: UUID) -> dict[str, Any] | None:
-        return self.connection.execute(
-            """
-            select id, job_type, status, parameters, result, error_message,
-                   requested_at, started_at, completed_at
-            from sync_job
-            where id = %s
-            """,
-            (job_id,),
-        ).fetchone()
 
     def security_recent_trade_dates(self, ts_code: str, cutoff: date, limit: int) -> list[date]:
         rows = self.connection.execute(

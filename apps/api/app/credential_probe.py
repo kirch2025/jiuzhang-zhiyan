@@ -1,6 +1,6 @@
 import httpx
 
-from .schemas import AiModelInput, CredentialTestResult, DataSourcesInput
+from .system_settings_schemas import AiModelInput, CredentialTestResult, DataSourcesInput
 
 TUSHARE_ENDPOINT = "http://api.tushare.pro"
 

@@ -16,12 +16,11 @@ from .data_sync import FoundationSyncService
 from .database import DatabaseUnavailableError, open_database
 from .migrations import MigrationError, apply_migrations
 from .schemas import (
-    AutomationScheduleInput,
-    AutomationScheduleState,
     DailyWorkflowRequest,
     MarketEvidenceDataset,
     MarketEvidenceSyncRequest,
 )
+from .system_settings_schemas import AutomationScheduleInput, AutomationScheduleState
 
 logger = logging.getLogger(__name__)
 

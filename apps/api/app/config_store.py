@@ -8,7 +8,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel
 
 from .key_provider import KeyProviderError, MasterKeyProvider
-from .schemas import (
+from .system_settings_schemas import (
     AiModelInput,
     AiModelState,
     AutomationScheduleInput,

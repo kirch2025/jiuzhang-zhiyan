@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from app.config_store import EncryptedBootstrapStore
 from app.migrations import verify_migrations
-from app.schemas import DatabaseConnectionInput
+from app.system_settings_schemas import DatabaseConnectionInput
 
 ROLE_LOCK_ID = 932_028_002
 APP_ROLE = "jiuzhang_app"

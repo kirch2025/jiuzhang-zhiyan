@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import "./login.css";
 import { ApplicationAuthGate } from "./components/ApplicationAuthGate";
 
 export const metadata: Metadata = {

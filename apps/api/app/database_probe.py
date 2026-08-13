@@ -2,7 +2,7 @@ from collections.abc import Callable
 
 import psycopg
 
-from .schemas import ConnectionTestResult, DatabaseConnectionInput
+from .system_settings_schemas import ConnectionTestResult, DatabaseConnectionInput
 
 
 def test_database_connection(
