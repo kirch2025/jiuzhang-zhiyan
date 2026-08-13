@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 from .config_store import EncryptedBootstrapStore
 from .daily_workflow_service import DailyWorkflowService
 from .data_sync import FoundationSyncService
-from .database import DatabaseUnavailableError, open_database
+from .database import DatabaseUnavailableError, close_database_pools, open_database
+from .domain_job_dispatcher import execute_domain_job
+from .durable_task_queue import DOMAIN_JOB_TYPES
 from .migrations import MigrationError, apply_migrations
 from .model_research_service import ModelResearchService
 from .schemas import (
@@ -27,7 +29,7 @@ from .schemas import (
     ReferenceBackfillRequest,
 )
 
-SUPPORTED_JOB_TYPES = frozenset(
+SUPPORTED_JOB_TYPES = DOMAIN_JOB_TYPES | frozenset(
     {
         "foundation_sync",
         "daily_backfill",
@@ -43,6 +45,17 @@ RUN_ROOT = Path(__file__).resolve().parents[3] / "var" / "run"
 HEARTBEAT_PATH = RUN_ROOT / "sync-worker.heartbeat.json"
 POLL_SECONDS = 3.0
 DEFAULT_TIMEOUT_SECONDS = 3600
+logger = logging.getLogger("jiuzhang.worker")
+
+
+def _log_event(event: str, **detail: object) -> None:
+    logger.info(
+        json.dumps(
+            {"event": event, "service": "sync-worker", **detail},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )
 
 
 def read_worker_heartbeat() -> dict[str, Any]:
@@ -132,6 +145,9 @@ def _execute_job(job: dict[str, Any]) -> None:
     job_id = UUID(str(job["id"]))
     parameters = dict(job.get("parameters") or {})
     job_type = str(job["job_type"])
+    if job_type in DOMAIN_JOB_TYPES:
+        execute_domain_job(job_id, job_type, parameters)
+        return
     if job_type == "model_research_challenge":
         ModelResearchService(store=EncryptedBootstrapStore()).run_job(job_id)
         return
@@ -242,6 +258,7 @@ def main() -> int:
             continue
 
         job_id = UUID(str(job["id"]))
+        job_type = str(job["job_type"])
         job_parameters = dict(job.get("parameters") or {})
         job_timeout_seconds = min(
             timeout_seconds,
@@ -249,21 +266,39 @@ def main() -> int:
         )
         process = multiprocessing.Process(target=_execute_job, args=(job,))
         process.start()
+        _log_event(
+            "durable_job_started",
+            job_id=str(job_id),
+            job_type=job_type,
+            child_pid=process.pid,
+            timeout_seconds=job_timeout_seconds,
+        )
         deadline = time.monotonic() + job_timeout_seconds
         while process.is_alive() and not stopping and time.monotonic() < deadline:
             _write_heartbeat(state="running", job_id=job_id)
             process.join(timeout=POLL_SECONDS)
+        worker_outcome = "completed"
         if process.is_alive():
             process.terminate()
             process.join(timeout=10)
+            worker_outcome = "timed_out"
             _fail_job(
                 job_id,
                 f"任务超过硬时限 {job_timeout_seconds} 秒，工作进程已终止",
             )
         elif process.exitcode not in {0, None}:
+            worker_outcome = "process_failed"
             _fail_job(job_id, f"同步工作进程异常退出，代码 {process.exitcode}")
+        _log_event(
+            "durable_job_process_finished",
+            job_id=str(job_id),
+            job_type=job_type,
+            outcome=worker_outcome,
+            exit_code=process.exitcode,
+        )
         _write_heartbeat(state="idle")
 
+    close_database_pools()
     HEARTBEAT_PATH.unlink(missing_ok=True)
     return 0
 

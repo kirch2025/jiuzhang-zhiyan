@@ -89,6 +89,8 @@
 | [73-INTRADAY-TEMPORAL-SEMANTICS-GOVERNANCE.md](./73-INTRADAY-TEMPORAL-SEMANTICS-GOVERNANCE.md) | 盘中与收盘的交易日历、交易会话、快照状态、新鲜度四重判定及跨模块统一验收规范 |
 | [86-RESEARCH-ASSET-LIFECYCLE-GOVERNANCE.md](./86-RESEARCH-ASSET-LIFECYCLE-GOVERNANCE.md) | 因子、模型、策略、组合规则、回测与诊断的统一资产台账、生命周期冻结、证据指纹、血缘和唯一生产发布指针 |
 
+| [87-PRODUCTION-HARDENING-BASELINE.md](./87-PRODUCTION-HARDENING-BASELINE.md) | PostgreSQL最小权限、模型制品固定、真实集成与浏览器测试、模块拆分、耐久Worker、连接池、请求ID和运行指标基线；数据库备份/PITR按本轮指令明确省略 |
+
 ## 3. 已确认的顶层结论
 
 1. 产品名称为 **九章智研**。

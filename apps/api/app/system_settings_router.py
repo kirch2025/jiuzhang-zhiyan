@@ -7,9 +7,15 @@ from .access_control import access_policy_state
 from .automation_scheduler import daily_sync_scheduler
 from .config_store import ConfigStoreError, EncryptedBootstrapStore
 from .credential_probe import probe_akshare, probe_mimo, probe_tdx, probe_tushare
-from .database import DatabaseUnavailableError, open_database
+from .database import (
+    DatabaseUnavailableError,
+    close_database_pools,
+    database_pool_snapshot,
+    open_database,
+)
 from .database_probe import test_database_connection
 from .dependencies import get_store
+from .observability import runtime_metrics
 from .system_settings_schemas import (
     AccessPolicyState,
     AiModelInput,
@@ -22,6 +28,7 @@ from .system_settings_schemas import (
     DatabaseConnectionState,
     DataSourcesInput,
     DataSourcesState,
+    OperationsMetricsState,
     ReadinessResult,
     TdxConnectivityState,
 )
@@ -62,6 +69,43 @@ def readiness(
         ) from exc
 
 
+@router.get("/api/v1/system/metrics", response_model=OperationsMetricsState)
+def operations_metrics(
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> OperationsMetricsState:
+    durable_queue = {"queued": 0, "running": 0, "failed_24h": 0}
+    database_available = False
+    try:
+        if store.state().configured:
+            with open_database(store) as connection:
+                counts = connection.execute(
+                    """
+                    select count(*) filter (where status='queued')::integer as queued,
+                           count(*) filter (where status='running')::integer as running,
+                           count(*) filter (
+                               where status='failed'
+                                 and completed_at >= clock_timestamp() - interval '24 hours'
+                           )::integer as failed_24h
+                    from sync_job
+                    """
+                ).fetchone()
+            if counts is not None:
+                durable_queue = {
+                    "queued": int(counts["queued"] or 0),
+                    "running": int(counts["running"] or 0),
+                    "failed_24h": int(counts["failed_24h"] or 0),
+                }
+            database_available = True
+    except (ConfigStoreError, DatabaseUnavailableError, psycopg.Error):
+        database_available = False
+    return OperationsMetricsState(
+        **runtime_metrics.snapshot(),
+        database_pool=database_pool_snapshot(),
+        durable_queue=durable_queue,
+        database_available=database_available,
+    )
+
+
 @router.get("/api/v1/system/database", response_model=DatabaseConnectionState)
 def database_state(
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
@@ -94,6 +138,7 @@ def database_save(
     try:
         previous = store.state()
         result = store.save_database(config)
+        close_database_pools()
         changed = [
             field
             for field in ("host", "port", "username", "database", "sslmode")

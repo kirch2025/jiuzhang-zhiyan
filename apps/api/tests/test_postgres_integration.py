@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app.config_store import EncryptedBootstrapStore
+from app.database import close_database_pools, database_pool_snapshot, open_database
 from app.migrations import apply_migrations, verify_migrations
 
 pytestmark = pytest.mark.postgres_integration
@@ -147,3 +148,34 @@ def test_runtime_role_is_read_only_for_schema_and_release_governance() -> None:
     assert privileges["schema_create"] is False
     assert privileges["migration_insert"] is False
     assert privileges["release_insert"] is False
+
+
+def test_runtime_connections_are_reused_through_the_bounded_pool() -> None:
+    store = EncryptedBootstrapStore()
+    _required_config(store, migration=False)
+    close_database_pools()
+    try:
+        with open_database(store) as connection:
+            first = connection.execute("select current_user as role_name").fetchone()
+        with open_database(store) as connection:
+            second = connection.execute("select current_user as role_name").fetchone()
+        snapshot = database_pool_snapshot()
+    finally:
+        close_database_pools()
+
+    assert first is not None and first["role_name"] == "jiuzhang_app"
+    assert second is not None and second["role_name"] == "jiuzhang_app"
+    assert snapshot["pool_count"] == 1
+    assert 1 <= snapshot["pool_size"] <= 8
+
+
+def test_database_query_errors_remain_typed_and_are_not_masked_as_connectivity() -> None:
+    store = EncryptedBootstrapStore()
+    _required_config(store, migration=False)
+    close_database_pools()
+    try:
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            with open_database(store) as connection:
+                connection.execute("select * from table_that_must_not_exist")
+    finally:
+        close_database_pools()

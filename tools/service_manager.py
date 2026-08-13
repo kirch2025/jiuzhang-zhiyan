@@ -652,6 +652,8 @@ def main() -> int:
                 if name in {"api", "worker"}
                 else None
             )
+            if environment is not None:
+                environment["JIUZHANG_DB_APPLICATION_NAME"] = f"jiuzhang-{name}"
             was_started = start_service(
                 registered[name],
                 args.health_timeout_seconds,

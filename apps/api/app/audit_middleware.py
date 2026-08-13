@@ -56,12 +56,15 @@ class AuditTrailMiddleware(BaseHTTPMiddleware):
         duration = Decimal(str(round((time.perf_counter() - started) * 1000, 2)))
         category, action, target_type = classify_operation(path)
         detail = getattr(request.state, "audit_detail", {})
+        request_id = getattr(request.state, "request_id", None)
         target_id = getattr(request.state, "audit_target_id", None)
         data_cutoff = getattr(request.state, "audit_data_cutoff", None)
         run_id = getattr(request.state, "audit_run_id", None)
         model_version = getattr(request.state, "audit_model_version", None)
         if not isinstance(detail, dict):
             detail = {}
+        if isinstance(request_id, str):
+            detail = {**detail, "request_id": request_id}
         if not isinstance(data_cutoff, date):
             data_cutoff = None
         if not isinstance(run_id, UUID):

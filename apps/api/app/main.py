@@ -1,6 +1,7 @@
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
@@ -8,7 +9,6 @@ from uuid import UUID
 
 import psycopg
 from fastapi import (
-    BackgroundTasks,
     Depends,
     FastAPI,
     HTTPException,
@@ -72,8 +72,9 @@ from .daily_workflow_service import DailyWorkflowError, DailyWorkflowService
 from .data_repository import DataRepository
 from .data_sources.base import DataSourceError
 from .data_sync import DataSyncError, FoundationSyncService
-from .database import DatabaseUnavailableError, open_database
+from .database import DatabaseUnavailableError, close_database_pools, open_database
 from .dependencies import get_store
+from .durable_task_queue import enqueue_domain_run
 from .executable_portfolio_service import (
     ExecutablePortfolioConfig,
     ExecutablePortfolioError,
@@ -139,6 +140,7 @@ from .model_horizon_stability_service import (
     ModelHorizonStabilityService,
 )
 from .model_research_service import ModelResearchError, ModelResearchService
+from .observability import RequestContextMiddleware
 from .portfolio_nav_service import (
     PortfolioNavConfig,
     PortfolioNavError,
@@ -400,6 +402,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     finally:
         intraday_market_scheduler.stop()
         daily_sync_scheduler.stop()
+        close_database_pools()
 
 
 app = FastAPI(
@@ -414,11 +417,13 @@ app.add_middleware(
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT"],
-    allow_headers=["Content-Type", "X-Jiuzhang-CSRF-Token"],
+    allow_headers=["Content-Type", "X-Jiuzhang-CSRF-Token", "X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Jiuzhang-Audit-Event"],
 )
 app.add_middleware(AccessBoundaryMiddleware)
 app.add_middleware(AuditTrailMiddleware)
 app.add_middleware(AuthenticationMiddleware)
+app.add_middleware(RequestContextMiddleware)
 app.include_router(system_settings_router)
 
 market_index_service = MarketIndexService()
@@ -2396,23 +2401,22 @@ def market_trading_halts(
 )
 def calculate_factors(
     request: FactorCalculationRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = FactorCalculationService(store=store)
     try:
         run_id = service.prepare(request.start_date, request.end_date)
+        enqueue_domain_run(
+            store=store,
+            job_type="factor_calculation",
+            run_id=run_id,
+            parameters={"start_date": request.start_date, "end_date": request.end_date},
+        )
     except (DatabaseUnavailableError, MigrationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(
-        service.run,
-        run_id,
-        request.start_date,
-        request.end_date,
-    )
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -2586,23 +2590,22 @@ def factor_snapshot_series(
 )
 def calculate_factor_research(
     request: FactorResearchRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = FactorResearchService(store=store)
     try:
         run_id = service.prepare(request.start_date, request.end_date)
+        enqueue_domain_run(
+            store=store,
+            job_type="factor_research",
+            run_id=run_id,
+            parameters={"start_date": request.start_date, "end_date": request.end_date},
+        )
     except (DatabaseUnavailableError, MigrationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(
-        service.run,
-        run_id,
-        request.start_date,
-        request.end_date,
-    )
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -2836,13 +2839,18 @@ def _linear_model_config(request: LinearModelRequest) -> LinearModelConfig:
 )
 def calculate_linear_model(
     request: LinearModelRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = LinearFactorModelService(store=store)
     config = _linear_model_config(request)
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="linear_model",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         DatabaseUnavailableError,
         MigrationError,
@@ -2852,7 +2860,6 @@ def calculate_linear_model(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -3036,13 +3043,18 @@ def _turnover_control_config(
 )
 def calculate_turnover_control(
     request: TurnoverControlRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = TurnoverControlService(store=store)
     config = _turnover_control_config(request)
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="turnover_control",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         DatabaseUnavailableError,
         MigrationError,
@@ -3052,7 +3064,6 @@ def calculate_turnover_control(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -3199,13 +3210,18 @@ def _score_stability_config(
 )
 def calculate_score_stability(
     request: ScoreStabilityRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = ScoreStabilityService(store=store)
     config = _score_stability_config(request)
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="score_stability",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         DatabaseUnavailableError,
         MigrationError,
@@ -3215,7 +3231,6 @@ def calculate_score_stability(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -3366,13 +3381,18 @@ def _executable_portfolio_config(
 )
 def calculate_executable_portfolio(
     request: ExecutablePortfolioRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = ExecutablePortfolioService(store=store)
     config = _executable_portfolio_config(request)
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="executable_portfolio",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         DatabaseUnavailableError,
         ExecutablePortfolioError,
@@ -3382,7 +3402,6 @@ def calculate_executable_portfolio(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -3539,7 +3558,6 @@ def executable_portfolio_orders(
 )
 def calculate_terminal_positions(
     request: TerminalPositionRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = TerminalPositionService(store=store)
@@ -3549,6 +3567,12 @@ def calculate_terminal_positions(
     )
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="terminal_positions",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         DatabaseUnavailableError,
         MigrationError,
@@ -3558,7 +3582,6 @@ def calculate_terminal_positions(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -3669,7 +3692,6 @@ def terminal_position_retries(
 )
 def calculate_portfolio_nav(
     request: PortfolioNavRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = PortfolioNavService(store=store)
@@ -3679,6 +3701,12 @@ def calculate_portfolio_nav(
     )
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="portfolio_nav",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         DatabaseUnavailableError,
         MigrationError,
@@ -3688,7 +3716,6 @@ def calculate_portfolio_nav(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -3844,7 +3871,6 @@ def portfolio_nav_corporate_actions(
 )
 def calculate_broker_execution(
     request: BrokerExecutionRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = BrokerExecutionService(store=store)
@@ -3858,6 +3884,12 @@ def calculate_broker_execution(
     )
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="broker_execution",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         BrokerExecutionError,
         DatabaseUnavailableError,
@@ -3867,7 +3899,6 @@ def calculate_broker_execution(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -4388,12 +4419,17 @@ def research_freshness(
     status_code=status.HTTP_202_ACCEPTED,
 )
 def calculate_research_advancement(
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = ResearchFreshnessService(store=store)
     try:
         run_id = service.prepare_advancement()
+        enqueue_domain_run(
+            store=store,
+            job_type="research_advancement",
+            run_id=run_id,
+            parameters={},
+        )
     except (
         DatabaseUnavailableError,
         MigrationError,
@@ -4403,7 +4439,6 @@ def calculate_research_advancement(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run_advancement, run_id)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -4433,12 +4468,17 @@ def research_advancement_run(
     status_code=status.HTTP_202_ACCEPTED,
 )
 def calculate_forward_advancement(
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = ForwardAdvancementService(store=store)
     try:
         run_id = service.prepare()
+        enqueue_domain_run(
+            store=store,
+            job_type="forward_advancement",
+            run_id=run_id,
+            parameters={},
+        )
     except (
         ForwardAdvancementError,
         DatabaseUnavailableError,
@@ -4448,7 +4488,6 @@ def calculate_forward_advancement(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -4527,13 +4566,18 @@ def forward_advancement_daily(
     status_code=status.HTTP_202_ACCEPTED,
 )
 def calculate_forward_stability(
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = ForwardStabilityService(store=store)
     config = ForwardStabilityConfig()
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="forward_stability",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         ForwardStabilityError,
         DatabaseUnavailableError,
@@ -4543,7 +4587,6 @@ def calculate_forward_stability(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -4639,7 +4682,6 @@ def forward_stability_drifts(
 )
 def calculate_risk_monitor(
     request: RiskMonitorRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = RiskMonitorService(store=store)
@@ -4657,6 +4699,12 @@ def calculate_risk_monitor(
     )
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="risk_monitor",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (
         RiskMonitorError,
         DatabaseUnavailableError,
@@ -4666,7 +4714,6 @@ def calculate_risk_monitor(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 
@@ -4801,7 +4848,6 @@ def risk_monitor_alert_summary(
 )
 def calculate_tradeability(
     request: TradeabilityCalculationRequest,
-    background_tasks: BackgroundTasks,
     store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
 ) -> FactorRunCreated:
     service = TradeabilityService(store=store)
@@ -4812,12 +4858,17 @@ def calculate_tradeability(
     )
     try:
         run_id = service.prepare(config)
+        enqueue_domain_run(
+            store=store,
+            job_type="tradeability",
+            run_id=run_id,
+            parameters=asdict(config),
+        )
     except (TradeabilityError, DatabaseUnavailableError, MigrationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
-    background_tasks.add_task(service.run, run_id, config)
     return FactorRunCreated(run_id=run_id, status="running")
 
 

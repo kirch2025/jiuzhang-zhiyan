@@ -13,8 +13,9 @@ from app.schemas import AiModelInput, DatabaseConnectionInput, DataSourcesInput
 
 def test_health() -> None:
     client = TestClient(app)
-    response = client.get("/health")
+    response = client.get("/health", headers={"X-Request-ID": "test-request-001"})
     assert response.status_code == 200
+    assert response.headers["X-Request-ID"] == "test-request-001"
     assert response.json() == {
         "status": "ok",
         "service": "jiuzhang-api",
@@ -68,6 +69,7 @@ def test_sprint_1b_routes_are_exposed() -> None:
 
     assert "/api/v1/system/data-sources/tdx-health" in paths
     assert "/api/v1/system/access-policy" in paths
+    assert "/api/v1/system/metrics" in paths
     assert "/api/v1/system/task-runner" in paths
     assert "/api/v1/research/snapshot/current" in paths
     assert "/api/v1/system/automation/daily-sync" in paths
@@ -204,6 +206,34 @@ def test_sprint_1b_routes_are_exposed() -> None:
     assert "/api/v1/market/securities/{ts_code}/financials" in paths
     assert "/api/v1/market/intraday/readiness" in paths
     assert "/api/v1/market/intraday/state" in paths
+
+
+def test_runtime_metrics_are_sanitized_and_reject_invalid_request_ids(tmp_path: Path) -> None:
+    store = EncryptedBootstrapStore(tmp_path, Fernet.generate_key().decode("ascii"))
+    app.dependency_overrides[get_store] = lambda: store
+    client = TestClient(app)
+    try:
+        response = client.get("/health", headers={"X-Request-ID": "not valid / secret"})
+        metrics = client.get("/api/v1/system/metrics")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.headers["X-Request-ID"] != "not valid / secret"
+    assert len(response.headers["X-Request-ID"]) == 32
+    assert metrics.status_code == 200
+    payload = metrics.json()
+    assert payload["request_count"] >= 2
+    assert payload["server_error_count"] >= 0
+    assert set(payload["database_pool"]) == {
+        "pool_count",
+        "pool_size",
+        "pool_available",
+        "requests_waiting",
+        "requests_errors",
+    }
+    assert payload["durable_queue"] == {"queued": 0, "running": 0, "failed_24h": 0}
+    assert payload["database_available"] is False
 
 
 def test_encrypted_store_never_returns_password(tmp_path: Path) -> None:

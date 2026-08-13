@@ -62,6 +62,16 @@ class ReadinessResult(HealthResult):
     checks: dict[str, ReadinessState]
 
 
+class OperationsMetricsState(BaseModel):
+    request_count: int
+    server_error_count: int
+    average_duration_ms: float
+    maximum_duration_ms: float
+    database_pool: dict[str, int]
+    durable_queue: dict[str, int]
+    database_available: bool
+
+
 class AccessPolicyState(BaseModel):
     mode: Literal["local_trusted", "operator_token"]
     operator_token_configured: bool
