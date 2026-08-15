@@ -30,11 +30,13 @@ type Overview = {
   open_quality_warning_count: number;
   action_required_quality_issue_count: number;
   review_required_quality_issue_count: number;
+  acknowledged_review_required_quality_issue_count: number;
   out_of_scope_quality_issue_count: number;
   open_quality_audit_count: number;
   quality_impacted_security_count: number;
   action_required_impacted_security_count: number;
   review_required_impacted_security_count: number;
+  acknowledged_review_impacted_security_count: number;
   last_sync_at: string | null;
   database_size_bytes: number;
 };
@@ -501,6 +503,7 @@ export function DataGovernanceWorkspace() {
     <AppShell active="数据治理">
       <main className="content governance-workspace dg-workspace market-research-terminal institutional-workspace">
         <ResearchPageHeader
+          showModelEvidence
           code="DATA GOVERNANCE · AUTHORITATIVE EVIDENCE"
           title="数据治理"
           description="管理多源采集、质量门禁、标准权威层与研究证据血缘；任何异常、降级和范围外处置均保留审计轨迹。"
@@ -547,9 +550,9 @@ export function DataGovernanceWorkspace() {
             <p>影响 {formatNumber(overview?.action_required_impacted_security_count)} 只证券</p>
           </article>
           <article className={qualityDispositionSummary.reviewRequired ? "needs-review" : "is-clear"}>
-            <span>待复核队列</span>
-            <strong>{formatNumber(qualityDispositionSummary.reviewRequired)}</strong>
-            <p>涉及 {formatNumber(overview?.review_required_impacted_security_count)} 只证券</p>
+            <span>待复核 / 已复核隔离</span>
+            <strong>{formatNumber(qualityDispositionSummary.reviewRequired)} / {formatNumber(overview?.acknowledged_review_required_quality_issue_count)}</strong>
+            <p>开放涉及 {formatNumber(overview?.review_required_impacted_security_count)} 只；已复核涉及 {formatNumber(overview?.acknowledged_review_impacted_security_count)} 只证券</p>
           </article>
           <article className={jobSummary.currentFailed ? "needs-attention" : jobSummary.running ? "is-running" : "is-clear"}>
             <span>运行任务 / 当前失败</span>
@@ -573,7 +576,7 @@ export function DataGovernanceWorkspace() {
               <div><span>最近30批标准化验收率</span><strong>{batchSummary.acceptanceRate === null ? "—" : `${batchSummary.acceptanceRate.toFixed(2)}%`}</strong><small>{formatNumber(batchSummary.accepted)} / {formatNumber(batchSummary.candidates)} 标准化候选</small></div>
               <div><span>当前范围开放审计</span><strong>{formatNumber(overview?.open_quality_issues)}</strong><small>只统计当前研究范围，不把范围外记录混入分母</small></div>
               <div><span>权威库占用</span><strong>{formatBytes(overview?.database_size_bytes)}</strong><small>容量只描述规模，不代表数据质量</small></div>
-              <div><span>范围外审计留痕</span><strong>{formatNumber(overview?.out_of_scope_quality_issue_count)}</strong><small>保留原始记录、处置理由与审计时间</small></div>
+              <div><span>已复核隔离</span><strong>{formatNumber(overview?.acknowledged_review_required_quality_issue_count)}</strong><small>保留原始记录、复核结论与隔离边界</small></div>
             </div>
             <div className="dg-posture-foot">
               <p>局部阻断必须修复并重验；待复核允许隔离或降级；范围外数据不进入一期验收分母。</p>
@@ -694,7 +697,7 @@ export function DataGovernanceWorkspace() {
               <div><span>ACTION REQUIRED</span><strong>{formatNumber(qualityDispositionSummary.actionRequired)}</strong></div>
               <div><span>REVIEW REQUIRED</span><strong>{formatNumber(qualityDispositionSummary.reviewRequired)}</strong></div>
               <div><span>OUT OF SCOPE</span><strong>{formatNumber(overview?.out_of_scope_quality_issue_count)}</strong></div>
-              <p>局部阻断必须以权威证据修复并重验；待复核项允许字段隔离或降级使用。开放数量不是系统故障数，不为清零而删除或伪修复。</p>
+              <p>已复核隔离 {formatNumber(overview?.acknowledged_review_required_quality_issue_count)} 条；原始证据仍可通过 acknowledged 状态查询，范围外审计继续单列。局部阻断必须修复重验，不能为清零删除或伪修复。</p>
             </div>
             <div className="dg-quality-body">
               <section className="dg-quality-ranking" aria-label="按数据集汇总的开放质量问题">

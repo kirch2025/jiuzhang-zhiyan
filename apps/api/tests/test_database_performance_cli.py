@@ -3,6 +3,7 @@ from app.database_performance_cli import (
     STATEMENT_METRICS_SQL,
     plan_summary,
     safe_ratio,
+    statistics_attention,
 )
 
 
@@ -51,3 +52,21 @@ def test_statement_metrics_do_not_export_query_text() -> None:
     assert "total_exec_time" in STATEMENT_METRICS_SQL
     assert "temp_blks_written" in STATEMENT_METRICS_SQL
     assert "query," not in STATEMENT_METRICS_SQL
+
+
+def test_statistics_attention_flags_large_never_analyzed_relation() -> None:
+    result = statistics_attention(
+        [
+            {
+                "relname": "daily_bar",
+                "total_bytes": 1024 * 1024 * 1024,
+                "estimated_rows": 5543,
+                "modified_since_analyze": 0,
+                "last_analyze": None,
+                "last_autoanalyze": None,
+            }
+        ]
+    )
+
+    assert result[0]["relation"] == "daily_bar"
+    assert result[0]["status"] == "never_analyzed"

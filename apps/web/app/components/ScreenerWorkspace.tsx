@@ -9,7 +9,7 @@ import {
   type SecuritySelection,
 } from "./SecurityResearchDrawer";
 import { ManualTradeWorkbench } from "./QuantCommandCenter";
-import { useTargetQuotes } from "./useTargetQuotes";
+import { targetQuoteFreshnessLabel, useTargetQuotes } from "./useTargetQuotes";
 
 const API_BASE = "/api/v1";
 
@@ -73,8 +73,34 @@ type Configuration = {
   mandatory_gates: string[];
   scoring_boundary: string;
   primary_model: string;
+  primary_model_state: {
+    algorithm_code: "lightgbm_lambdarank";
+    designated_role: "primary_ranking";
+    registry_role: "champion" | "challenger" | null;
+    research_status: "active_baseline" | "research_ready" | "paused" | null;
+    candidate_model_run_id: string | null;
+    candidate_model_version: string | null;
+    candidate_artifact_status: "research_candidate" | "released" | "retired" | null;
+    release_status: "released" | "not_released";
+    active_for_ranking: boolean;
+    release_version: string | null;
+    released_model_run_id: string | null;
+    effective_from: string | null;
+    usage_scope: "research_candidate_ranking";
+    automatic_execution_allowed: false;
+  };
   auxiliary_models: string[];
   ranking_policy_version: string;
+};
+
+type ApiErrorBody = {
+  detail?:
+    | string
+    | {
+        code?: string;
+        message?: string;
+        request_id?: string | null;
+      };
 };
 
 type IndustryLeader = {
@@ -308,6 +334,83 @@ type FinancialQuality = {
   }>;
 };
 
+type AiCandidateReview = {
+  id: string;
+  screener_run_id: string;
+  status: "succeeded";
+  source_candidate_count: number;
+  target_count: number;
+  retained_count: number;
+  as_of_date: string;
+  factor_trade_date: string;
+  ranking_model: string;
+  ranking_policy_version: string;
+  provider: string;
+  model_id: string;
+  prompt_version: string;
+  evidence_hash: string;
+  candidate_fingerprint: string | null;
+  output_hash: string;
+  summary: string;
+  policy_evidence_status: "unavailable" | "partial" | "available";
+  requested_at: string;
+  completed_at: string;
+  reused_from_review_id: string | null;
+  manual_only: true;
+  automatic_execution_allowed: false;
+  result_boundary: string;
+  reliability: {
+    status: "stable" | "observing" | "degraded";
+    sample_size: number;
+    succeeded_count: number;
+    failed_count: number;
+    consecutive_failure_count: number;
+    success_ratio: string | number;
+    target_success_ratio: string | number;
+    minimum_sample_size: number;
+    last_attempt_status: "succeeded" | "failed" | null;
+    last_attempt_at: string | null;
+    last_error: string | null;
+    gate_passed: boolean;
+    version_scope: string;
+  };
+  items: Array<{
+    original_rank: number;
+    review_rank: number | null;
+    ts_code: string;
+    name: string;
+    industry: string | null;
+    decision: "retain" | "watch" | "drop" | "insufficient";
+    confidence: "high" | "medium" | "low";
+    positive_evidence: string[];
+    negative_evidence: string[];
+    conflicts: string[];
+    missing_evidence: string[];
+    rationale: string;
+    evidence_references: string[];
+    policy_evidence_status: "unavailable" | "partial" | "available";
+  }>;
+};
+
+type AiReviewAttempt = {
+  screener_run_id: string;
+  status: "not_started" | "running" | "succeeded" | "failed";
+  attempt_id: string | null;
+  review_id: string | null;
+  target_count: number | null;
+  model_id: string | null;
+  prompt_version: string;
+  candidate_fingerprint: string | null;
+  requested_at: string | null;
+  completed_at: string | null;
+  elapsed_seconds: number;
+  error_message: string | null;
+  retryable: boolean;
+  reused: boolean;
+  reused_from_review_id: string | null;
+  reliability: AiCandidateReview["reliability"];
+};
+
 type ShareholderFactorReadiness = {
   status: "not_ready" | "research_only";
   universe_count: number;
@@ -362,20 +465,38 @@ const FINANCIAL_STATUS_LABELS: Record<
   unavailable: "尚未接入",
 };
 
+const AI_REVIEW_DECISION_LABELS: Record<
+  AiCandidateReview["items"][number]["decision"],
+  string
+> = {
+  retain: "保留复核",
+  watch: "继续观察",
+  drop: "本轮剔除",
+  insufficient: "证据不足",
+};
+
+const AI_REVIEW_CONFIDENCE_LABELS: Record<
+  AiCandidateReview["items"][number]["confidence"],
+  string
+> = {
+  high: "高置信",
+  medium: "中置信",
+  low: "低置信",
+};
+
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : "智能选股服务暂不可用";
 }
 
-function markdownCell(value: string | number | null | undefined): string {
-  if (value === null || value === undefined || value === "") return "—";
-  return String(value)
-    .replace(/\\/g, "\\\\")
-    .replace(/\|/g, "\\|")
-    .replace(/\r?\n/g, "<br>");
-}
-
-function signed(value: number, digits = 4): string {
-  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
+function apiErrorMessage(body: ApiErrorBody, fallback: string): string {
+  if (typeof body.detail === "string" && body.detail.trim()) return body.detail;
+  if (body.detail && typeof body.detail === "object") {
+    const message = body.detail.message?.trim() || fallback;
+    return body.detail.request_id
+      ? `${message} · 请求编号 ${body.detail.request_id}`
+      : message;
+  }
+  return fallback;
 }
 
 function modelDisplayName(value: string | undefined): string {
@@ -492,36 +613,27 @@ function shareholderCountTitle(item: Evaluation["items"][number]): string {
   return `最新${compactShareholderCount(item.shareholder_count_latest)}，上期${compactShareholderCount(item.shareholder_count_previous)}；${direction}。报告期${item.shareholder_count_report_period ?? "—"}，公告日${item.shareholder_count_announcement_date ?? "—"}；该证据不等同机构增减持`;
 }
 
-function downloadMarkdown(filename: string, content: string): void {
-  const url = URL.createObjectURL(
-    new Blob([`\uFEFF${content}`], { type: "text/markdown;charset=utf-8" }),
-  );
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
-}
-
 export function ScreenerWorkspace() {
   const [configuration, setConfiguration] = useState<Configuration>();
   const [factors, setFactors] = useState<FactorWeight[]>(DEFAULT_FACTORS);
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [neutralized, setNeutralized] = useState(true);
-  const [resultLimit, setResultLimit] = useState(50);
+  const [resultLimit, setResultLimit] = useState(20);
   const [evaluation, setEvaluation] = useState<Evaluation>();
   const [message, setMessage] = useState("正在装载受治理因子与统一研究快照");
   const [loading, setLoading] = useState(false);
   const [selection, setSelection] = useState<SecuritySelection>();
-  const [resultView, setResultView] = useState<"ranking" | "financial">("ranking");
+  const [resultView, setResultView] = useState<"ranking" | "ai_review" | "financial">("ranking");
   const [financialQuality, setFinancialQuality] = useState<FinancialQuality>();
   const [financialLoading, setFinancialLoading] = useState(false);
   const [financialMessage, setFinancialMessage] = useState("");
-  const [exportingMarkdown, setExportingMarkdown] = useState<
-    "ranking" | "financial" | null
-  >(null);
+  const [aiReview, setAiReview] = useState<AiCandidateReview>();
+  const [aiReviewAttempt, setAiReviewAttempt] = useState<AiReviewAttempt>();
+  const [aiReviewTarget, setAiReviewTarget] = useState(8);
+  const [aiReviewLoading, setAiReviewLoading] = useState(false);
+  const [aiReviewMessage, setAiReviewMessage] = useState("");
+  const [aiReviewElapsedSeconds, setAiReviewElapsedSeconds] = useState(0);
+  const [aiReviewStartedAt, setAiReviewStartedAt] = useState<number | null>(null);
   const [shareholderReadiness, setShareholderReadiness] =
     useState<ShareholderFactorReadiness>();
   const [activeTemplateCode, setActiveTemplateCode] = useState<string | null>(null);
@@ -541,8 +653,8 @@ export function ScreenerWorkspace() {
     fetch(`${API_BASE}/screener/configuration`)
       .then(async (response) => {
         if (!response.ok) {
-          const body = (await response.json().catch(() => ({}))) as { detail?: string };
-          throw new Error(body.detail || "选股配置读取失败");
+          const body = (await response.json().catch(() => ({}))) as ApiErrorBody;
+          throw new Error(apiErrorMessage(body, "选股配置读取失败"));
         }
         return response.json() as Promise<Configuration>;
       })
@@ -613,6 +725,18 @@ export function ScreenerWorkspace() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!aiReviewLoading || aiReviewStartedAt === null) return;
+    const updateElapsed = () => {
+      setAiReviewElapsedSeconds(
+        Math.max(0, Math.floor((Date.now() - aiReviewStartedAt) / 1000)),
+      );
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [aiReviewLoading, aiReviewStartedAt]);
+
   const definitionByCode = useMemo(
     () =>
       new Map(
@@ -637,6 +761,9 @@ export function ScreenerWorkspace() {
   );
   const evaluationDisabled = Boolean(
     !configuration || loading || industryLeaderBusy || activeTemplateBlocked,
+  );
+  const aiReviewBusy = Boolean(
+    aiReviewLoading || aiReviewAttempt?.status === "running",
   );
   const visibleTemplates = templates.filter(
     (template) => templateView === "all" || template.availability === templateView,
@@ -755,17 +882,22 @@ export function ScreenerWorkspace() {
           result_limit: resultLimit,
         }),
       });
-      const body = (await response.json().catch(() => ({}))) as
-        | Evaluation
-        | { detail?: string };
+      const body = (await response.json().catch(() => ({}))) as Evaluation | ApiErrorBody;
       if (!response.ok) {
-        throw new Error("detail" in body ? body.detail : "可信筛选执行失败");
+        throw new Error(
+          apiErrorMessage("detail" in body ? body : {}, "可信筛选执行失败"),
+        );
       }
       const next = body as Evaluation;
       setEvaluation(next);
       setResultView("ranking");
       setFinancialQuality(undefined);
       setFinancialMessage("");
+      setAiReview(undefined);
+      setAiReviewAttempt(undefined);
+      setAiReviewMessage("");
+      setAiReviewElapsedSeconds(0);
+      setAiReviewStartedAt(null);
       setMessage(
         `${next.ranking_mode === "lightgbm_primary" ? "LightGBM主模型排序" : "主模型不可用，已显式降级"} · ${next.profile.selected_count} 只候选 · 结果指纹 ${next.run_id.slice(0, 8)}`,
       );
@@ -903,180 +1035,118 @@ export function ScreenerWorkspace() {
     }
   }
 
-  function exportContext(current: Evaluation) {
-    const factorRows = factors.map((factor) => {
-      const definition = definitionByCode.get(factor.factor_code);
-      return `| ${markdownCell(definition?.factor_name ?? factor.factor_code)} | ${markdownCell(factor.factor_code)} | ${factor.weight}% | ${factor.orientation === "high" ? "高暴露优先" : "低暴露优先"} |`;
-    });
-    const filterSummary = [
-      `上市交易日 ≥ ${filters.minimum_listing_trade_days}`,
-      `交易所 ${filters.exchanges.join("/")}`,
-      filters.minimum_amount_yi === null ? null : `成交额 ≥ ${filters.minimum_amount_yi} 亿元`,
-      filters.minimum_market_value_yi === null ? null : `市值 ≥ ${filters.minimum_market_value_yi} 亿元`,
-      filters.maximum_market_value_yi === null ? null : `市值 ≤ ${filters.maximum_market_value_yi} 亿元`,
-      filters.maximum_pe_ttm === null ? null : `PE TTM ≤ ${filters.maximum_pe_ttm}`,
-      filters.minimum_dividend_yield_ttm === null ? null : `股息率 TTM ≥ ${filters.minimum_dividend_yield_ttm}%`,
-    ].filter((value): value is string => value !== null).join("；");
-    const generatedAt = new Intl.DateTimeFormat("zh-CN", {
-      dateStyle: "medium",
-      timeStyle: "medium",
-      hour12: false,
-    }).format(new Date());
-    const header = [
-      `> 导出时间：${generatedAt}  `,
-      `> 研究截止：${current.as_of_date}  `,
-      `> 因子交易日：${current.factor_trade_date}  `,
-      `> 运行 ID：${current.run_id}`,
-    ];
-    return { factorRows, filterSummary, header };
+  async function loadAiReviewStatus(current: Evaluation): Promise<AiReviewAttempt> {
+    const response = await authFetch(
+      `${API_BASE}/screener/evaluations/${current.run_id}/ai-review/status`,
+    );
+    const body = (await response.json().catch(() => ({}))) as AiReviewAttempt | ApiErrorBody;
+    if (!response.ok) {
+      throw new Error(apiErrorMessage("detail" in body ? body : {}, "AI复核运行状态读取失败"));
+    }
+    const next = body as AiReviewAttempt;
+    setAiReviewAttempt(next);
+    setAiReviewElapsedSeconds(next.elapsed_seconds);
+    return next;
   }
 
-  function exportRankingMarkdown() {
-    if (!evaluation || exportingMarkdown) return;
-    setExportingMarkdown("ranking");
+  async function loadAiReviewResult(current: Evaluation): Promise<AiCandidateReview> {
+    const response = await authFetch(
+      `${API_BASE}/screener/evaluations/${current.run_id}/ai-review`,
+    );
+    const body = (await response.json().catch(() => ({}))) as
+      | AiCandidateReview
+      | ApiErrorBody;
+    if (!response.ok) {
+      throw new Error(apiErrorMessage("detail" in body ? body : {}, "AI复核结果读取失败"));
+    }
+    const next = body as AiCandidateReview;
+    setAiReview(next);
+    setAiReviewTarget(next.target_count);
+    return next;
+  }
+
+  async function showAiReview() {
+    if (!evaluation) return;
+    setResultView("ai_review");
+    if (aiReviewLoading) return;
+    setAiReviewLoading(true);
+    setAiReviewMessage("正在读取当前候选池的AI二次复核运行状态");
     try {
-      const context = exportContext(evaluation);
-      const candidateRows = evaluation.items.map((item) => {
-        const exposures = Object.entries(item.factor_values)
-          .map(([code, value]) => `${definitionByCode.get(code as FactorCode)?.factor_name ?? code} ${signed(value, 2)}σ`)
-          .join("；");
-        const contributions = Object.entries(item.factor_contributions)
-          .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
-          .map(([code, value]) => `${definitionByCode.get(code as FactorCode)?.factor_name ?? code} ${signed(value, 2)}`)
-          .join("；");
-        const xgboost = item.challenger_scores?.algorithms?.xgboost_ranker;
-        return [
-          item.rank,
-          item.ts_code,
-          item.name,
-          item.industry ?? "未分类",
-          item.primary_model_score === null ? "降级" : `${item.primary_model_score.toFixed(1)}%`,
-          signed(item.auxiliary_factor_score),
-          item.close,
-          item.pct_change === null ? "—" : `${signed(Number(item.pct_change), 2)}%`,
-          `${formatNumber(item.amount_yi)} 亿`,
-          item.total_market_value_yi === null ? "—" : `${formatNumber(item.total_market_value_yi)} 亿`,
-          item.pe_ttm,
-          item.dividend_yield_ttm === null ? "—" : `${formatNumber(item.dividend_yield_ttm)}%`,
-          item.listing_trade_day_number,
-          exposures,
-          contributions,
-          xgboost ? `${Number(xgboost.universe_percentile).toFixed(1)}%` : "—",
-          shareholderCountText(item),
-          dragonTigerText(item),
-          brokerRecommendationText(item),
-          item.observation_signals.join("；") || "—",
-        ].map(markdownCell).join(" | ");
-      });
-      const report = [
-        "# 九章智研候选证券排名",
-        "",
-        ...context.header,
-        "",
-        "## 筛选与评分口径",
-        "",
-        `- 候选证券：${evaluation.items.length} 只`,
-        `- 市值中性化：${neutralized ? "已启用" : "未启用"}`,
-        `- 过滤条件：${context.filterSummary}`,
-        `- 评分边界：${evaluation.result_boundary}`,
-        `- 排序模型：${evaluation.ranking_model}`,
-        `- 排序模式：${evaluation.ranking_mode === "lightgbm_primary" ? "LightGBM主模型" : "线性因子显式降级"}`,
-        `- 主模型覆盖：${(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}%`,
-        ...(evaluation.ranking_fallback_reason ? [`- 降级原因：${evaluation.ranking_fallback_reason}`] : []),
-        "",
-        "| 因子 | 代码 | 原始权重 | 方向 |",
-        "|---|---|---:|---|",
-        ...context.factorRows,
-        "",
-        "## 候选证券排名",
-        "",
-        `| 排名 | 代码 | 名称 | 行业 | LightGBM主分位 | 辅助因子分 | 收盘价 | 涨跌幅 | 成交额 | 总市值 | PE TTM | 股息率TTM | 上市交易日 | 标准化暴露 | 因子贡献 | XGBoost辅助分位 | 股东户数变化 | 20日龙虎榜 | ${currentBrokerRecommendationLabel()} | 模板只读证据 |`,
-        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---|---|",
-        ...candidateRows.map((row) => `| ${row} |`),
-        "",
-        "## 使用边界",
-        "",
-        "- LightGBM完整覆盖时按主模型分位取Top N；线性因子分用于解释和明确标记的降级兜底。",
-        "- XGBoost只作一致性与分歧核验，不单独触发入选或交易。",
-        "- 股东户数变化按信号可用日前最近两期公告计算；龙虎榜按最近20个开放交易日、证券与上榜日期去重；券商推荐按信号可用日所在月份和首次观测日读取。三列只作历史时点证据，不改变LightGBM排序或候选池。",
-        "- 候选排名是研究筛选结果，不是买入建议、收益承诺或交易指令。",
-        "",
-      ].join("\n");
-      downloadMarkdown(
-        `九章智研-候选证券排名-${evaluation.as_of_date}-${evaluation.run_id.slice(0, 8)}.md`,
-        report,
-      );
-      setMessage(`候选排名 Markdown 已导出 · ${evaluation.items.length} 只`);
+      const attempt = await loadAiReviewStatus(evaluation);
+      if (attempt.status === "succeeded") {
+        const next = await loadAiReviewResult(evaluation);
+        setAiReviewMessage(
+          attempt.reused
+            ? `已复用等价冻结证据的复核结果 · 保留${next.retained_count}/${next.target_count}只`
+            : "",
+        );
+      } else if (attempt.status === "failed") {
+        setAiReview(undefined);
+        setAiReviewMessage(
+          `上次AI二次复核已失败 · ${attempt.error_message ?? "未形成有效结构化结果"} · 可重试当前候选池`,
+        );
+      } else if (attempt.status === "running") {
+        setAiReview(undefined);
+        setAiReviewMessage(
+          `AI二次复核正在执行 · 已用时${attempt.elapsed_seconds}秒 · 请勿重复提交`,
+        );
+      } else {
+        setAiReview(undefined);
+        setAiReviewMessage("当前候选池尚未复核；点击“生成AI二次复核”后按冻结证据执行");
+      }
     } catch (error: unknown) {
-      setMessage(`候选排名导出失败：${errorMessage(error)}`);
+      setAiReviewMessage(errorMessage(error));
     } finally {
-      setExportingMarkdown(null);
+      setAiReviewLoading(false);
     }
   }
 
-  async function exportFinancialMarkdown() {
-    if (!evaluation || exportingMarkdown) return;
-    setExportingMarkdown("financial");
-    setFinancialMessage("正在汇总财报与质量核验证据");
+  async function generateAiReview(regenerate = false) {
+    if (!evaluation || aiReviewBusy) return;
+    setResultView("ai_review");
+    setAiReviewLoading(true);
+    setAiReview(undefined);
+    setAiReviewStartedAt(Date.now());
+    setAiReviewElapsedSeconds(0);
+    setAiReviewMessage(
+      `正在用冻结模型、趋势、行情、行业和基本面证据复核前20名，目标保留${aiReviewTarget}只`,
+    );
     try {
-      const financial = await loadFinancialQuality(evaluation);
-      const context = exportContext(evaluation);
-      const financialRows = financial.items.map((item) => [
-        item.rank,
-        item.ts_code,
-        item.name,
-        item.industry ?? "未分类",
-        FINANCIAL_STATUS_LABELS[item.data_status],
-        item.report_period,
-        item.announcement_date,
-        item.known_at,
-        item.revenue === null ? "—" : formatYi(item.revenue),
-        item.revenue_yoy === null ? "—" : `${formatNumber(item.revenue_yoy)}%`,
-        item.net_profit_parent === null ? "—" : formatYi(item.net_profit_parent),
-        item.net_profit_parent_yoy === null ? "—" : `${formatNumber(item.net_profit_parent_yoy)}%`,
-        item.roe === null ? "—" : `${formatNumber(item.roe)}%`,
-        item.operating_cash_flow_to_net_profit,
-        item.debt_to_assets === null ? "—" : `${formatNumber(item.debt_to_assets)}%`,
-        item.pe_ttm,
-        item.pb,
-        item.dividend_yield_ttm === null ? "—" : `${formatNumber(item.dividend_yield_ttm)}%`,
-        item.risk_flags.length ? item.risk_flags.join("；") : "无规则性提示",
-      ].map(markdownCell).join(" | "));
-      const report = [
-        "# 九章智研财报与质量核验",
-        "",
-        ...context.header,
-        "",
-        "## 核验摘要",
-        "",
-        `- 候选证券：${financial.total_count} 只`,
-        `- 财报覆盖：${financial.accounting_coverage_count}/${financial.total_count}`,
-        `- 估值覆盖：${financial.valuation_coverage_count}/${financial.total_count}`,
-        `- 财报边界：${financial.evidence_boundary}`,
-        "",
-        "## 财报与质量核验",
-        "",
-        "| 排名 | 代码 | 名称 | 行业 | 财报质量 | 报告期 | 公告日 | 首次可用日 | 营收 | 营收同比 | 归母净利 | 净利同比 | ROE | 经营现金流/净利润 | 资产负债率 | PE TTM | PB | 股息率TTM | 规则性风险提示 |",
-        "|---:|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
-        ...financialRows.map((row) => `| ${row} |`),
-        "",
-        "## 使用边界",
-        "",
-        "- 财报只使用研究截止日前已公开且已入库的证据，缺失、偏旧和部分可用状态均原样保留。",
-        "- 估值来自因子交易日快照，不冒充财务报表；本报告不改变候选排名。",
-        "",
-      ].join("\n");
-      downloadMarkdown(
-        `九章智研-财报与质量核验-${evaluation.as_of_date}-${evaluation.run_id.slice(0, 8)}.md`,
-        report,
+      const response = await authFetch(
+        `${API_BASE}/screener/evaluations/${evaluation.run_id}/ai-review`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_count: aiReviewTarget, regenerate }),
+        },
       );
-      setFinancialMessage("");
-      setMessage(`财报核验 Markdown 已导出 · 覆盖 ${financial.accounting_coverage_count}/${financial.total_count}`);
+      const body = (await response.json().catch(() => ({}))) as
+        | AiCandidateReview
+        | ApiErrorBody;
+      if (!response.ok) {
+        throw new Error(apiErrorMessage("detail" in body ? body : {}, "AI二次复核执行失败"));
+      }
+      const next = body as AiCandidateReview;
+      setAiReview(next);
+      const attempt = await loadAiReviewStatus(evaluation);
+      setAiReviewMessage(
+        `${attempt.reused ? "等价证据复用完成" : "AI二次复核完成"} · 保留${next.retained_count}/${next.target_count}只 · 后端连续排名 · 复核指纹 ${next.output_hash.slice(0, 8)}`,
+      );
     } catch (error: unknown) {
-      setFinancialMessage(`财报核验导出失败：${errorMessage(error)}`);
-      setMessage("财报核验 Markdown 导出失败，未生成残缺报告");
+      const requestError = errorMessage(error);
+      try {
+        const attempt = await loadAiReviewStatus(evaluation);
+        setAiReviewMessage(
+          attempt.status === "failed"
+            ? `AI二次复核已失败 · ${attempt.error_message ?? requestError} · 原始量化排名未改变，可重试当前候选池`
+            : requestError,
+        );
+      } catch {
+        setAiReviewMessage(requestError);
+      }
     } finally {
-      setExportingMarkdown(null);
+      setAiReviewLoading(false);
+      setAiReviewStartedAt(null);
     }
   }
 
@@ -1094,15 +1164,27 @@ export function ScreenerWorkspace() {
     : 0;
   const intersectionUniverseCount =
     evaluation?.funnel.find((stage) => stage.stage === "filters")?.count ?? 0;
+  const aiReviewProgressPhase = aiReviewElapsedSeconds < 10
+    ? "正在冻结并校验证据"
+    : aiReviewElapsedSeconds < 30
+      ? "当前AI模型正在比对候选证据"
+      : aiReviewElapsedSeconds < 90
+        ? "模型正在形成有序保留列表"
+        : "正在执行结构校验与一次受控修复";
 
   return (
     <AppShell active="智能选股">
       <main className="screener-workspace institutional-workspace">
         <ResearchPageHeader
+          showModelEvidence
           code="ALPHA ASSEMBLY WORKBENCH"
           title="智能选股"
-          description="以LightGBM主模型排序，结合XGBoost与线性因子辅助核验，形成可追溯候选池"
-          status={configuration ? "统一快照与因子契约已装载" : "正在核验研究底座"}
+          description="以目标LightGBM主排序、XGBoost独立核验和线性因子显式降级，形成可追溯研究候选池"
+          status={configuration
+            ? configuration.primary_model_state.active_for_ranking
+              ? "主排序制品与统一快照已装载"
+              : "统一快照已装载 · 主模型尚未发布"
+            : "正在核验研究底座"}
           detail={
             configuration
               ? `截止 ${configuration.as_of_date} · 因子 ${configuration.factor_version} · 预处理 ${configuration.preprocessing_version}`
@@ -1118,7 +1200,7 @@ export function ScreenerWorkspace() {
                     ? "研究未放行"
                   : activeTemplateCode === "industry_leader"
                     ? "生成Top10草稿"
-                    : "执行可信筛选"}
+                    : "生成研究候选"}
             </button>
           }
         />
@@ -1126,7 +1208,7 @@ export function ScreenerWorkspace() {
         <nav className="screener-local-nav workspace-local-nav" aria-label="智能选股工作区导航">
           <a href="#selection-snapshot"><span>01</span><strong>快照与模型</strong></a>
           <a href="#assembly-workbench"><span>02</span><strong>模板与组装</strong></a>
-          <a href="#candidate-results"><span>03</span><strong>候选与财报</strong></a>
+          <a href="#candidate-results"><span>03</span><strong>候选与AI</strong></a>
           <a href="#evidence-diagnostics"><span>04</span><strong>证据诊断</strong></a>
         </nav>
 
@@ -1141,10 +1223,18 @@ export function ScreenerWorkspace() {
             <strong>{configuration?.as_of_date ?? "—"}</strong>
             <p>{evaluation ? `因子日 ${evaluation.factor_trade_date}` : `快照 ${configuration?.snapshot_id ?? "尚未装载"}`}</p>
           </article>
-          <article className={`is-model ${evaluation?.ranking_mode === "explicit_factor_fallback" ? "is-warning" : "is-ready"}`}>
+          <article className={`is-model ${evaluation?.ranking_mode === "explicit_factor_fallback" || (!evaluation && !configuration?.primary_model_state.active_for_ranking) ? "is-warning" : "is-ready"}`}>
             <span>主排序模型</span>
-            <strong>{modelDisplayName(evaluation?.ranking_model ?? configuration?.primary_model)}</strong>
-            <p>{evaluation ? `覆盖 ${(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}% · ${evaluation.ranking_mode === "lightgbm_primary" ? "主模型接管" : "整批显式降级"}` : "LightGBM主模型，XGBoost与线性因子辅助"}</p>
+            <strong>{evaluation
+              ? modelDisplayName(evaluation.ranking_model)
+              : configuration?.primary_model_state.active_for_ranking
+                ? modelDisplayName(configuration.primary_model)
+                : "LightGBM 研究候选"}</strong>
+            <p>{evaluation
+              ? `覆盖 ${(Number(evaluation.primary_model_coverage) * 100).toFixed(1)}% · ${evaluation.ranking_mode === "lightgbm_primary" ? "已发布主模型接管" : "整批显式降级"}`
+              : configuration?.primary_model_state.active_for_ranking
+                ? `已发布 ${configuration.primary_model_state.release_version ?? "固定制品"} · XGBoost独立核验`
+                : `尚未发布主排序 · 执行时使用线性因子显式降级`}</p>
           </article>
           <article className={weightTotal > 0 ? "is-ready" : "is-warning"}>
             <span>因子组装</span>
@@ -1159,9 +1249,9 @@ export function ScreenerWorkspace() {
         </section>
 
         <section className="screener-flow" aria-label="智能选股工作流">
-          {["01 股票池过滤", "02 模型排序", "03 候选核验", "04 人工决策"].map(
+          {["01 股票池过滤", "02 模型排序", "03 候选冻结", "04 AI证据复核", "05 人工决策"].map(
             (step, index) => (
-              <div key={step} className={index < 2 || (evaluation && index === 2) ? "is-active" : evaluation ? "is-next" : ""}>
+              <div key={step} className={index < 2 || (evaluation && index === 2) || (aiReview?.screener_run_id === evaluation?.run_id && index === 3) ? "is-active" : evaluation ? "is-next" : ""}>
                 <span>{step.slice(0, 2)}</span>
                 <strong>{step.slice(3)}</strong>
               </div>
@@ -1463,26 +1553,32 @@ export function ScreenerWorkspace() {
             <div className="screener-panel-title screener-results-heading">
               <div>
                 <span>03 · RANKED UNIVERSE</span>
-                <h2>{resultView === "ranking" ? "候选证券排名" : "财报与质量核验"}</h2>
+                <h2>{resultView === "ranking" ? "候选证券排名" : resultView === "ai_review" ? "AI二次证据复核" : "财报与质量核验"}</h2>
                 {resultView === "ranking" && evaluationQuoteBatch ? (
                   <small className="screener-live-quote-status" data-state={evaluationQuoteBatch.status}>
                     目标行情 {evaluationQuoteBatch.received_count}/{evaluationQuoteBatch.requested_count}
-                    {' · '}{evaluationQuoteBatch.session === "open" ? "3秒刷新" : "最新快照"}
-                    {' · '}{evaluationQuoteBatch.items[0]?.source.toUpperCase() ?? "等待来源"}
+                    {' · '}{evaluationQuoteBatch.session === "open" ? "每60秒读取一次服务端证据" : "最新快照"}
+                    {' · '}本分钟最新{evaluationQuoteBatch.realtime_count} / 分钟缓存{evaluationQuoteBatch.delayed_count}
+                    {evaluationQuoteBatch.unverified_count || evaluationQuoteBatch.stale_count
+                      ? ` / 待核验${evaluationQuoteBatch.unverified_count + evaluationQuoteBatch.stale_count}`
+                      : ""}
                   </small>
                 ) : null}
               </div>
               <div className="screener-result-actions">
                 <div className="screener-result-tabs" role="tablist" aria-label="候选证券结果视图">
                   <button className={resultView === "ranking" ? "is-active" : ""} onClick={() => setResultView("ranking")} role="tab">候选排名</button>
+                  <button className={resultView === "ai_review" ? "is-active" : ""} onClick={showAiReview} role="tab">AI二次复核</button>
                   <button className={resultView === "financial" ? "is-active" : ""} onClick={showFinancialQuality} role="tab">财报与质量</button>
                 </div>
-                <div className="screener-export-actions">
-                  <button className="screener-export-button" onClick={exportRankingMarkdown} disabled={exportingMarkdown !== null}>
-                    {exportingMarkdown === "ranking" ? "正在导出…" : "导出候选排名"}
-                  </button>
-                  <button className="screener-export-button" onClick={exportFinancialMarkdown} disabled={exportingMarkdown !== null || financialLoading}>
-                    {exportingMarkdown === "financial" ? "正在核验…" : "导出财报核验"}
+                <div className="screener-ai-review-controls">
+                  <label>AI保留
+                    <select value={aiReviewTarget} onChange={(event) => setAiReviewTarget(Number(event.target.value))} disabled={aiReviewBusy}>
+                      {[5, 6, 7, 8, 9, 10].map((value) => <option key={value} value={value}>{value}只</option>)}
+                    </select>
+                  </label>
+                  <button onClick={() => generateAiReview(Boolean(aiReview && aiReview.screener_run_id === evaluation.run_id && aiReview.target_count === aiReviewTarget))} disabled={aiReviewBusy}>
+                    {aiReviewBusy ? `复核中 ${aiReviewElapsedSeconds}s` : aiReviewAttempt?.status === "failed" ? "重试当前候选池" : aiReview?.screener_run_id === evaluation.run_id ? "重新复核" : "生成AI二次复核"}
                   </button>
                 </div>
               </div>
@@ -1500,7 +1596,7 @@ export function ScreenerWorkspace() {
                     <span className="score">{item.primary_model_score === null ? `降级 ${item.auxiliary_factor_score >= 0 ? "+" : ""}${item.auxiliary_factor_score.toFixed(4)}` : `${item.primary_model_score.toFixed(1)}%`}</span>
                     <span className={Number(change) >= 0 ? "is-up" : "is-down"}>
                       {liveQuote ? formatNumber(liveQuote.price) : formatNumber(item.close)}
-                      <small>{change === null ? "—" : `${Number(change) >= 0 ? "+" : ""}${formatNumber(change)}%`}{liveQuote ? ` · ${liveQuote.age_seconds}秒` : " · 收盘"}</small>
+                      <small>{change === null ? "—" : `${Number(change) >= 0 ? "+" : ""}${formatNumber(change)}%`}{liveQuote ? ` · ${targetQuoteFreshnessLabel(liveQuote)}` : " · 收盘"}</small>
                     </span>
                     <span>{formatNumber(item.total_market_value_yi)} 亿<small>PE {formatNumber(item.pe_ttm)}</small></span>
                     <span className={`market-evidence is-${shareholderCountTone(item)}`} title={shareholderCountTitle(item)}>{shareholderCountText(item)}<small>{shareholderCountMeta(item)}</small></span>
@@ -1516,6 +1612,37 @@ export function ScreenerWorkspace() {
                 );})}
               </div>
               <footer><span>快照 {evaluation.snapshot_id} · {evaluation.ranking_policy_version}</span><strong>{evaluation.ranking_fallback_reason ?? evaluation.result_boundary}</strong></footer>
+            </> : resultView === "ai_review" ? <>
+              {aiReviewBusy ? <div className="screener-ai-review-progress" role="status" aria-live="polite"><strong>{aiReviewProgressPhase}</strong><span>已用时 {aiReviewElapsedSeconds} 秒 · 原始量化排名保持冻结 · 请勿重复提交</span><i><b style={{ width: `${Math.min(92, 12 + aiReviewElapsedSeconds * 0.75)}%` }} /></i></div> : null}
+              {aiReviewMessage ? <div className={`screener-ai-review-message ${aiReview ? "is-ready" : aiReviewAttempt?.status === "failed" ? "is-error" : ""}`}>{aiReviewMessage}</div> : null}
+              {aiReview ? <>
+                <div className="screener-ai-review-summary">
+                  <div><span>量化输入池</span><strong>{aiReview.source_candidate_count}</strong><small>只读取原排名前20</small></div>
+                  <div><span>AI保留</span><strong>{aiReview.retained_count}/{aiReview.target_count}</strong><small>人工核验优先级</small></div>
+                  <div><span>调用模型</span><strong>{aiReview.model_id}</strong><small>{aiReview.prompt_version} · 最多1次契约修复</small></div>
+                  <div><span>政策证据</span><strong className={`is-${aiReview.policy_evidence_status}`}>{aiReview.policy_evidence_status === "available" ? "已接入" : aiReview.policy_evidence_status === "partial" ? "部分可用" : "不可用"}</strong><small>不允许模型自行推断</small></div>
+                  <div><span>证据截止</span><strong>{aiReview.factor_trade_date}</strong><small>运行 {aiReview.id.slice(0, 8)}</small></div>
+                </div>
+                <div className="screener-ai-review-boundary">
+                  <div><strong>复核摘要</strong><span>{aiReview.summary}</span></div>
+                  <div><strong>近期稳定性</strong><span>{aiReview.reliability.gate_passed ? "稳定性门禁通过" : aiReview.reliability.status === "degraded" ? "降级观察" : "样本积累中"} · 当前版本近{aiReview.reliability.sample_size}次成功 {aiReview.reliability.succeeded_count} 次 · 门槛≥{aiReview.reliability.minimum_sample_size}次且成功率≥{Number(aiReview.reliability.target_success_ratio) * 100}%{aiReview.reliability.last_error ? ` · 最近失败：${aiReview.reliability.last_error}` : ""}</span></div>
+                  <div><strong>真实边界</strong><span>{aiReview.result_boundary}</span></div>
+                </div>
+                <div className="screener-results-table screener-ai-review-table">
+                  <div className="is-header"><span>复核 / 原排名</span><span>结论</span><span>正向证据</span><span>负向与冲突</span><span>缺失证据</span><span>理由 / 引用</span></div>
+                  {aiReview.items.map((item) => (
+                    <button className={`is-${item.decision}`} key={item.ts_code} onClick={() => setSelection({ ts_code: item.ts_code, name: item.name, industry: item.industry ?? "未分类" })}>
+                      <span><b>{item.review_rank === null ? "—" : String(item.review_rank).padStart(2, "0")}</b><strong>{item.name}</strong><small>{item.ts_code} · 原排名 {item.original_rank}</small></span>
+                      <span className="ai-review-verdict"><em className={`is-${item.decision}`}>{AI_REVIEW_DECISION_LABELS[item.decision]}</em><small>{AI_REVIEW_CONFIDENCE_LABELS[item.confidence]} · {item.industry ?? "未分类"}</small></span>
+                      <span>{item.positive_evidence.slice(0, 2).map((value) => <small key={value}>+ {value}</small>)}{item.positive_evidence.length === 0 ? <small>未形成正向共识</small> : null}</span>
+                      <span>{[...item.negative_evidence, ...item.conflicts].slice(0, 2).map((value) => <small className="is-risk" key={value}>· {value}</small>)}{item.negative_evidence.length + item.conflicts.length === 0 ? <small>未记录显著冲突</small> : null}</span>
+                      <span>{item.missing_evidence.slice(0, 2).map((value) => <small className="is-missing" key={value}>· {value}</small>)}{item.missing_evidence.length === 0 ? <small>关键证据已覆盖</small> : null}</span>
+                      <span className="ai-review-rationale">{item.rationale}<small>{item.evidence_references.slice(0, 3).join(" · ")}</small></span>
+                    </button>
+                  ))}
+                </div>
+                <footer><span>候选 {aiReview.candidate_fingerprint?.slice(0, 12) ?? "旧版未记录"} · 输入 {aiReview.evidence_hash.slice(0, 12)} · 输出 {aiReview.output_hash.slice(0, 12)}{aiReview.reused_from_review_id ? " · 等价证据复用" : ""}</span><strong>公开证券数据无需脱敏；凭据、账户、持仓、订单和成交未发送给模型。</strong></footer>
+              </> : aiReviewAttempt?.status === "failed" && !aiReviewBusy ? <div className="screener-ai-review-empty is-error"><strong>本次复核未形成可用结果</strong><span>{aiReviewAttempt.error_message ?? "模型输出未通过本地证据契约"}。原始候选排名未改变，可点击“重试当前候选池”。</span></div> : !aiReviewBusy ? <div className="screener-ai-review-empty"><strong>尚未生成AI二次复核</strong><span>量化排名保持不变。点击上方按钮后，受控AI只依据当前候选池的冻结、可追溯证据执行一次按需复核。</span></div> : null}
             </> : <>
               {financialLoading ? <div className="screener-financial-loading">正在读取受控财报证据…</div> : null}
               {financialMessage ? <div className="screener-financial-loading is-error">{financialMessage}</div> : null}
@@ -1548,10 +1675,11 @@ export function ScreenerWorkspace() {
           <aside className="screener-manual-boundary" aria-label="候选池人工实操边界">
             <div><span>HUMAN DECISION ONLY</span><strong>候选池进入人工复核，不直接进入订单</strong></div>
             <ol>
-              <li><b>01</b><span>打开个股证据</span></li>
-              <li><b>02</b><span>核验财报与质量</span></li>
-              <li><b>03</b><span>盘中检查可交易性</span></li>
-              <li><b>04</b><span>外部券商人工操作</span></li>
+              <li><b>01</b><span>保留原始模型排名</span></li>
+              <li><b>02</b><span>核对AI证据复核</span></li>
+              <li><b>03</b><span>核验财报与质量</span></li>
+              <li><b>04</b><span>盘中检查可交易性</span></li>
+              <li><b>05</b><span>外部券商人工操作</span></li>
             </ol>
             <p>系统不创建、路由或提交券商订单；实时行情仅用于价格新鲜度、停牌、涨跌停、T+1、现金与仓位核验。</p>
           </aside>

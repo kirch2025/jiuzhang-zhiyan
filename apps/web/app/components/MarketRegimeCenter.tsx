@@ -413,7 +413,7 @@ export function MarketRegimeCenter({
         <strong>{intraday ? "TDX盘中横截面" : "PostgreSQL收盘权威"}</strong>
         <p>
           {intraday && snapshotMeta
-            ? `TDX准实时 · ${new Date(snapshotMeta.capturedAt).toLocaleTimeString("zh-CN")} · 全市场覆盖 ${ratioPercentage(snapshotMeta.coverage)} · 批次时差 ${(snapshotMeta.skewMs / 1000).toFixed(1)}秒`
+            ? `TDX分钟级快照 · ${new Date(snapshotMeta.capturedAt).toLocaleTimeString("zh-CN")} · 全市场覆盖 ${ratioPercentage(snapshotMeta.coverage)} · 批次时差 ${(snapshotMeta.skewMs / 1000).toFixed(1)}秒`
             : `日频权威 · 数据日 ${regime.trade_date} · 用于研究、回测与正式报告`}
         </p>
       </div>
@@ -537,7 +537,7 @@ export function MarketRegimeCenter({
         <strong>{intraday ? "盘中参考口径：" : "V1.0 透明评分："}</strong>
         {intraday
           ? " 市场广度30% · 收益中位数25% · 下跌压力15%；涨跌停平衡和同时间成交活跃度暂未纳入，评分覆盖70%。只用于人工执行核验，不生成或提交交易指令。"
-          : " 市场广度30% · 收益中位数25% · 涨跌停平衡15% · 成交活跃度15% · 下跌压力反向分15%。分项覆盖不足时自动剔除并披露评分覆盖率；MiMo仅可基于这些结构化证据生成解读。"}
+          : " 市场广度30% · 收益中位数25% · 涨跌停平衡15% · 成交活跃度15% · 下跌压力反向分15%。分项覆盖不足时自动剔除并披露评分覆盖率；受控AI仅可基于这些结构化证据生成解读。"}
       </footer>
     </div>
   );

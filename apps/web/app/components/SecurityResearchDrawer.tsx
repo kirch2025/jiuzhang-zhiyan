@@ -14,7 +14,12 @@ import type { EChartsCoreOption } from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { authFetch } from "./ApplicationAuthGate";
-import { useTargetQuotes, type TargetQuoteTradingActivity } from "./useTargetQuotes";
+import {
+  targetQuoteFreshnessLabel,
+  useTargetQuotes,
+  type TargetQuoteFreshnessStatus,
+  type TargetQuoteTradingActivity,
+} from "./useTargetQuotes";
 
 echarts.use([
   CandlestickChart,
@@ -67,6 +72,10 @@ type IntradaySecuritySnapshot = {
   trade_date: string | null;
   authority_date: string | null;
   captured_at: string | null;
+  source_event_time: string | null;
+  received_at: string | null;
+  freshness_status: TargetQuoteFreshnessStatus;
+  transport_latency_ms: number | null;
   open: string | null;
   high: string | null;
   low: string | null;
@@ -601,7 +610,7 @@ type SecurityAnalysisState = {
   id: string;
   ts_code: string;
   status: "succeeded";
-  provider: "mimo";
+  provider: string;
   analysis_mode: SecurityAnalysisMode;
   model_id: string;
   prompt_version: string;
@@ -622,6 +631,7 @@ type SecurityAnalysisState = {
 
 type AiModelState = {
   configured: boolean;
+  provider_name: string | null;
   model: string | null;
 };
 
@@ -2319,7 +2329,7 @@ export function SecurityResearchDrawer({
     [selection],
   );
   const { batch: targetedQuoteBatch, byCode: targetedQuotes } =
-    useTargetQuotes(targetedQuoteCodes, 3_000, true);
+    useTargetQuotes(targetedQuoteCodes, 60_000, true);
 
   const loadIntraday = useCallback(async (current: SecuritySelection) => {
     try {
@@ -2419,7 +2429,7 @@ export function SecurityResearchDrawer({
         setDeepAnalysis(currentAnalysis);
         setMessage(currentAnalysis.stale ? "基础证据已更新，建议重新生成" : "行情、市场、因子与门禁证据已对齐");
       } else if (deepAnalysisResponse.status === 404) {
-        setMessage("证据已对齐，尚未生成MiMo综合研判");
+        setMessage("证据已对齐，尚未生成AI综合研判");
       } else {
         setMessage("证据已对齐，已有综合研判暂不可读取");
       }
@@ -2490,7 +2500,7 @@ export function SecurityResearchDrawer({
     }, 0);
     const timer = window.setInterval(() => {
       void loadIntraday(selection);
-    }, 15_000);
+    }, 60_000);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(timer);
@@ -2549,7 +2559,7 @@ export function SecurityResearchDrawer({
             : 88 + (4 * Math.min(60, elapsedSeconds - 120) / 60);
       setAiProgress(Math.min(92, Math.round(estimated)));
     }, 1000);
-    setMessage("MiMo正在进行量价、市场、因子与门禁证据交叉研究");
+    setMessage(`${model?.provider_name ?? "AI模型"}正在进行量价、市场、因子与门禁证据交叉研究`);
     try {
       const response = await authFetch(`${API_BASE}/ai/security-analysis`, {
         method: "POST",
@@ -2561,12 +2571,12 @@ export function SecurityResearchDrawer({
         }),
       });
       const body = (await response.json()) as SecurityAnalysisState & { detail?: string };
-      if (!response.ok) throw new Error(body.detail ?? "MiMo个股研究解读生成失败");
+      if (!response.ok) throw new Error(body.detail ?? "AI个股研究解读生成失败");
       setAiProgress(100);
       setDeepAnalysis(body);
       setMessage("综合研判已归档，量价、市场、评级与门禁证据一致");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "MiMo个股研究解读生成失败");
+      setMessage(error instanceof Error ? error.message : "AI个股研究解读生成失败");
     } finally {
       if (aiProgressTimer.current !== null) {
         window.clearInterval(aiProgressTimer.current);
@@ -2601,6 +2611,10 @@ export function SecurityResearchDrawer({
         trade_date: targetedQuote.trade_date,
         authority_date: profile?.trade_date ?? null,
         captured_at: targetedQuote.captured_at,
+        source_event_time: targetedQuote.source_event_time,
+        received_at: targetedQuote.received_at,
+        freshness_status: targetedQuote.freshness_status,
+        transport_latency_ms: targetedQuote.transport_latency_ms,
         open: targetedQuote.open,
         high: targetedQuote.high,
         low: targetedQuote.low,
@@ -2617,7 +2631,7 @@ export function SecurityResearchDrawer({
         source: targetedQuote.source,
         quality_status: targetedQuote.quality_status,
         coverage_ratio: null,
-        capture_skew_ms: targetedQuote.age_seconds * 1000,
+        capture_skew_ms: targetedQuote.age_seconds === null ? null : targetedQuote.age_seconds * 1000,
         duration_ms: targetedQuoteBatch?.latency_ms ?? null,
         age_seconds: targetedQuote.age_seconds,
         refresh_seconds: targetedQuoteBatch?.refresh_after_seconds ?? 3,
@@ -2702,7 +2716,11 @@ export function SecurityResearchDrawer({
           <div data-state={activeIntraday?.status ?? "unavailable"}>
             <span>INTRADAY QUOTE</span>
             <strong>{intradaySessionLabel}</strong>
-            <em>{activeIntraday?.captured_at ? `${new Date(activeIntraday.captured_at).toLocaleString("zh-CN")} · ${activeIntraday.source?.toUpperCase() ?? "TDX"} · ${activeIntraday.age_seconds ?? "—"}秒` : "等待通达信合格快照"}</em>
+            <em>{targetedQuote
+              ? `${new Date(targetedQuote.source_event_time ?? targetedQuote.captured_at).toLocaleString("zh-CN")} · ${targetedQuote.source.toUpperCase()} · ${targetQuoteFreshnessLabel(targetedQuote)}`
+              : activeIntraday?.captured_at
+                ? `${new Date(activeIntraday.source_event_time ?? activeIntraday.captured_at).toLocaleString("zh-CN")} · ${activeIntraday.source?.toUpperCase() ?? "TDX"} · ${activeIntraday.freshness_status === "unverified" ? "来源时间未核验" : `${activeIntraday.age_seconds ?? "—"}秒`}`
+                : "等待合格盘中快照"}</em>
             {intraday?.manual_verification_status === "confirmed" ? (
               <em className="security-snapshot-verification-state" title={intraday.manual_verified_at ? `核验时间 ${new Date(intraday.manual_verified_at).toLocaleString("zh-CN")}` : undefined}>
                 全量核验已通过 · {intraday.manual_verified_by ?? "已留痕"}
@@ -3431,7 +3449,7 @@ export function SecurityResearchDrawer({
                     <div
                       className="security-ai-progress"
                       role="progressbar"
-                      aria-label="MiMo综合研判预计进度"
+                      aria-label="AI综合研判预计进度"
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={aiProgress}
@@ -3444,7 +3462,7 @@ export function SecurityResearchDrawer({
                     </div>
                   ) : null}
                 </div>
-                <span>{model?.configured ? `${model.model ?? "MiMo"} 已配置` : "MiMo尚未配置或状态不可用"} · 手动触发 · 最多约3600字 · 星级由冻结量化证据锁定 · 不产生交易指令</span>
+                <span>{model?.configured ? `${model.provider_name ?? "AI模型"} · ${model.model ?? "模型ID未知"}` : "AI模型尚未配置或状态不可用"} · 手动触发 · 最多约3600字 · 星级由冻结量化证据锁定 · 不产生交易指令</span>
               </div>
               {displayedAnalysis?.evidence_coverage.length ? (
                 <section className="security-ai-coverage" aria-label="综合证据覆盖">
@@ -3471,11 +3489,11 @@ export function SecurityResearchDrawer({
                             <div><h4>{displayedAnalysis.analysis.quantitative_rating?.label ?? "证据不足，暂不评级"}</h4><p>基础评级 {displayedAnalysis.analysis.quantitative_rating?.base_label ?? "暂不评级"} · 数据完整度 {displayedAnalysis.analysis.quantitative_rating?.data_completeness_pct ?? 0}% · {displayedAnalysis.analysis.quantitative_rating?.tradeability_status === "blocked" ? "当前不可交易" : "仅限人工研究"}</p></div>
                           </div>
                           {displayedAnalysis.analysis.quantitative_rating?.cap_reasons.length ? <ul>{displayedAnalysis.analysis.quantitative_rating.cap_reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul> : null}
-                          <footer><p>{displayedAnalysis.analysis.quantitative_rating?.methodology ?? "等待冻结量化评级证据。"}</p><small>{displayedAnalysis.analysis.quantitative_rating?.boundary ?? "MiMo不能生成或修改评级。"}</small></footer>
+                          <footer><p>{displayedAnalysis.analysis.quantitative_rating?.methodology ?? "等待冻结量化评级证据。"}</p><small>{displayedAnalysis.analysis.quantitative_rating?.boundary ?? "AI模型不能生成或修改评级。"}</small></footer>
                         </article>
                       </section>
                       <section className="security-deep-overview">
-                        <header><span>DEEP SYNTHESIS</span><strong>深度综合研判</strong><small>规则判定 + MiMo受控解释</small></header>
+                        <header><span>DEEP SYNTHESIS</span><strong>深度综合研判</strong><small>规则判定 + AI受控解释</small></header>
                         <p className="security-deep-summary">{displayedAnalysis.analysis.summary}</p>
                         <div className="security-deep-overview-grid">
                           <article><span>综合状态</span><strong>{displayedAnalysis.analysis.overall_state}</strong></article>

@@ -53,7 +53,7 @@ const tabGroups: Array<{
     tabs: [
       { id: "data", label: "数据源", symbol: "⌁", note: "优先级与故障切换" },
       { id: "automation", label: "任务调度", symbol: "◷", note: "统一任务与有界执行" },
-      { id: "ai", label: "AI模型", symbol: "九", note: "MiMo受控推理" },
+      { id: "ai", label: "AI模型", symbol: "九", note: "多供应商受控推理" },
     ],
   },
   {
@@ -210,12 +210,14 @@ export function SettingsPage() {
         }
       });
 
-    void inspect<{ configured: boolean; model?: string }>("/api/v1/system/ai-model")
+    void inspect<{ configured: boolean; provider_name?: string; model?: string }>("/api/v1/system/ai-model")
       .then((state) => {
         setHealth((current) => ({ ...current, ai: state.configured ? "ready" : "pending" }));
         setOverviewDetail((current) => ({
           ...current,
-          ai: state.configured ? state.model ?? "MiMo模型已配置" : "尚未配置MiMo API Key",
+          ai: state.configured
+            ? `${state.provider_name ?? "AI模型"} · ${state.model ?? "模型ID待核验"}`
+            : "尚未配置AI供应商与API Key",
         }));
       })
       .catch((error: unknown) => {
@@ -672,7 +674,7 @@ function SettingsOverview({
     },
     { id: "data", tab: "data", code: "MARKET DATA", title: "多数据源", detail: dataDetail },
     { id: "automation", tab: "automation", code: "SCHEDULER", title: "任务调度中心", detail: automationDetail },
-    { id: "ai", tab: "ai", code: "CONTROLLED AI", title: "小米MiMo", detail: aiDetail },
+    { id: "ai", tab: "ai", code: "CONTROLLED AI", title: "多供应商模型", detail: aiDetail },
   ];
   return (
     <>
@@ -691,7 +693,7 @@ function SettingsOverview({
       </div>
       <div className="settings-governance-grid">
         <article className="settings-governance-card">
-          <span>01 · SECRETS</span><h3>敏感配置边界</h3><p>数据库密码、数据源Token与MiMo API Key只接受覆盖写入，不提供明文读取、复制或下载。</p>
+          <span>01 · SECRETS</span><h3>敏感配置边界</h3><p>数据库密码、数据源Token与AI供应商API Key只接受覆盖写入，不提供明文读取、复制或下载。</p>
         </article>
         <article className="settings-governance-card">
           <span>02 · VALIDATION</span><h3>先验证，后保存</h3><p>数据库与外部凭据必须通过对应连接测试，失败信息明确返回，但不会泄露已保存凭据。</p>

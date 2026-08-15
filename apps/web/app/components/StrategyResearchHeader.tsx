@@ -120,7 +120,7 @@ function stateLabel(value: string | null | undefined) {
     accumulating: "样本累计中",
     stable_observation: "稳定观察",
     review_required: "需要复核",
-    rejected: "暂不晋级生产",
+    rejected: "历史候选未晋级",
     shadow: "影子观察",
   };
   return value ? (labels[value] ?? value) : "等待证据";
@@ -345,9 +345,9 @@ export function StrategyResearchHeader({
           <em>{limitReady ? "完整" : "阻断"}</em>
         </article>
         <article data-state={semanticState(v13Governance)}>
-          <span>V1.3 治理结论</span>
+          <span>V1.3 历史候选结论</span>
           <strong>{stateLabel(v13Governance)}</strong>
-          <em>不追溯改写</em>
+          <em>冻结保留 · 不代表当前系统不可用</em>
         </article>
         <article data-state={semanticState(risk?.governance_status)}>
           <span>V1.7 风险链路</span>

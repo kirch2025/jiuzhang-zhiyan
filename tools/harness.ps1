@@ -16,6 +16,8 @@ param(
         "build",
         "migrate",
         "database-performance",
+        "database-analyze-core",
+        "refresh-read-models",
         "sync-foundation",
         "backfill-daily",
         "backfill-reference",
@@ -63,6 +65,7 @@ param(
         "backtest-medium-baseline",
         "backtest-model-fair-comparison",
         "backtest-model-portfolio-attribution",
+        "backtest-medium-turnover-buffer",
         "backtest-port-beta-r1",
         "backtest-port-beta-diagnostic",
         "backtest-port-beta-factor-attribution",
@@ -292,6 +295,15 @@ switch ($Task) {
         $HistoryOutput = Join-Path $PerformanceRoot "postgresql-$CapturedAt.json"
         Copy-Item -LiteralPath $Output -Destination $HistoryOutput
         Write-Host "PostgreSQL performance history: $HistoryOutput"
+    }
+    "database-analyze-core" {
+        Invoke-Checked $VenvPython @(
+            "-m", "app.database_maintenance_cli",
+            "--job-type", "core_market_statistics"
+        ) $ApiRoot
+    }
+    "refresh-read-models" {
+        Invoke-Checked $VenvPython @("-m", "app.read_model_cli") $ApiRoot
     }
     "sync-foundation" {
         Invoke-Checked $VenvPython @("-m", "app.sync_cli") $ApiRoot
@@ -678,6 +690,13 @@ switch ($Task) {
     }
     "backtest-model-portfolio-attribution" {
         $Arguments = @("-m", "app.model_portfolio_attribution_cli")
+        if ($RunId) {
+            $Arguments += @("--batch-id", $RunId)
+        }
+        Invoke-Checked $VenvPython $Arguments $ApiRoot
+    }
+    "backtest-medium-turnover-buffer" {
+        $Arguments = @("-m", "app.medium_turnover_candidate_cli")
         if ($RunId) {
             $Arguments += @("--batch-id", $RunId)
         }

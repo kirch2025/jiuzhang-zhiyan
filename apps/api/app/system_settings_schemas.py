@@ -77,6 +77,14 @@ class AccessPolicyState(BaseModel):
     operator_token_configured: bool
     loopback_mutations_allowed: bool
     remote_mutations_allowed: bool
+    deployment_mode: Literal["local", "test", "production"]
+    authentication_disabled: bool
+    secure_cookies: bool
+    hsts_enabled: bool
+    operator_token_required: bool
+    current_mode_valid: bool
+    production_ready: bool
+    violations: list[str] = Field(default_factory=list)
 
 
 DataSourceName = Literal["tdx", "tushare", "akshare"]
@@ -121,11 +129,21 @@ class TdxConnectivityState(BaseModel):
     latency_ms: int | None = None
 
 
+AiModelProtocol = Literal["openai_compatible"]
+
+
 class AiModelInput(BaseModel):
-    provider: Literal["mimo"] = "mimo"
+    provider: str = Field(default="mimo", min_length=2, max_length=48, pattern=r"^[a-z0-9_-]+$")
+    provider_name: str = Field(default="Xiaomi MiMo", min_length=2, max_length=80)
+    protocol: AiModelProtocol = "openai_compatible"
     base_url: AnyHttpUrl
     model: str = Field(min_length=1, max_length=128)
-    api_key: SecretStr = Field(min_length=16)
+    api_key: SecretStr | None = None
+
+    @field_validator("provider_name")
+    @classmethod
+    def validate_provider_name(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("model")
     @classmethod
@@ -135,14 +153,37 @@ class AiModelInput(BaseModel):
             raise ValueError("模型ID不能包含空格")
         return clean
 
+    @model_validator(mode="after")
+    def validate_endpoint_and_key(self) -> "AiModelInput":
+        host = (self.base_url.host or "").lower()
+        is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+        if self.base_url.scheme != "https" and not is_loopback:
+            raise ValueError("公网AI端点必须使用HTTPS；仅本机回环端点可使用HTTP")
+        if self.api_key is not None and not self.api_key.get_secret_value().strip():
+            self.api_key = None
+        return self
+
 
 class AiModelState(BaseModel):
     configured: bool
-    provider: Literal["mimo"] | None = None
+    provider: str | None = None
+    provider_name: str | None = None
+    protocol: AiModelProtocol | None = None
     base_url: str | None = None
     model: str | None = None
     api_key_configured: bool = False
     updated_at: str | None = None
+
+
+class AiModelProviderPreset(BaseModel):
+    id: str
+    name: str
+    base_url: str
+    default_model: str
+    model_examples: list[str] = Field(default_factory=list, max_length=8)
+    protocol: AiModelProtocol = "openai_compatible"
+    note: str
+    custom_endpoint: bool = False
 
 
 class AutomationScheduleInput(BaseModel):
@@ -220,6 +261,6 @@ class AutomationScheduleState(AutomationScheduleInput):
 
 
 class CredentialTestResult(BaseModel):
-    provider: Literal["tushare", "tdx", "akshare", "mimo"]
+    provider: str
     ok: bool
     message: str

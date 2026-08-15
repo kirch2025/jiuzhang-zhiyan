@@ -8,6 +8,8 @@ export type TargetQuote = {
   status: "ready" | "stale";
   trade_date: string;
   captured_at: string;
+  source_event_time: string | null;
+  received_at: string;
   price: string;
   previous_close: string;
   open: string | null;
@@ -24,9 +26,34 @@ export type TargetQuote = {
   source_priority: number;
   fallback: boolean;
   quality_status: string;
-  age_seconds: number;
+  freshness_status: TargetQuoteFreshnessStatus;
+  age_seconds: number | null;
+  transport_latency_ms: number | null;
   trading_activity: TargetQuoteTradingActivity | null;
 };
+
+export type TargetQuoteFreshnessStatus =
+  | "realtime"
+  | "delayed"
+  | "preopen"
+  | "frozen"
+  | "closed"
+  | "stale"
+  | "unverified";
+
+export function targetQuoteFreshnessLabel(quote: TargetQuote): string {
+  const age = quote.age_seconds === null ? "时间未知" : `${quote.age_seconds}秒`;
+  const labels: Record<TargetQuoteFreshnessStatus, string> = {
+    realtime: `本分钟最新 · ${age}`,
+    delayed: `分钟级缓存 · ${age}`,
+    preopen: `集合竞价观察 · ${age}`,
+    frozen: `午休冻结 · ${age}`,
+    closed: `收盘快照 · ${age}`,
+    stale: `已过期 · ${age}`,
+    unverified: "来源时间未核验",
+  };
+  return labels[quote.freshness_status];
+}
 
 export type TargetQuoteTradingActivity = {
   status: "ready" | "partial" | "unavailable";
@@ -62,6 +89,10 @@ export type TargetQuoteBatch = {
   received_count: number;
   cache_hit_count: number;
   latency_ms: number;
+  realtime_count: number;
+  delayed_count: number;
+  unverified_count: number;
+  stale_count: number;
   source_priority: string[];
   source_error: string | null;
   refresh_after_seconds: number;
@@ -71,7 +102,7 @@ export type TargetQuoteBatch = {
 
 export function useTargetQuotes(
   tsCodes: string[],
-  pollMilliseconds = 3_000,
+  pollMilliseconds = 60_000,
   includeTradingActivity = false,
 ) {
   const key = useMemo(
@@ -124,7 +155,11 @@ export function useTargetQuotes(
 
   const visibleBatch = key ? batch : undefined;
   const byCode = useMemo(
-    () => new Map((visibleBatch?.items ?? []).map((item) => [item.ts_code, item])),
+    () => new Map(
+      (visibleBatch?.items ?? [])
+        .filter((item) => item.status === "ready")
+        .map((item) => [item.ts_code, item]),
+    ),
     [visibleBatch],
   );
   return { batch: visibleBatch, byCode };

@@ -17,6 +17,7 @@ from app.manual_trading_service import (
     SINGLE_POSITION_LIMIT,
     STAMP_DUTY_SELL_RATE,
     TOTAL_POSITION_LIMIT,
+    ManualTradingService,
     _advisory_budget,
     _board_lot_floor,
     _is_a_share_execution_time,
@@ -24,6 +25,7 @@ from app.manual_trading_service import (
     _manual_fee_quote,
     _next_trade_calendar_floor,
     _suggested_position_range,
+    invalidate_manual_overview_cache,
 )
 from app.schemas import (
     ManualAccountInitializeRequest,
@@ -68,6 +70,30 @@ def test_manual_account_routes_are_exposed() -> None:
     assert "/api/v1/trading/manual-account/cash-flows" in paths
     assert "/api/v1/trading/manual-account/broker-reconciliation" in paths
     assert "/api/v1/trading/manual-account/reviews" in paths
+
+
+def test_manual_overview_cache_is_bounded_copied_and_invalidatable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invalidate_manual_overview_cache()
+    service = ManualTradingService()
+    calls = 0
+
+    def load() -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return {"account": {"cash": "200000.00"}, "generation": calls}
+
+    monkeypatch.setattr(service, "_load_overview", load)
+    first = service.overview()
+    first["generation"] = 999
+    second = service.overview()
+
+    assert calls == 1
+    assert second["generation"] == 1
+
+    invalidate_manual_overview_cache()
+    assert service.overview()["generation"] == 2
 
 
 def test_position_risk_manager_policy_is_bounded_and_manual_only() -> None:

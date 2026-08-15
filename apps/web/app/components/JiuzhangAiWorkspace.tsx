@@ -20,7 +20,7 @@ type AnalysisState = {
   scope: Scope;
   status: "succeeded";
   evidence_hash: string;
-  provider: "mimo";
+  provider: string;
   model_id: string;
   prompt_version: string;
   data_cutoff: string | null;
@@ -48,7 +48,8 @@ type InsightSectionKey = Exclude<keyof AnalysisState["analysis"], "summary">;
 
 type ModelState = {
   configured: boolean;
-  provider: "mimo" | null;
+  provider: string | null;
+  provider_name: string | null;
   model: string | null;
   api_key_configured: boolean;
   updated_at: string | null;
@@ -118,7 +119,7 @@ export function JiuzhangAiWorkspace() {
   const [humanReview, setHumanReview] = useState(true);
   const [selectedEvidence, setSelectedEvidence] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("正在核验MiMo与研究证据");
+  const [message, setMessage] = useState("正在核验AI模型与研究证据");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -152,10 +153,10 @@ export function JiuzhangAiWorkspace() {
       const staleCount = Object.values(nextSessions).filter((item) => item?.stale).length;
       setMessage(
         !nextModel.configured
-          ? "MiMo尚未配置"
+          ? "AI模型尚未配置"
           : staleCount
             ? `${staleCount}个研究会话需要按最新证据更新`
-            : "MiMo与研究证据已就绪",
+            : "AI模型与研究证据已就绪",
       );
     } catch (error: unknown) {
       setMessage(error instanceof Error ? error.message : "九章AI初始化失败");
@@ -191,7 +192,7 @@ export function JiuzhangAiWorkspace() {
 
   async function generate(scope: Scope) {
     setLoading(true);
-    setMessage(`MiMo正在核对${scopeDefinition(scope).title}结构化证据`);
+    setMessage(`${model?.provider_name ?? "AI模型"}正在核对${scopeDefinition(scope).title}结构化证据`);
     try {
       const response = await authFetch("/api/v1/ai/strategy-analysis", {
         method: "POST",
@@ -199,13 +200,42 @@ export function JiuzhangAiWorkspace() {
         body: JSON.stringify({ scope, regenerate: Boolean(sessions[scope]) }),
       });
       const body = (await response.json()) as AnalysisState & { detail?: string };
-      if (!response.ok) throw new Error(body.detail ?? "MiMo研究任务失败");
+      if (!response.ok) throw new Error(body.detail ?? "AI研究任务失败");
       setSessions((current) => ({ ...current, [scope]: body }));
       setActiveScope(scope);
       setSelectedEvidence([]);
       setMessage(`${scopeDefinition(scope).title}解读已归档并绑定当前证据`);
     } catch (error: unknown) {
-      setMessage(error instanceof Error ? error.message : "MiMo研究任务失败");
+      setMessage(error instanceof Error ? error.message : "AI研究任务失败");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function refreshStaleSessions() {
+    const staleScopes = scopeDefinitions
+      .map((item) => item.scope)
+      .filter((scope) => sessions[scope]?.stale);
+    if (!staleScopes.length || loading) return;
+    if (!window.confirm(`将顺序调用当前AI模型刷新${staleScopes.length}个过期会话；任一失败即停止。是否继续？`)) return;
+    setLoading(true);
+    let refreshed = 0;
+    try {
+      for (const scope of staleScopes) {
+        setMessage(`正在刷新 ${refreshed + 1}/${staleScopes.length} · ${scopeDefinition(scope).title}`);
+        const response = await authFetch("/api/v1/ai/strategy-analysis", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scope, regenerate: true }),
+        });
+        const body = (await response.json().catch(() => ({}))) as Partial<AnalysisState> & { detail?: string };
+        if (!response.ok || !body.id) throw new Error(body.detail ?? `${scopeDefinition(scope).title}刷新失败`);
+        setSessions((current) => ({ ...current, [scope]: body as AnalysisState }));
+        refreshed += 1;
+      }
+      setMessage(`已按最新证据顺序刷新${refreshed}个会话`);
+    } catch (error: unknown) {
+      setMessage(`已刷新${refreshed}个后停止：${error instanceof Error ? error.message : "AI会话刷新失败"}`);
     } finally {
       setLoading(false);
     }
@@ -224,24 +254,25 @@ export function JiuzhangAiWorkspace() {
     <AppShell active="九章AI">
       <main className="jiuzhang-ai-workspace institutional-workspace">
         <ResearchPageHeader
-          code={`JIUZHANG AI · ${model?.model ?? "MIMO PENDING"}`}
+          showModelEvidence
+          code={`JIUZHANG AI · ${model?.model ?? "MODEL PENDING"}`}
           title="九章AI"
-          description="让MiMo在结构化量化工具、历史时点证据和人工审核边界内完成研究解读、风险诊断与报告协作"
+          description="让当前AI模型在结构化量化工具、历史时点证据和人工审核边界内完成研究解读、风险诊断与报告协作"
           status={message}
           detail={snapshot?.as_of_date ? `权威研究水位 ${snapshot.as_of_date}` : "等待研究快照"}
-          action={<button className="header-inline-refresh" type="button" onClick={() => void load()} disabled={loading}>{loading ? "核验中" : "刷新会话"}</button>}
+          action={<button className="header-inline-refresh" type="button" onClick={() => void load()} disabled={loading}>{loading ? "核验中" : "核对会话"}</button>}
         />
 
         <ResearchDecisionBar
           ariaLabel="九章AI决策摘要"
           code="AI RESEARCH DECISION PATH"
           title="工具取证、受控解读、人工审核"
-          description="MiMo只接收结构化工具证据与绑定截止日；模型输出必须保留引用、限制与审核状态，不能替代量化计算或交易决策。"
-          steps={["工具取证", "MiMo分析", "人工审核", "结果归档"]}
+          description="AI模型只接收结构化工具证据与绑定截止日；模型输出必须保留引用、限制与审核状态，不能替代量化计算或交易决策。"
+          steps={["工具取证", "AI分析", "人工审核", "结果归档"]}
           items={[
             {
               label: "模型状态",
-              value: model?.configured && model.api_key_configured ? "MiMo已就绪" : "MiMo未就绪",
+              value: model?.configured && model.api_key_configured ? "AI模型已就绪" : "AI模型未就绪",
               detail: model?.model ?? "等待模型配置",
               tone: model?.configured && model.api_key_configured ? "ready" : "blocked",
             },
@@ -283,7 +314,7 @@ export function JiuzhangAiWorkspace() {
           <div><span>INITIALIZATION</span><strong>{configuredCount}/3</strong><em>初始化进度</em></div>
           <article className={database?.configured ? "is-ready" : "is-blocked"}><i /><span>PostgreSQL</span><strong>{database?.configured ? "已配置" : "未配置"}</strong></article>
           <article className={snapshot?.freshness_status === "current" ? "is-ready" : "is-warning"}><i /><span>研究快照</span><strong>{snapshot?.as_of_date ?? "不可用"}</strong></article>
-          <article className={model?.configured && model.api_key_configured ? "is-ready" : "is-blocked"}><i /><span>小米MiMo</span><strong>{model?.configured ? model.model : "未配置"}</strong></article>
+          <article className={model?.configured && model.api_key_configured ? "is-ready" : "is-blocked"}><i /><span>{model?.provider_name ?? "AI模型"}</span><strong>{model?.configured ? model.model : "未配置"}</strong></article>
           <Link href="/settings">打开配置向导</Link>
         </section>
 
@@ -296,6 +327,7 @@ export function JiuzhangAiWorkspace() {
                 return <button type="button" key={definition.scope} className={activeScope === definition.scope ? "is-active" : ""} onClick={() => selectScope(definition.scope)}><span>{definition.code}</span><div><strong>{definition.title}</strong><small>{session ? `${session.data_cutoff ?? "未知截止"} · ${session.stale ? "已过期" : "已对齐"}` : "尚无会话"}</small></div><i className={session ? session.stale ? "is-warning" : "is-ready" : "is-empty"} /></button>;
               })}
             </div>
+            {staleSessionCount > 0 ? <button className="ai-stale-refresh" type="button" disabled={loading || !model?.configured} onClick={() => void refreshStaleSessions()}>顺序刷新 {staleSessionCount} 个过期会话</button> : null}
             <div className="ai-session-summary"><span>当前会话</span><strong>{scopeDefinition(activeScope).title}</strong><p>{scopeDefinition(activeScope).description}</p></div>
           </aside>
 
@@ -316,13 +348,13 @@ export function JiuzhangAiWorkspace() {
             </div> : <div className="ai-guided-empty">
               <span>READY FOR CONTROLLED RESEARCH</span>
               <h2>从一个可验证任务开始</h2>
-              <p>系统只把当前工作区的结构化证据提交给MiMo，不把开放式问题转换成未经授权的数据检索。</p>
+              <p>系统只把当前工作区的结构化证据提交给已配置模型，不把开放式问题转换成未经授权的数据检索。</p>
               <div>{scopeDefinitions.slice(0, 3).map((definition) => <button type="button" key={definition.scope} onClick={() => selectScope(definition.scope)}><span>{definition.code}</span><strong>{definition.prompt}</strong><small>{definition.description}</small></button>)}</div>
             </div>}
 
             <div className="ai-task-composer">
               <div><span>受控任务</span><strong>{scopeDefinition(activeScope).prompt}</strong><small>数据截止由工具自动绑定，不能在提示词中绕过。</small></div>
-              <button type="button" disabled={loading || !model?.configured || !database?.configured || !snapshot?.as_of_date} onClick={() => void generate(activeScope)}>{loading ? "MiMo处理中" : active ? "按最新证据重新生成" : "启动受控研究"}</button>
+              <button type="button" disabled={loading || !model?.configured || !database?.configured || !snapshot?.as_of_date} onClick={() => void generate(activeScope)}>{loading ? "AI模型处理中" : active ? "按最新证据重新生成" : "启动受控研究"}</button>
             </div>
           </section>
 
@@ -353,7 +385,7 @@ export function JiuzhangAiWorkspace() {
 
         <section className="ai-locked-prompts" id="ai-boundaries">
           <div><span>LOCKED PROMPT LIBRARY</span><h2>等待数据工具后解锁的场景</h2></div>
-          <article><strong>新能源板块资金流向</strong><p>缺少已验收的大单、主力和北向资金工具，不允许MiMo根据涨跌幅代替。</p><em>资金数据契约待接入</em></article>
+          <article><strong>新能源板块资金流向</strong><p>缺少已验收的大单、主力和北向资金工具，不允许AI模型根据涨跌幅代替。</p><em>资金数据契约待接入</em></article>
           <article><strong>茅台与五粮液财报估值对比</strong><p>需绑定财务披露日、估值截面和证券证据，不能用模型记忆回答。</p><em>财务时点工具待接入</em></article>
           <article><strong>半导体行业月度研报</strong><p>需先完成行业、事件、引用和草稿版本管理，再开放报告协作。</p><em>报告工作流待接入</em></article>
         </section>

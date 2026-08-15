@@ -2,6 +2,10 @@
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { AppShell } from "./AppShell";
+import {
+  CompanyGeographyMap,
+  type CompanyGeographyState,
+} from "./CompanyGeographyMap";
 import { CrossAssetMacroPanel } from "./CrossAssetMacroPanel";
 import { MarketDragonTigerPanel } from "./MarketDragonTigerPanel";
 import { ResearchPageHeader } from "./ResearchPageHeader";
@@ -89,10 +93,14 @@ function gateText(value: boolean | null | undefined, ready: string, blocked: str
 export function MarketWorkspace() {
   const [heatmap, setHeatmap] = useState<MarketHeatmapState>();
   const [factorStyle, setFactorStyle] = useState<MarketFactorStyleState>();
+  const [geography, setGeography] = useState<CompanyGeographyState>();
+  const [geographyUnavailable, setGeographyUnavailable] = useState(false);
   const [message, setMessage] = useState("正在聚合市场权威横截面");
   const [keyword, setKeyword] = useState("");
   const [exchange, setExchange] = useState("");
   const [industry, setIndustry] = useState("");
+  const [region, setRegion] = useState("");
+  const [city, setCity] = useState("");
   const [sortMode, setSortMode] = useState<SortMode>("circulating_market_value");
   const [page, setPage] = useState(1);
   const [selectedCode, setSelectedCode] = useState<string>();
@@ -112,6 +120,8 @@ export function MarketWorkspace() {
       setSelectedCode(requestedCode);
       setExchange("");
       setIndustry("");
+      setRegion("");
+      setCity("");
       setPage(1);
     }, 0);
     return () => window.clearTimeout(timer);
@@ -121,15 +131,22 @@ export function MarketWorkspace() {
     const controller = new AbortController();
     const load = async () => {
       try {
-        const [response, styleResponse] = await Promise.all([
+        const [response, styleResponse, geographyResponse] = await Promise.all([
           fetch(`${API_BASE}/market/heatmap`, { signal: controller.signal }),
           fetch(`${API_BASE}/market/factor-style`, { signal: controller.signal }),
+          fetch(`${API_BASE}/market/company-geography`, { signal: controller.signal }),
         ]);
         if (!response.ok) throw new Error("market snapshot unavailable");
         const snapshot = (await response.json()) as MarketHeatmapState;
         setHeatmap(snapshot);
         if (styleResponse.ok) {
           setFactorStyle((await styleResponse.json()) as MarketFactorStyleState);
+        }
+        if (geographyResponse.ok) {
+          setGeography((await geographyResponse.json()) as CompanyGeographyState);
+          setGeographyUnavailable(false);
+        } else {
+          setGeographyUnavailable(true);
         }
         setMessage(
           snapshot.latest_inputs_aligned
@@ -163,12 +180,25 @@ export function MarketWorkspace() {
     [heatmap],
   );
 
+  const selectedRegion = useMemo(
+    () => geography?.regions.find((item) => item.name === region),
+    [geography, region],
+  );
+  const geographySecurityCodes = useMemo(() => {
+    if (!selectedRegion) return undefined;
+    const cities = city
+      ? selectedRegion.cities.filter((item) => item.name === city)
+      : selectedRegion.cities;
+    return new Set(cities.flatMap((item) => item.security_codes));
+  }, [city, selectedRegion]);
+
   const filtered = useMemo(() => {
     const normalized = keyword.trim().toLocaleLowerCase("zh-CN");
     return universe
       .filter((stock) => {
         if (exchange && exchangeOf(stock.ts_code) !== exchange) return false;
         if (industry && stock.industry !== industry) return false;
+        if (geographySecurityCodes && !geographySecurityCodes.has(stock.ts_code)) return false;
         if (!normalized) return true;
         return `${stock.ts_code} ${stock.name} ${stock.industry}`
           .toLocaleLowerCase("zh-CN")
@@ -178,7 +208,7 @@ export function MarketWorkspace() {
         const difference = Number(right[sortMode]) - Number(left[sortMode]);
         return difference || left.ts_code.localeCompare(right.ts_code);
       });
-  }, [exchange, industry, keyword, sortMode, universe]);
+  }, [exchange, geographySecurityCodes, industry, keyword, sortMode, universe]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const visibleStocks = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
@@ -295,6 +325,8 @@ export function MarketWorkspace() {
     setKeyword("");
     setExchange("");
     setIndustry("");
+    setRegion("");
+    setCity("");
     setSortMode("circulating_market_value");
     setPage(1);
   }
@@ -343,7 +375,7 @@ export function MarketWorkspace() {
 
         <nav className="market-research-nav workspace-local-nav" aria-label="行情中心工作区导航">
           <a href="#market-pulse"><span>01 · MARKET</span><strong>市场态势</strong></a>
-          <a href="#security-universe"><span>02 · DISCOVERY</span><strong>证券发现</strong></a>
+          <a href="#company-geography"><span>02 · DISCOVERY</span><strong>证券发现</strong></a>
           <a href="#security-chart"><span>03 · SECURITY</span><strong>个股诊断</strong></a>
           <a href="#industry-activity"><span>04 · INDUSTRY</span><strong>行业联动</strong></a>
           <a href="#dragon-tiger-radar"><span>05 · EVENT</span><strong>龙虎榜</strong></a>
@@ -414,10 +446,20 @@ export function MarketWorkspace() {
           <div><span>02 · SECURITY DISCOVERY</span><h2>证券发现与个股诊断</h2></div>
           <p>{selectedStock ? `当前焦点 ${selectedStock.name} · ${selectedStock.ts_code} · ${selectedStock.industry}` : "先筛选证券，再沿同一截止日查看量价、因子和交易门禁。"}</p>
         </div>
+        <CompanyGeographyMap
+          data={geography}
+          unavailable={geographyUnavailable}
+          selectedRegion={region}
+          selectedCity={city}
+          onSelectRegion={(value) => { setRegion(value); setCity(""); setPage(1); }}
+          onSelectCity={(value) => { setCity(value); setPage(1); }}
+        />
         <form className="market-research-query" onSubmit={submitFilters}>
           <label className="query-keyword"><span>证券检索</span><input value={keyword} onChange={(event) => { setKeyword(event.target.value); setPage(1); }} placeholder="证券代码、名称或行业" /></label>
           <label><span>交易所</span><select value={exchange} onChange={(event) => { setExchange(event.target.value); setPage(1); }}><option value="">全部交易所</option><option value="SSE">上交所</option><option value="SZSE">深交所</option><option value="BSE">北交所</option></select></label>
           <label><span>行业</span><select value={industry} onChange={(event) => { setIndustry(event.target.value); setPage(1); }}><option value="">全部行业</option>{industries.map((item) => <option value={item} key={item}>{item}</option>)}</select></label>
+          <label><span>省级地区</span><select value={region} onChange={(event) => { setRegion(event.target.value); setCity(""); setPage(1); }}><option value="">全部地区</option>{geography?.regions.filter((item) => item.company_count > 0).map((item) => <option value={item.name} key={item.code}>{item.name}</option>)}</select></label>
+          <label><span>城市</span><select value={city} disabled={!selectedRegion} onChange={(event) => { setCity(event.target.value); setPage(1); }}><option value="">全部城市</option>{selectedRegion?.cities.map((item) => <option value={item.name} key={item.name}>{item.name}</option>)}</select></label>
           <label><span>排序口径</span><select value={sortMode} onChange={(event) => { setSortMode(event.target.value as SortMode); setPage(1); }}><option value="amount">成交额</option><option value="circulating_market_value">流通市值</option><option value="pct_change">涨跌幅</option></select></label>
           <button className="terminal-button" type="submit">应用筛选</button>
           <button className="terminal-button secondary" type="button" onClick={resetFilters}>重置</button>
@@ -489,7 +531,7 @@ export function MarketWorkspace() {
               <div><span>涨跌停</span><strong>{profile?.price_limit_known ? profile.close_at_up_limit ? "涨停收盘" : profile.close_at_down_limit ? "跌停收盘" : "非涨跌停" : "未知"}</strong></div>
               <div><span>研究资格</span><strong>{gateText(profile?.eligible_for_research, "通过", "受限")}</strong></div>
             </div>
-            <button className="market-evidence-button" type="button" disabled={!selectedSelection} onClick={() => setDrawerSelection(selectedSelection)}>打开完整证据与MiMo解读</button>
+            <button className="market-evidence-button" type="button" disabled={!selectedSelection} onClick={() => setDrawerSelection(selectedSelection)}>打开完整证据与受控AI解读</button>
             {evidenceDatesLag && (
               <p className="market-evidence-lag">
                 市场截面 {profile?.trade_date ?? "—"}；因子 {profile?.factor_trade_date ?? "缺失"}；交易门禁 {profile?.tradeability_trade_date ?? "缺失"}。滞后证据单独标注，不作为当日状态。

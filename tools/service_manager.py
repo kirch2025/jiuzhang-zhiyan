@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from log_rotation import rotate_log_before_start
+
 if os.name != "nt":
     raise SystemExit("service_manager.py currently supports Windows only")
 
@@ -182,7 +184,7 @@ def definitions() -> dict[str, ServiceDefinition]:
                 str(NODE),
                 str(VINEXT),
                 "dev",
-                "--host",
+                "--hostname",
                 "127.0.0.1",
                 "--port",
                 "3000",
@@ -465,6 +467,8 @@ def start_service(
 
     stdout_path = LOG_ROOT / f"{service.name}.stdout.log"
     stderr_path = LOG_ROOT / f"{service.name}.stderr.log"
+    rotate_log_before_start(stdout_path)
+    rotate_log_before_start(stderr_path)
     with (
         stdout_path.open("ab", buffering=0) as stdout,
         stderr_path.open("ab", buffering=0) as stderr,

@@ -524,6 +524,7 @@ export function FactorWorkspace() {
     <AppShell active="因子研究">
       <main className="content governance-workspace factor-workspace market-research-terminal institutional-workspace">
         <ResearchPageHeader
+          showModelEvidence
           code="FACTOR RESEARCH LAB · EVIDENCE V2"
           title="因子研究"
           description="从因子定义走向分层、周期、稳定性与分布诊断的统一研究实验室"

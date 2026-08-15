@@ -20,6 +20,7 @@ from app.data_repository import (
     quality_issues_are_quarantined,
 )
 from app.data_sync import FoundationSyncService
+from app.migrations import migration_directory
 
 
 def test_quality_issue_disposition_separates_phase_one_scope() -> None:
@@ -105,6 +106,20 @@ def test_missing_supplier_shareholder_count_is_reviewable_and_non_blocking() -> 
 def test_quarantined_supplier_identifier_does_not_block_batch_completion() -> None:
     assert FoundationSyncService._batch_completion_status(1, 1) == ("succeeded", 0)
     assert FoundationSyncService._batch_completion_status(2, 1) == ("partial", 1)
+
+
+def test_reviewed_quality_issue_migration_preserves_auditable_quarantine() -> None:
+    migration = (
+        migration_directory() / "0113_quality_issue_review_lifecycle.sql"
+    ).read_text("utf-8")
+
+    assert "status = 'acknowledged'" in migration
+    assert "reviewed_at" in migration
+    assert "reviewed_by" in migration
+    assert "review_note" in migration
+    assert "raw_data_record" in migration
+    assert "DELETE FROM DATA_QUALITY_ISSUE" not in migration.upper()
+    assert "UPDATE SECURITY_SHAREHOLDER_NUMBER" not in migration.upper()
 
 
 def test_only_fully_quarantined_rejected_row_is_non_blocking() -> None:

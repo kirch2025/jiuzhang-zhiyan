@@ -16,7 +16,7 @@ type AnalysisState = {
   scope: StrategyView;
   status: "succeeded";
   evidence_hash: string;
-  provider: "mimo";
+  provider: string;
   model_id: string;
   prompt_version: string;
   data_cutoff: string | null;
@@ -48,6 +48,7 @@ type Props = {
 
 type AiModelState = {
   configured: boolean;
+  provider_name: string | null;
   model: string | null;
   api_key_configured: boolean;
 };
@@ -131,7 +132,7 @@ export function StrategyAiDrawer({ open, scope, onClose }: Props) {
 
   async function generate() {
     setLoading(true);
-    setMessage("MiMo正在核对结构化证据，请稍候");
+    setMessage(`${modelState?.provider_name ?? "AI模型"}正在核对结构化证据，请稍候`);
     try {
       const response = await authFetch(API, {
         method: "POST",
@@ -142,11 +143,11 @@ export function StrategyAiDrawer({ open, scope, onClose }: Props) {
         }),
       });
       const body = (await response.json()) as AnalysisState & { detail?: string };
-      if (!response.ok) throw new Error(body.detail ?? "MiMo研究解读生成失败");
+      if (!response.ok) throw new Error(body.detail ?? "AI研究解读生成失败");
       setResult(body);
       setMessage("解读已归档，证据快照与当前数据一致");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "MiMo研究解读生成失败");
+      setMessage(error instanceof Error ? error.message : "AI研究解读生成失败");
     } finally {
       setLoading(false);
     }
@@ -175,8 +176,8 @@ export function StrategyAiDrawer({ open, scope, onClose }: Props) {
             <p>
               {scopeNames[scope]} · 结构化证据驱动 ·{" "}
               {modelState?.configured
-                ? `${modelState.model ?? "MiMo"} 已配置`
-                : "MiMo状态不可用"}
+                ? `${modelState.provider_name ?? "AI模型"} · ${modelState.model ?? "模型ID未知"}`
+                : "AI模型状态不可用"}
             </p>
           </div>
           <button type="button" aria-label="关闭" onClick={onClose}>
@@ -194,7 +195,7 @@ export function StrategyAiDrawer({ open, scope, onClose }: Props) {
             {loading ? "处理中…" : result ? "按当前证据重新生成" : "生成研究解读"}
           </button>
           <em>
-            MiMo：{modelState?.model ?? "状态不可用"} · 手动触发 ·
+            AI模型：{modelState?.provider_name ?? "状态不可用"} / {modelState?.model ?? "模型未知"} · 手动触发 ·
             不自动调参 · 不产生交易指令
           </em>
         </div>
@@ -260,7 +261,7 @@ export function StrategyAiDrawer({ open, scope, onClose }: Props) {
             <div className="strategy-ai-empty">
               <strong>等待生成受控研究解读</strong>
               <p>
-                系统将把当前工作区的结构化指标、门禁、数据质量和运行血缘提交给MiMo，
+                系统将把当前工作区的结构化指标、门禁、数据质量和运行血缘提交给已配置AI模型，
                 不会只凭图形像素猜测结论。
               </p>
             </div>

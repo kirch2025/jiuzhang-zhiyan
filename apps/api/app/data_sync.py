@@ -1642,7 +1642,7 @@ class FoundationSyncService:
                                 ),
                                 normalizer=normalize_concept_membership,
                                 upserter=repository.upsert_concept_memberships,
-                                key_fields=("concept_code", "ts_code"),
+                                key_fields=("concept_code", "con_code"),
                                 metadata={
                                     "ts_code": concept_code,
                                     "concept_code": concept_code,

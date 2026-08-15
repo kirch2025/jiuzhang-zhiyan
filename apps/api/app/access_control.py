@@ -13,6 +13,8 @@ from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
+from .security_policy import security_policy_state
+
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "testclient"})
 TOKEN_HEADER = "x-jiuzhang-operator-token"
@@ -41,6 +43,7 @@ def access_policy_state() -> dict[str, object]:
         "operator_token_configured": bool(configured_token),
         "loopback_mutations_allowed": require_local not in {"1", "true", "yes"},
         "remote_mutations_allowed": bool(configured_token),
+        **security_policy_state(),
     }
 
 

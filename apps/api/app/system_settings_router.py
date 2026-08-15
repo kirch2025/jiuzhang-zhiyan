@@ -4,9 +4,10 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from .access_control import access_policy_state
+from .ai_model_catalog import provider_presets
 from .automation_scheduler import daily_sync_scheduler
 from .config_store import ConfigStoreError, EncryptedBootstrapStore
-from .credential_probe import probe_akshare, probe_mimo, probe_tdx, probe_tushare
+from .credential_probe import probe_ai_model, probe_akshare, probe_tdx, probe_tushare
 from .database import (
     DatabaseUnavailableError,
     close_database_pools,
@@ -16,9 +17,11 @@ from .database import (
 from .database_probe import test_database_connection
 from .dependencies import get_store
 from .observability import runtime_metrics
+from .security_policy import security_policy_state
 from .system_settings_schemas import (
     AccessPolicyState,
     AiModelInput,
+    AiModelProviderPreset,
     AiModelState,
     AutomationScheduleInput,
     AutomationScheduleState,
@@ -56,6 +59,11 @@ def readiness(
             "postgresql": "unconfigured",
             "data_sources": "ready" if data_sources.configured else "unconfigured",
             "ai_model": "ready" if ai_model.configured else "unconfigured",
+            "security_policy": (
+                "ready"
+                if bool(security_policy_state()["current_mode_valid"])
+                else "unconfigured"
+            ),
         }
         if database.configured:
             with open_database(store) as connection:
@@ -226,9 +234,25 @@ def ai_model_state(
         ) from exc
 
 
+@router.get(
+    "/api/v1/system/ai-model/providers",
+    response_model=list[AiModelProviderPreset],
+)
+def ai_model_providers() -> list[AiModelProviderPreset]:
+    return provider_presets()
+
+
 @router.post("/api/v1/system/ai-model/test", response_model=CredentialTestResult)
-def ai_model_test(config: AiModelInput) -> CredentialTestResult:
-    return probe_mimo(config)
+def ai_model_test(
+    config: AiModelInput,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> CredentialTestResult:
+    try:
+        return probe_ai_model(store.resolved_ai_model(config))
+    except ConfigStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
 
 
 @router.put("/api/v1/system/ai-model", response_model=AiModelState)
@@ -242,12 +266,14 @@ def ai_model_save(
         result = store.save_ai_model(config)
         request.state.audit_detail = {
             "provider": result.provider,
+            "provider_name": result.provider_name,
+            "protocol": result.protocol,
             "model_before": previous.model,
             "model_after": result.model,
             "base_url_changed": previous.base_url != result.base_url,
             "credential_replaced": True,
         }
-        request.state.audit_target_id = result.model or "mimo"
+        request.state.audit_target_id = result.model or result.provider or "ai-model"
         return result
     except ConfigStoreError as exc:
         raise HTTPException(

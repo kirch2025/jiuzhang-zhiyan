@@ -60,6 +60,12 @@ def test_intraday_market_shadow_contract_is_bounded() -> None:
         in batch_verification_migration.lower()
     )
     assert "passed_count + failed_count = eligible_count" in batch_verification_migration
+    time_evidence_migration = (
+        migration_directory() / "0115_intraday_quote_time_evidence.sql"
+    ).read_text("utf-8")
+    assert "source_event_time" in time_evidence_migration
+    assert "received_at" in time_evidence_migration
+    assert "collector time alone can never produce realtime" in time_evidence_migration
 
 
 def test_tdx_shadow_quote_uses_current_candle_and_batch_time() -> None:
@@ -69,6 +75,7 @@ def test_tdx_shadow_quote_uses_current_candle_and_batch_time() -> None:
         row={
             "ErrorId": 0,
             "Date": ["20260731", "20260803"],
+            "Time": ["0", "100059"],
             "Open": ["9.95", "10.10"],
             "High": ["10.05", "10.60"],
             "Low": ["9.90", "10.00"],
@@ -93,16 +100,74 @@ def test_tdx_shadow_quote_uses_current_candle_and_batch_time() -> None:
     assert quote["low"] == Decimal("10.00")
     assert quote["amount"] == Decimal("25000.0")
     assert quote["captured_at"] == captured
+    assert quote["source_event_time"] == datetime(
+        2026, 8, 3, 10, 0, 59, tzinfo=SHANGHAI
+    )
+    assert quote["freshness_status"] == "realtime"
     assert quote["authority_date"] == date(2026, 7, 31)
 
 
-def test_intraday_security_shadow_discloses_provisional_vwap_and_staleness() -> None:
+def test_tdx_shadow_quote_never_infers_freshness_from_collector_time() -> None:
     captured = datetime(2026, 8, 3, 10, 1, tzinfo=SHANGHAI)
+    base_row = {
+        "ErrorId": 0,
+        "Date": ["20260731", "20260803"],
+        "Open": ["9.95", "10.10"],
+        "High": ["10.05", "10.60"],
+        "Low": ["9.90", "10.00"],
+        "Close": ["10.00", "10.50"],
+        "Volume": ["100", "200"],
+        "Amount": ["1.2", "2.5"],
+    }
+    universe = {
+        "trade_date": date(2026, 7, 31),
+        "name": "平安银行",
+        "industry": "银行",
+        "circulating_market_value": Decimal("100000000"),
+    }
+
+    missing = parse_tdx_shadow_quote(
+        ts_code="000001.SZ",
+        row={**base_row, "Time": ["0", "0"]},
+        trade_date=captured,
+        captured_at=captured,
+        universe=universe,
+    )
+    future = parse_tdx_shadow_quote(
+        ts_code="000001.SZ",
+        row={**base_row, "Time": ["0", "100106"]},
+        trade_date=captured,
+        captured_at=captured,
+        universe=universe,
+    )
+    delayed = parse_tdx_shadow_quote(
+        ts_code="000001.SZ",
+        row={**base_row, "Time": ["0", "100030"]},
+        trade_date=captured,
+        captured_at=captured,
+        universe=universe,
+    )
+
+    assert missing is not None and missing["freshness_status"] == "unverified"
+    assert missing["source_event_time"] is None
+    assert missing["transport_latency_ms"] is None
+    assert future is not None and future["freshness_status"] == "unverified"
+    assert future["source_event_time"] is None
+    assert delayed is not None and delayed["freshness_status"] == "delayed"
+    assert delayed["transport_latency_ms"] == 30_000
+
+
+def test_intraday_security_shadow_discloses_provisional_vwap_and_staleness() -> None:
+    captured = datetime(2026, 8, 3, 10, 2, tzinfo=SHANGHAI)
     raw = {
         "ts_code": "000001.SZ",
         "trade_date": date(2026, 8, 3),
         "authority_date": date(2026, 7, 31),
         "captured_at": captured,
+        "source_event_time": datetime(2026, 8, 3, 10, 1, 59, tzinfo=SHANGHAI),
+        "received_at": captured,
+        "freshness_status": "realtime",
+        "transport_latency_ms": 1000,
         "open": Decimal("10.10"),
         "high": Decimal("10.60"),
         "low": Decimal("10.00"),
@@ -190,8 +255,10 @@ def test_intraday_market_session_has_opening_warmup_and_lunch_freeze() -> None:
         return datetime(2026, 8, 3, hour, minute, tzinfo=SHANGHAI)
 
     assert market_session(local(8, 59)) == "closed"
-    assert market_session(local(9, 34)) == "preopen"
-    assert market_session(local(9, 35)) == "open"
+    assert market_session(local(9, 14)) == "closed"
+    assert market_session(local(9, 15)) == "preopen"
+    assert market_session(local(9, 29)) == "preopen"
+    assert market_session(local(9, 30)) == "open"
     assert market_session(local(11, 30)) == "lunch"
     assert market_session(local(13, 0)) == "open"
     assert market_session(local(15, 0)) == "closed"
@@ -268,5 +335,20 @@ def test_historical_intraday_market_snapshot_is_stale_in_every_session() -> None
         {"market_session": "closed"},
         datetime(2026, 8, 9, 14, 0, tzinfo=SHANGHAI),
     )
+    same_day_closed = build_intraday_market_payload(
+        {
+            **raw,
+            "latest": {
+                **raw["latest"],
+                "trade_date": date(2026, 8, 9),
+                "captured_at": datetime(
+                    2026, 8, 9, 14, 43, 27, tzinfo=SHANGHAI
+                ),
+            },
+        },
+        {"market_session": "closed"},
+        datetime(2026, 8, 9, 16, 34, tzinfo=SHANGHAI),
+    )
 
     assert result["status"] == "stale"
+    assert same_day_closed["status"] == "stale"

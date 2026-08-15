@@ -138,6 +138,8 @@ def _run_name(job_type: str, parameters: dict[str, Any]) -> str:
         return "LightGBM / XGBoost挑战与绩效评估"
     if job_type == "model_research_inference":
         return "LightGBM / XGBoost最新因子日推理"
+    if job_type == "model_friday_ai_review":
+        return "周五三模型共识池AI二次复核"
     if job_type == "daily_backfill":
         return "历史日线回补"
     if job_type == "reference_backfill":
@@ -571,7 +573,7 @@ def load_task_control_state(
         {
             "code": "intraday-shadow",
             "name": "盘中市场参考采集",
-            "schedule": "开放交易日 09:35–11:30 / 13:00–15:00；60秒观察",
+            "schedule": "开放交易日 09:30–11:30 / 13:00–15:00；60秒观察",
             "enabled": True,
             "running": bool(intraday.get("scheduler_running")),
             "state": _schedule_state(

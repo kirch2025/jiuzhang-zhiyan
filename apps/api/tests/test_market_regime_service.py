@@ -1,7 +1,10 @@
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 from app.market_regime_service import MarketRegimeService, build_market_regime
+
+REPOSITORY_SOURCE = Path(__file__).parents[1] / "app" / "data_repository.py"
 
 
 def regime_row(
@@ -104,3 +107,18 @@ def test_market_regime_cache_is_bound_to_authoritative_trade_date() -> None:
 
     assert first is second
     assert calls == 1
+
+
+def test_market_regime_and_heatmap_exclude_nontrading_reference_rows() -> None:
+    source = REPOSITORY_SOURCE.read_text(encoding="utf-8")
+    heatmap_query = source.split("def market_heatmap_rows", maxsplit=1)[1].split(
+        "def market_regime_rows", maxsplit=1
+    )[0]
+    regime_query = source.split("def market_regime_rows", maxsplit=1)[1].split(
+        "def market_kdj_rows", maxsplit=1
+    )[0]
+
+    assert "bar.volume > 0" in heatmap_query
+    assert "bar.amount > 0" in heatmap_query
+    assert "bar.volume > 0" in regime_query
+    assert "bar.amount > 0" in regime_query

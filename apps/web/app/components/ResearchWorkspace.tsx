@@ -204,13 +204,13 @@ const workspaceSpecs: Record<WorkspaceId, WorkspaceSpec> = {
   },
   ai: {
     active: "九章AI",
-    code: "JIUZHANG AI · MIMO",
+    code: "JIUZHANG AI · CONTROLLED MODEL",
     title: "九章AI",
-    subtitle: "由小米MiMo驱动、受权限与量化工具约束的研究助手和报告协作空间",
+    subtitle: "由当前AI模型驱动、受权限与量化工具约束的研究助手和报告协作空间",
     primaryLabel: "进入模型设置",
     resultTitle: "研究会话与引用",
     emptyTitle: "尚无可验证的AI研究会话",
-    emptyDescription: "配置MiMo API并授权可信数据工具后才能开始研究；模型不得脱离工具生成行情、财务指标或绩效数字。",
+    emptyDescription: "配置并验证AI模型、授权可信数据工具后才能开始研究；模型不得脱离工具生成行情、财务指标或绩效数字。",
     columns: ["会话标题", "模型版本", "数据截止", "工具调用", "引用完整性", "事实校验", "审核状态", "归档"],
     stages: [
       ["模型配置", "待校验"],
@@ -219,7 +219,7 @@ const workspaceSpecs: Record<WorkspaceId, WorkspaceSpec> = {
       ["研究会话", "未开始"],
     ],
     methods: [
-      ["模型定位", "MiMo负责理解、推理、编排和撰写"],
+      ["模型定位", "当前AI模型负责理解、推理、编排和撰写"],
       ["数值边界", "行情、因子、回测和风险数值仅来自工具"],
       ["引用要求", "结论附数据截止时间、来源和版本"],
       ["人工审核", "关键报告与组合建议默认需要审核"],

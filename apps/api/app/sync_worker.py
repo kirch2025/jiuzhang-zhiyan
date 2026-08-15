@@ -7,20 +7,30 @@ import os
 import signal
 import time
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from .backtest_center_service import BacktestCenterService
 from .config_store import EncryptedBootstrapStore
 from .daily_workflow_service import DailyWorkflowService
 from .data_sync import FoundationSyncService
 from .database import DatabaseUnavailableError, close_database_pools, open_database
 from .domain_job_dispatcher import execute_domain_job
 from .durable_task_queue import DOMAIN_JOB_TYPES
+from .etl_maintenance import analyze_after_bulk_job
 from .migrations import MigrationError, apply_migrations
+from .model_friday_action_service import ModelFridayActionService
 from .model_research_service import ModelResearchService
+from .model_v15_improvement_service import ModelV15ImprovementService
+from .read_model_service import (
+    BACKTEST_READINESS_MODEL,
+    OperationalReadModelService,
+)
 from .schemas import (
+    BacktestCenterReadinessState,
     DailyBackfillRequest,
     DailyWorkflowRequest,
     DividendBackfillRequest,
@@ -28,6 +38,7 @@ from .schemas import (
     MarketEvidenceSyncRequest,
     ReferenceBackfillRequest,
 )
+from .sync_job_repository import SyncJobRepository
 
 SUPPORTED_JOB_TYPES = DOMAIN_JOB_TYPES | frozenset(
     {
@@ -38,6 +49,8 @@ SUPPORTED_JOB_TYPES = DOMAIN_JOB_TYPES | frozenset(
         "market_evidence_sync",
         "model_research_challenge",
         "model_research_inference",
+        "model_friday_ai_review",
+        "model_v15_label_experiment",
         "daily_workflow",
     }
 )
@@ -45,6 +58,16 @@ RUN_ROOT = Path(__file__).resolve().parents[3] / "var" / "run"
 HEARTBEAT_PATH = RUN_ROOT / "sync-worker.heartbeat.json"
 POLL_SECONDS = 3.0
 DEFAULT_TIMEOUT_SECONDS = 3600
+READ_MODEL_REFRESH_JOB_TYPES = frozenset(
+    {
+        "foundation_sync",
+        "daily_backfill",
+        "reference_backfill",
+        "dividend_backfill",
+        "market_evidence_sync",
+        "daily_workflow",
+    }
+)
 logger = logging.getLogger("jiuzhang.worker")
 
 
@@ -154,6 +177,24 @@ def _execute_job(job: dict[str, Any]) -> None:
     if job_type == "model_research_inference":
         ModelResearchService(store=EncryptedBootstrapStore()).run_inference_job(job_id)
         return
+    if job_type == "model_friday_ai_review":
+        state = ModelFridayActionService(store=EncryptedBootstrapStore()).review_latest()
+        with open_database() as connection:
+            SyncJobRepository(connection).complete_job(
+                job_id,
+                "succeeded",
+                {
+                    "pool_id": str(state["pool"]["id"]),
+                    "review_id": str(state["ai_review"]["id"]),
+                    "retained_count": int(state["ai_review"]["retained_count"]),
+                    "evidence_hash": state["ai_review"]["evidence_hash"],
+                    "automatic_execution_allowed": False,
+                },
+            )
+        return
+    if job_type == "model_v15_label_experiment":
+        ModelV15ImprovementService(store=EncryptedBootstrapStore()).run_job(job_id)
+        return
     if job_type == "daily_workflow":
         DailyWorkflowService(store=EncryptedBootstrapStore()).run_job(
             job_id,
@@ -202,6 +243,45 @@ def _write_heartbeat(*, state: str, job_id: UUID | None = None) -> None:
         encoding="utf-8",
     )
     temporary.replace(HEARTBEAT_PATH)
+
+
+def _refresh_operational_read_models(job_id: UUID, job_type: str) -> None:
+    if job_type not in READ_MODEL_REFRESH_JOB_TYPES:
+        return
+    try:
+        with open_database() as connection:
+            row = connection.execute(
+                "select status from sync_job where id=%s",
+                (job_id,),
+            ).fetchone()
+            if row is None or str(row["status"]) not in {"succeeded", "partial"}:
+                return
+            analyzed_tables = analyze_after_bulk_job(connection, job_type)
+            service = OperationalReadModelService(connection)
+            service.data_overview(force=True)
+            service.technical_breadth(force=True)
+            backtest_readiness = BacktestCenterReadinessState.model_validate(
+                BacktestCenterService().readiness()
+            )
+            service.snapshots.save(
+                BACKTEST_READINESS_MODEL,
+                backtest_readiness.model_dump(mode="json"),
+                data_as_of=None,
+                refresh_duration_ms=Decimal("0"),
+            )
+        _log_event(
+            "operational_read_models_refreshed",
+            job_id=str(job_id),
+            job_type=job_type,
+            analyzed_tables=list(analyzed_tables),
+        )
+    except Exception as exc:  # The source job remains authoritative and successful.
+        _log_event(
+            "operational_read_model_refresh_failed",
+            job_id=str(job_id),
+            job_type=job_type,
+            error_type=type(exc).__name__,
+        )
 
 
 def main() -> int:
@@ -296,6 +376,8 @@ def main() -> int:
             outcome=worker_outcome,
             exit_code=process.exitcode,
         )
+        if worker_outcome == "completed":
+            _refresh_operational_read_models(job_id, job_type)
         _write_heartbeat(state="idle")
 
     close_database_pools()

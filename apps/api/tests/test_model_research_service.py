@@ -14,10 +14,14 @@ from app.model_research_service import (
     LIGHTGBM_ALGORITHMS,
     LIGHTGBM_PARAMETER_TRIALS,
     LIGHTGBM_PARAMETERS,
+    MODEL_RESEARCH_VERSION,
+    PRIMARY_FIXED_TRIAL_CODE,
+    SAMPLING_PROTOCOL_VERSION,
     XGBOOST_PARAMETERS,
     ModelResearchService,
     ResearchDataset,
     _ndcg_at_k,
+    _population_stability_index,
     _relevance_by_date,
 )
 
@@ -185,6 +189,91 @@ def test_lightgbm_and_xgboost_share_identical_split_fingerprints() -> None:
     assert len(parameter_search["trials"]) == len(LIGHTGBM_PARAMETER_TRIALS)
     assert sum(bool(trial["selected"]) for trial in parameter_search["trials"]) == 1
     assert all(trial["test_used_for_selection"] is False for trial in parameter_search["trials"])
+
+
+def test_v14_primary_candidate_locks_p3_to_isolate_sampling_change() -> None:
+    service = ModelResearchService()
+    train = _synthetic_rank_dataset(start=date(2024, 1, 1), seed=211)
+    validation = _synthetic_rank_dataset(start=date(2025, 1, 1), seed=212)
+    test = _synthetic_rank_dataset(start=date(2026, 1, 1), seed=213)
+
+    result = service._train_and_evaluate(
+        "lightgbm_lambdarank",
+        train,
+        validation,
+        test,
+        per_day_cap=30,
+        fixed_lightgbm_trial_code=PRIMARY_FIXED_TRIAL_CODE,
+    )
+
+    search = result["parameter_search"]
+    assert MODEL_RESEARCH_VERSION == "v1.4"
+    assert search["trial_budget"] == 1
+    assert search["fixed_trial_code"] == "P3_SHALLOW_DIVERSIFIED"
+    assert search["isolated_variable"] == "training_cross_section_sampling_only"
+    assert [trial["trial_code"] for trial in search["trials"]] == [
+        "P3_SHALLOW_DIVERSIFIED"
+    ]
+    assert search["trials"][0]["selected"] is True
+
+
+def test_v14_sampling_query_is_pit_stratified_and_deterministic() -> None:
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "model_research_service.py"
+    ).read_text("utf-8")
+
+    assert SAMPLING_PROTOCOL_VERSION == "jz-stratified-cross-section-sample-v1.0"
+    assert "membership.classification_source='SW2021'" in source
+    assert "membership.valid_from<=processed.trade_date" in source
+    assert "processed.trade_date<membership.valid_to_exclusive" in source
+    assert "ntile(3) over" in source
+    assert "raw_size_log_mv" in source
+    assert "raw_liquidity_20" in source
+    assert "stratum_rank - 0.5" in source
+    assert "proportional_sample_rank <= %s" in source
+    assert "historical_replay_not_sealed" in source
+    assert "production_release_pointer" not in source
+
+
+def test_sampling_evidence_reports_true_sample_to_eligible_coverage() -> None:
+    dataset = _synthetic_rank_dataset(start=date(2024, 1, 1), seed=301)
+    unique_dates = sorted(set(dataset.dates))
+    dataset = ResearchDataset(
+        features=dataset.features,
+        returns=dataset.returns,
+        relevance=dataset.relevance,
+        qids=dataset.qids,
+        securities=dataset.securities,
+        dates=dataset.dates,
+        industry_keys=["I1" if index % 2 else "I2" for index in range(len(dataset.dates))],
+        size_buckets=np.tile(np.asarray([1, 2, 3]), len(dataset.dates) // 3),
+        liquidity_buckets=np.tile(
+            np.asarray([3, 2, 1]), len(dataset.dates) // 3
+        ),
+        eligible_universe_sizes={item: 60 for item in unique_dates},
+    )
+
+    evidence = ModelResearchService._sampling_evidence(dataset)
+
+    assert evidence["protocol_version"] == SAMPLING_PROTOCOL_VERSION
+    assert evidence["sample_rows"] == 540
+    assert evidence["eligible_rows"] == 1080
+    assert evidence["sampling_coverage_ratio"] == 0.5
+    assert evidence["minimum_rows_per_day"] == 30
+    assert evidence["maximum_rows_per_day"] == 30
+    assert evidence["industry_count"] == 2
+    assert evidence["selection_or_promotion_allowed"] is False
+
+
+def test_psi_is_small_for_same_distribution_and_flags_shift() -> None:
+    reference = np.linspace(-2.0, 2.0, 1000, dtype=np.float64)
+    same = reference.copy()
+    shifted = reference + 3.0
+
+    assert _population_stability_index(reference, same) < 1e-8
+    assert _population_stability_index(reference, shifted) > 0.25
 
 
 def test_lightgbm_family_has_explicit_5_20_60_day_research_tracks() -> None:

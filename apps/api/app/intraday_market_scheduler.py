@@ -4,6 +4,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime, time
 from threading import Event, Lock, Thread
+from time import monotonic
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -29,11 +30,11 @@ MarketSession = Literal["preopen", "open", "lunch", "closed"]
 
 def market_session(now: datetime) -> MarketSession:
     local_time = now.timetz().replace(tzinfo=None)
-    if local_time < time(9, 0):
+    if local_time < time(9, 15):
         return "closed"
-    if local_time < time(9, 35):
+    if local_time < time(9, 30):
         return "preopen"
-    if time(9, 35) <= local_time < time(11, 30):
+    if time(9, 30) <= local_time < time(11, 30):
         return "open"
     if time(11, 30) <= local_time < time(13, 0):
         return "lunch"
@@ -62,7 +63,7 @@ class IntradayMarketScheduler:
             "last_check_at": None,
             "last_success_at": None,
             "last_run_id": None,
-            "last_decision": "盘中实时参考调度尚未启动",
+            "last_decision": "分钟级盘中参考调度尚未启动",
             "last_error": None,
             "market_session": "closed",
         }
@@ -105,13 +106,12 @@ class IntradayMarketScheduler:
             self._runtime.update(values)
 
     def _loop(self) -> None:
-        delay = self.run_once()
         while not self._stop.is_set():
-            self._wake.wait(delay)
-            self._wake.clear()
-            if self._stop.is_set():
-                break
+            cycle_started = monotonic()
             delay = self.run_once()
+            remaining = max(0.0, delay - (monotonic() - cycle_started))
+            self._wake.wait(remaining)
+            self._wake.clear()
 
     def run_once(self, now: datetime | None = None) -> float:
         if not self._run_lock.acquire(blocking=False):
@@ -152,7 +152,7 @@ class IntradayMarketScheduler:
                 return self._refresh_seconds
             if session != "open":
                 decisions = {
-                    "preopen": "09:35前处于盘中温度预热期",
+                    "preopen": "09:15—09:25集合竞价观察，09:25—09:30冻结等待开盘",
                     "lunch": "午间休市，冻结当日最后合格快照",
                 }
                 self._update(last_decision=decisions[session])
@@ -162,7 +162,7 @@ class IntradayMarketScheduler:
             self._update(
                 last_success_at=completed,
                 last_run_id=run_id,
-                last_decision="盘中全市场实时参考已通过门禁",
+                last_decision="分钟级全市场盘中快照已通过门禁",
                 last_error=None,
             )
             return self._refresh_seconds

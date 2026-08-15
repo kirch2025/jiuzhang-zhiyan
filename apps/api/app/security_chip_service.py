@@ -1,6 +1,6 @@
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any
+from typing import Any, Literal
 
 from .config_store import ConfigStoreError, EncryptedBootstrapStore
 from .data_repository import DataRepository
@@ -213,7 +213,9 @@ def build_security_chip_history_state(
     )
     ready_dates = {state.trade_date for state in ready}
     missing_dates = [item for item in requested_dates if item not in ready_dates]
-    status = "ready" if ready and not missing_dates else "partial" if ready else "unavailable"
+    status: Literal["ready", "partial", "unavailable"] = (
+        "ready" if ready and not missing_dates else "partial" if ready else "unavailable"
+    )
     return SecurityChipHistoryState(
         status=status,
         ts_code=ts_code,

@@ -54,6 +54,32 @@ def _series(row: RawRow, name: str) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def _tdx_source_event_time(
+    date_value: Any,
+    time_value: Any,
+    received_at: datetime,
+) -> datetime | None:
+    date_digits = "".join(character for character in str(date_value or "") if character.isdigit())
+    time_digits = "".join(character for character in str(time_value or "") if character.isdigit())
+    if len(date_digits) < 8 or not time_digits or int(time_digits) == 0:
+        return None
+    hhmmss = (
+        time_digits[-4:].zfill(4) + "00"
+        if len(time_digits) <= 4
+        else time_digits[-6:].zfill(6)
+    )
+    try:
+        parsed = datetime.strptime(date_digits[:8] + hhmmss, "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    source_time = parsed.replace(tzinfo=SHANGHAI_TZ)
+    # A provider timestamp may lead the collector clock by a few seconds, but
+    # a materially future value is not usable freshness evidence.
+    if (source_time - received_at).total_seconds() > 5:
+        return None
+    return source_time
+
+
 def _score(value: Decimal) -> Decimal:
     return min(HUNDRED, max(ZERO, value)).quantize(
         Decimal("0.1"),
@@ -86,6 +112,7 @@ def parse_tdx_shadow_quote(
     if str(row.get("ErrorId", "0")) != "0":
         return None
     dates = [str(value).replace("-", "") for value in _series(row, "Date")]
+    times = _series(row, "Time")
     opens = [_decimal(value) for value in _series(row, "Open")]
     highs = [_decimal(value) for value in _series(row, "High")]
     lows = [_decimal(value) for value in _series(row, "Low")]
@@ -98,6 +125,19 @@ def parse_tdx_shadow_quote(
         or dates[-1] != trade_date.strftime("%Y%m%d")
     ):
         return None
+    source_event_time = _tdx_source_event_time(
+        dates[-1],
+        times[-1] if times else None,
+        captured_at,
+    )
+    event_age_seconds = (
+        max(0, int((captured_at - source_event_time).total_seconds()))
+        if source_event_time is not None
+        else None
+    )
+    transport_latency_ms = (
+        event_age_seconds * 1000 if event_age_seconds is not None else None
+    )
     price = closes[-1]
     previous_close = closes[-2]
     open_price = opens[-1] if len(opens) == len(dates) else None
@@ -142,6 +182,18 @@ def parse_tdx_shadow_quote(
         "trade_date": trade_date.date(),
         "authority_date": universe["trade_date"],
         "captured_at": captured_at,
+        "source_event_time": source_event_time,
+        "received_at": captured_at,
+        "transport_latency_ms": transport_latency_ms,
+        "freshness_status": (
+            "unverified"
+            if event_age_seconds is None
+            else (
+                "realtime"
+                if event_age_seconds <= 5
+                else ("delayed" if event_age_seconds <= 180 else "stale")
+            )
+        ),
         "name": str(universe["name"]),
         "industry": str(universe.get("industry") or "未分类"),
         "price": price,
@@ -233,7 +285,7 @@ def build_intraday_market_aggregate(quotes: list[dict[str, Any]]) -> dict[str, A
             "score": None,
             "weight": "15",
             "available": False,
-            "evidence": "当日权威涨跌停价尚未接入盘中实时参考层",
+            "evidence": "当日权威涨跌停价尚未接入分钟级盘中参考层",
         },
         {
             "key": "activity",
@@ -307,6 +359,29 @@ class IntradayMarketShadowService:
         run_id: UUID,
         captured_start: datetime,
     ) -> UUID:
+        connection.execute(
+            """
+            update intraday_market_snapshot_run
+            set status='failed',
+                capture_completed_at=%s,
+                duration_ms=greatest(
+                    0,
+                    extract(epoch from (%s - capture_started_at))::integer * 1000
+                ),
+                error_summary=coalesce(
+                    error_summary,
+                    '采集进程中断，已由后续分钟批次自动关闭'
+                )
+            where status='running'
+              and capture_started_at < %s - make_interval(secs => %s)
+            """,
+            (
+                captured_start,
+                captured_start,
+                captured_start,
+                SCAN_DEADLINE_SECONDS + 15,
+            ),
+        )
         universe_rows = DataRepository(connection).market_heatmap_rows()
         if not universe_rows:
             raise IntradayMarketError("收盘权威热力图证券范围为空")
@@ -360,7 +435,14 @@ class IntradayMarketShadowService:
                         payload = self._adapter.fetch_daily(
                             batch,
                             count=2,
-                            field_list=["Date", "Close", "Volume", "Amount"],
+                            field_list=[
+                                "Date",
+                                "Time",
+                                "Close",
+                                "Volume",
+                                "Amount",
+                            ],
+                            fill_data=False,
                         )
                         break
                     except DataSourceError:
@@ -418,7 +500,13 @@ class IntradayMarketShadowService:
             "scan_deadline_seconds": int(SCAN_DEADLINE_SECONDS),
             "maximum_batch_attempts": MAX_BATCH_ATTEMPTS,
             "batch_retry_count": batch_retry_count,
-            "field_time_semantics": "collector_batch_time",
+            "field_time_semantics": "provider_event_time_or_unverified_collector_time",
+            "source_event_time_count": sum(
+                1 for item in quotes if item["source_event_time"] is not None
+            ),
+            "realtime_evidence_count": sum(
+                1 for item in quotes if item["freshness_status"] == "realtime"
+            ),
         }
         gate_failures: list[str] = []
         if coverage < MIN_TOTAL_COVERAGE:
@@ -466,12 +554,15 @@ class IntradayMarketShadowService:
                     """
                     insert into intraday_market_quote_current(
                         ts_code, snapshot_run_id, trade_date, authority_date,
-                        captured_at, name, industry, open, high, low, price,
+                        captured_at, source_event_time, received_at,
+                        transport_latency_ms, freshness_status,
+                        name, industry, open, high, low, price,
                         previous_close, pct_change, volume, amount,
                         prior_circulating_market_value, source, quality_status
                     ) values (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s, %s, 'valid'
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, 'valid'
                     )
                     """,
                     [
@@ -481,6 +572,10 @@ class IntradayMarketShadowService:
                             item["trade_date"],
                             item["authority_date"],
                             item["captured_at"],
+                            item["source_event_time"],
+                            item["received_at"],
+                            item["transport_latency_ms"],
+                            item["freshness_status"],
                             item["name"],
                             item["industry"],
                             item["open"],
@@ -586,7 +681,8 @@ def load_intraday_market_state(
                    run.received_security_count, run.valid_security_count,
                    run.coverage_ratio, run.minimum_industry_coverage,
                    run.capture_started_at, run.capture_completed_at,
-                   run.capture_skew_ms, run.duration_ms, run.batch_count
+                   run.capture_skew_ms, run.duration_ms, run.batch_count,
+                   run.gate_evidence
             from intraday_market_state_aggregate aggregate
             join intraday_market_snapshot_run run
               on run.id=aggregate.snapshot_run_id
@@ -683,7 +779,9 @@ def load_intraday_security_quote(
         row = connection.execute(
             """
             select quote.ts_code, quote.trade_date, quote.authority_date,
-                   quote.captured_at, quote.open, quote.high, quote.low,
+                   quote.captured_at, quote.source_event_time, quote.received_at,
+                   quote.transport_latency_ms, quote.freshness_status,
+                   quote.open, quote.high, quote.low,
                    quote.price, quote.previous_close, quote.pct_change,
                    quote.volume, quote.amount, quote.source,
                    quote.quality_status, run.coverage_ratio,
@@ -967,12 +1065,20 @@ def build_intraday_security_payload(
     checked_at = now or datetime.now(SHANGHAI_TZ)
     if checked_at.tzinfo is None:
         checked_at = checked_at.replace(tzinfo=SHANGHAI_TZ)
-    captured_at = raw["captured_at"]
-    if captured_at.tzinfo is None:
-        captured_at = captured_at.replace(tzinfo=SHANGHAI_TZ)
-    age_seconds = max(0.0, (checked_at - captured_at).total_seconds())
+    source_event_time = raw.get("source_event_time")
+    if isinstance(source_event_time, datetime) and source_event_time.tzinfo is None:
+        source_event_time = source_event_time.replace(tzinfo=SHANGHAI_TZ)
+    age_seconds = (
+        max(0.0, (checked_at - source_event_time).total_seconds())
+        if isinstance(source_event_time, datetime)
+        else None
+    )
     same_trade_date = raw["trade_date"] == checked_at.date()
-    stale = not same_trade_date or (session == "open" and age_seconds > 180)
+    stale = (
+        not same_trade_date
+        or source_event_time is None
+        or (session == "open" and age_seconds is not None and age_seconds > 5)
+    )
     ohlc_complete = all(
         raw.get(field) is not None for field in ("open", "high", "low", "price")
     )
@@ -989,6 +1095,12 @@ def build_intraday_security_payload(
         "trade_date": raw["trade_date"],
         "authority_date": raw["authority_date"],
         "captured_at": raw["captured_at"],
+        "source_event_time": raw.get("source_event_time"),
+        "received_at": raw.get("received_at"),
+        "freshness_status": (
+            "stale" if stale and source_event_time is not None else raw["freshness_status"]
+        ),
+        "transport_latency_ms": raw.get("transport_latency_ms"),
         "open": raw.get("open"),
         "high": raw.get("high"),
         "low": raw.get("low"),
@@ -1007,7 +1119,7 @@ def build_intraday_security_payload(
         "coverage_ratio": raw["coverage_ratio"],
         "capture_skew_ms": raw["capture_skew_ms"],
         "duration_ms": raw["duration_ms"],
-        "age_seconds": int(age_seconds),
+        "age_seconds": int(age_seconds) if age_seconds is not None else None,
         "refresh_seconds": int(scheduler.get("refresh_seconds") or 60),
         "evidence_boundary": boundary,
         "manual_verification_status": (
@@ -1029,8 +1141,8 @@ def build_intraday_market_payload(
     latest_attempt = raw.get("latest_attempt")
     stability = raw.get("stability")
     boundary = (
-        "盘中实时参考层使用通达信分批准实时快照；逐证券时间采用采集批次时间，"
-        "不冒充交易所时间戳。温度仅覆盖广度、收益中位数和下跌压力70%权重，"
+        "分钟级盘中参考层使用通达信分批快照；逐证券同时披露来源事件时间与接收时间，"
+        "来源时间缺失即标记未验证，不冒充交易所时间戳。温度仅覆盖广度、收益中位数和下跌压力70%权重，"
         "不生成交易指令，也不覆盖收盘权威层。"
     )
     if latest is None:
@@ -1053,8 +1165,11 @@ def build_intraday_market_payload(
     # implementation only applied the trade-date check while the wall clock
     # looked open, so a Friday snapshot could be reported as ready on a
     # weekend or holiday whose clock happened to be inside trading hours.
-    stale = latest["trade_date"] != checked_at.date() or (
-        scheduler.get("market_session") == "open" and age_seconds > 180
+    market_session = str(scheduler.get("market_session") or "closed")
+    stale = (
+        latest["trade_date"] != checked_at.date()
+        or market_session not in {"open", "lunch"}
+        or (market_session == "open" and age_seconds > 180)
     )
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1095,6 +1210,14 @@ def build_intraday_market_payload(
         (item["stock_count"] for item in industries if item["name"] == "未分类"),
         0,
     )
+    gate_evidence = dict(latest.get("gate_evidence") or {})
+    source_event_time_count = int(gate_evidence.get("source_event_time_count") or 0)
+    realtime_evidence_count = int(gate_evidence.get("realtime_evidence_count") or 0)
+    timestamp_verification_ratio = (
+        Decimal(source_event_time_count) / Decimal(latest["valid_security_count"])
+        if int(latest["valid_security_count"]) > 0
+        else ZERO
+    ).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
     snapshot = {
         "run_id": latest["snapshot_run_id"],
         "trade_date": latest["trade_date"],
@@ -1110,6 +1233,15 @@ def build_intraday_market_payload(
         "capture_skew_ms": latest["capture_skew_ms"],
         "duration_ms": latest["duration_ms"],
         "batch_count": latest["batch_count"],
+        "source_event_time_count": source_event_time_count,
+        "realtime_evidence_count": realtime_evidence_count,
+        "timestamp_verification_ratio": timestamp_verification_ratio,
+        "timestamp_evidence_status": (
+            "verified"
+            if source_event_time_count == int(latest["valid_security_count"])
+            and source_event_time_count > 0
+            else ("partial" if source_event_time_count > 0 else "unverified")
+        ),
     }
     heatmap = {
         "trade_date": latest["trade_date"],

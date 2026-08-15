@@ -40,6 +40,7 @@ def test_readiness_allows_initial_configuration(tmp_path: Path) -> None:
         "postgresql": "unconfigured",
         "data_sources": "unconfigured",
         "ai_model": "unconfigured",
+        "security_policy": "ready",
     }
 
 
@@ -76,6 +77,7 @@ def test_sprint_1b_routes_are_exposed() -> None:
     assert "/api/v1/system/automation/workflows" in paths
     assert "/api/v1/market/indices/realtime" in paths
     assert "/api/v1/market/heatmap" in paths
+    assert "/api/v1/market/company-geography" in paths
     assert "/api/v1/market/dragon-tiger" in paths
     assert "/api/v1/market/regime" in paths
     assert "/api/v1/market/capital-flow" in paths
@@ -94,6 +96,8 @@ def test_sprint_1b_routes_are_exposed() -> None:
     assert "/api/v1/screener/configuration" in paths
     assert "/api/v1/screener/evaluate" in paths
     assert "/api/v1/screener/evaluations/{run_id}/financial-quality" in paths
+    assert "/api/v1/screener/evaluations/{run_id}/ai-review" in paths
+    assert "/api/v1/screener/evaluations/{run_id}/ai-review/status" in paths
     assert "/api/v1/factors/securities/{ts_code}" in paths
     assert "/api/v1/factors/research/calculate" in paths
     assert "/api/v1/factors/research/overview" in paths

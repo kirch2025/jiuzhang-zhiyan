@@ -40,7 +40,11 @@ LARGEST_RELATIONS_SQL = """
            coalesce(s.n_dead_tup, 0) as dead_rows,
            coalesce(s.seq_scan, 0) as seq_scan,
            coalesce(s.idx_scan, 0) as idx_scan,
+           coalesce(s.n_mod_since_analyze, 0) as modified_since_analyze,
+           s.last_analyze,
            s.last_autoanalyze,
+           coalesce(s.analyze_count, 0) as analyze_count,
+           coalesce(s.autoanalyze_count, 0) as autoanalyze_count,
            s.last_autovacuum
     from pg_class c
     join pg_namespace n on n.oid=c.relnamespace
@@ -115,6 +119,36 @@ def plan_summary(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def statistics_attention(relations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flag large or highly modified tables whose planner evidence needs attention."""
+
+    attention: list[dict[str, Any]] = []
+    for relation in relations:
+        estimated_rows = int(relation.get("estimated_rows") or 0)
+        modified = int(relation.get("modified_since_analyze") or 0)
+        total_bytes = int(relation.get("total_bytes") or 0)
+        never_analyzed = (
+            relation.get("last_analyze") is None
+            and relation.get("last_autoanalyze") is None
+            and total_bytes >= 100 * 1024 * 1024
+        )
+        modification_ratio = safe_ratio(modified, estimated_rows)
+        heavily_modified = modification_ratio is not None and modification_ratio >= 0.20
+        if never_analyzed or heavily_modified:
+            attention.append(
+                {
+                    "relation": relation.get("relname"),
+                    "status": "never_analyzed" if never_analyzed else "heavily_modified",
+                    "estimated_rows": estimated_rows,
+                    "modified_since_analyze": modified,
+                    "modification_ratio": modification_ratio,
+                    "last_analyze": relation.get("last_analyze"),
+                    "last_autoanalyze": relation.get("last_autoanalyze"),
+                }
+            )
+    return attention
+
+
 def capture_snapshot(*, include_explain: bool = True) -> dict[str, Any]:
     with open_database(EncryptedBootstrapStore()) as connection:
         database = dict(connection.execute(DATABASE_SQL).fetchone() or {})
@@ -161,6 +195,7 @@ def capture_snapshot(*, include_explain: bool = True) -> dict[str, Any]:
         "extensions": extensions,
         "statement_metrics_without_query_text": statement_metrics,
         "largest_relations": largest_relations,
+        "statistics_attention": statistics_attention(largest_relations),
         "unused_large_indexes_review_only": unused_large_indexes,
         "benchmarks": plans,
         "boundary": (

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from app.research_asset_governance_service import (
     FROZEN_LIFECYCLE_STATUSES,
+    build_research_triage,
     canonical_fingerprint,
 )
 
@@ -34,6 +35,33 @@ def test_invalid_lifecycle_states_are_frozen_without_freezing_data_sync() -> Non
     assert "program:model-research-challenge" in source
     assert "research_execution_claim" in source
     assert "sync_foundation" not in source
+
+
+def test_personal_research_triage_groups_backlog_without_mutating_history() -> None:
+    result = build_research_triage(
+        {"draft": 1, "pending_review": 34, "observing": 9, "rejected": 17},
+        [
+            {
+                "asset_type": "model_run",
+                "asset_count": 20,
+                "pending_review_count": 12,
+                "observing_count": 3,
+                "frozen_count": 5,
+            },
+            {
+                "asset_type": "backtest",
+                "asset_count": 24,
+                "pending_review_count": 22,
+                "observing_count": 0,
+                "frozen_count": 2,
+            },
+        ],
+    )
+
+    assert result["current_research_count"] == 44
+    assert result["manual_review_queue_count"] == 34
+    assert result["review_queue_by_type"][0]["asset_type"] == "backtest"
+    assert result["automatic_lifecycle_change_allowed"] is False
 
 
 def test_registry_and_release_pointer_are_fail_closed() -> None:
@@ -105,5 +133,7 @@ def test_backtest_center_exposes_read_only_research_asset_ledger() -> None:
         / "BacktestCenterWorkspace.tsx"
     ).read_text(encoding="utf-8")
     assert '"research_asset_governance"' in api_source
-    assert 'type Tab = "overview" | "assets"' in web_source
+    assert 'type Tab = "overview" | "promotion" | "assets"' in web_source
     assert "研究资产台账" in web_source
+    assert "待复核资产按类型分组" in web_source
+    assert "automatic_lifecycle_change_allowed" in web_source

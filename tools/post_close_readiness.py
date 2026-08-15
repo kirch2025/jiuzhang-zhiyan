@@ -12,11 +12,11 @@ API_ROOT = ROOT / "apps" / "api"
 if str(API_ROOT) not in sys.path:
     sys.path.insert(0, str(API_ROOT))
 
-from app.config_store import EncryptedBootstrapStore
-from app.credential_probe import probe_akshare, probe_tushare
-from app.database import open_database
-from app.schemas import DataSourcesInput
-from app.tdx_connectivity_service import TdxConnectivityService
+from app.config_store import EncryptedBootstrapStore  # noqa: E402
+from app.credential_probe import probe_akshare, probe_tushare  # noqa: E402
+from app.database import open_database  # noqa: E402
+from app.schemas import DataSourcesInput  # noqa: E402
+from app.tdx_connectivity_service import TdxConnectivityService  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:

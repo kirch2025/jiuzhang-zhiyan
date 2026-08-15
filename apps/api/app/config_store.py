@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from .key_provider import KeyProviderError, MasterKeyProvider
 from .system_settings_schemas import (
@@ -186,8 +186,28 @@ class EncryptedBootstrapStore:
         return payload
 
     def save_ai_model(self, config: AiModelInput) -> AiModelState:
-        payload = config.model_dump(mode="json")
-        payload["api_key"] = config.api_key.get_secret_value()
+        previous = self.raw_ai_model()
+        payload = config.model_dump(mode="json", exclude={"api_key"})
+        supplied_key = (
+            config.api_key.get_secret_value().strip()
+            if config.api_key is not None
+            else ""
+        )
+        if supplied_key:
+            payload["api_key"] = supplied_key
+        elif (
+            previous is not None
+            and previous.get("api_key")
+            and previous.get("provider") == config.provider
+            and str(previous.get("base_url", "")).rstrip("/")
+            == str(config.base_url).rstrip("/")
+        ):
+            payload["api_key"] = previous["api_key"]
+        else:
+            host = (config.base_url.host or "").lower()
+            if host not in {"localhost", "127.0.0.1", "::1"}:
+                raise ConfigStoreError("首次配置公网AI模型时必须提供API Key")
+            payload["api_key"] = ""
         self._write_encrypted(self._ai_model_path, payload)
         return self.ai_model_state()
 
@@ -212,9 +232,13 @@ class EncryptedBootstrapStore:
         return AiModelState(
             configured=True,
             provider=config.provider,
+            provider_name=config.provider_name,
+            protocol=config.protocol,
             base_url=str(config.base_url).rstrip("/"),
             model=config.model,
-            api_key_configured=True,
+            api_key_configured=bool(
+                config.api_key and config.api_key.get_secret_value().strip()
+            ),
             updated_at=envelope.updated_at,
         )
 
@@ -223,10 +247,28 @@ class EncryptedBootstrapStore:
         if stored is None:
             return None
         config, _ = stored
-        payload = config.model_dump(mode="json")
+        payload = config.model_dump(mode="json", exclude={"api_key"})
         payload["base_url"] = str(config.base_url).rstrip("/")
-        payload["api_key"] = config.api_key.get_secret_value()
+        payload["api_key"] = (
+            config.api_key.get_secret_value() if config.api_key is not None else ""
+        )
         return payload
+
+    def resolved_ai_model(self, config: AiModelInput) -> AiModelInput:
+        """Resolve a masked update/test request against the encrypted active key."""
+
+        if config.api_key is not None and config.api_key.get_secret_value().strip():
+            return config
+        previous = self.raw_ai_model()
+        if (
+            previous is None
+            or not previous.get("api_key")
+            or previous.get("provider") != config.provider
+            or str(previous.get("base_url", "")).rstrip("/")
+            != str(config.base_url).rstrip("/")
+        ):
+            return config
+        return config.model_copy(update={"api_key": SecretStr(str(previous["api_key"]))})
 
     def save_automation_schedule(
         self,

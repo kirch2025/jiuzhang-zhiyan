@@ -73,7 +73,7 @@ export function LoginPage() {
         <div className="login-brand-copy">
           <span>TRUSTED QUANT RESEARCH</span>
           <h1>把每一个研究结论<br />放回可信证据链</h1>
-          <p>行情、因子、策略、可交易性、组合风险与MiMo解读，在同一历史时点和权限边界内协同。</p>
+          <p>行情、因子、策略、可交易性、组合风险与受控AI解读，在同一历史时点和权限边界内协同。</p>
         </div>
         <div className="login-boundary-grid">
           <article><span>01</span><strong>可信数据</strong><p>不使用未验收业务数值填充界面</p></article>

@@ -8,7 +8,7 @@ import { ResearchDecisionBar } from "./ResearchDecisionBar";
 import { TradeabilityWorkspace } from "./TradeabilityWorkspace";
 
 type Horizon = "short" | "medium" | "long";
-type Tab = "overview" | "assets" | "profiles" | "tradeability";
+type Tab = "overview" | "promotion" | "assets" | "profiles" | "tradeability";
 
 type ResearchAssetGovernance = {
   status: "ready";
@@ -34,6 +34,21 @@ type ResearchAssetGovernance = {
     automatic_promotion: false;
     automatic_execution_allowed: false;
   }>;
+  triage: {
+    current_research_count: number;
+    manual_review_queue_count: number;
+    frozen_history_count: number;
+    released_count: number;
+    automatic_lifecycle_change_allowed: false;
+    personal_research_boundary: string;
+    review_queue_by_type: Array<{
+      asset_type: string;
+      total_count: number;
+      pending_review_count: number;
+      observing_count: number;
+      frozen_count: number;
+    }>;
+  };
   assets: Array<{
     id: string;
     asset_type: string;
@@ -282,6 +297,64 @@ type Readiness = {
             evidence_findings: string[];
           }>;
           next_research_step: string;
+        };
+      };
+    };
+    latest_medium_turnover_comparison: null | {
+      id: string;
+      comparison_version: string;
+      status: "succeeded";
+      assessment: "promising" | "mixed" | "rejected" | "invalid";
+      evaluation_start: string;
+      evaluation_end: string;
+      evidence_fingerprint: string;
+      model_parameter_changed: false;
+      raw_model_score_changed: false;
+      raw_model_ranking_changed: false;
+      parameter_search_performed: false;
+      automatic_execution_allowed: false;
+      completed_at: string;
+      summary: {
+        rule_code: "PORT-TURN-M1";
+        assessment: "promising" | "mixed" | "rejected" | "invalid";
+        evaluation_role: "historical_replay_not_sealed";
+        active_return_positive: boolean;
+        evidence: {
+          baseline: {
+            active_return: string;
+            total_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+            realized_internal_beta: string | null;
+          };
+          candidate: {
+            active_return: string;
+            total_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            transaction_cost_cny: string;
+            realized_internal_beta: string | null;
+          };
+          delta: {
+            active_return: string;
+            maximum_drawdown: string;
+            turnover: string;
+            turnover_reduction_ratio: string;
+            transaction_cost_cny: string;
+            transaction_cost_reduction_ratio: string;
+            realized_internal_beta: string | null;
+          };
+          rebalance_audit: {
+            rebalance_count: number;
+            average_overlap_vs_baseline: string;
+            average_buffered_retentions: string;
+            maximum_buffered_retentions: number;
+            forced_exit_count: number;
+            all_target_counts_complete: boolean;
+          };
+          integrity_ready: boolean;
+          raw_model_ranking_identical: boolean;
         };
       };
     };
@@ -862,6 +935,16 @@ type ModelResearchOperations = {
     minimum_percentile: string;
     maximum_percentile: string;
   }>;
+  latest_mature_data_cutoff: string | null;
+  horizon_clocks: Record<string, {
+    horizon_days: number;
+    mature_factor_date: string | null;
+    evidence_available_date: string | null;
+    mature_row_count: number;
+    independent_clock: boolean;
+  }>;
+  new_research_available: boolean;
+  repeat_run_block_reason: string | null;
   boundary: string;
 };
 
@@ -893,6 +976,404 @@ type ModelHorizonStability = {
       assessment: "stable_positive" | "mixed" | "weak";
     }>;
   };
+};
+
+type ModelFridayAction = {
+  freeze: {
+    id: string;
+    model_run_id: string;
+    inference_run_id: string;
+    model_version: string;
+    artifact_checksum: string;
+    data_cutoff: string;
+    factor_trade_date: string;
+    signal_available_date: string;
+    input_fingerprint: string;
+    evidence_fingerprint: string;
+    freeze_reason: string;
+    frozen_at: string;
+  };
+  gate: {
+    status: "eligible" | "observing" | "not_eligible";
+    passed_count: number;
+    failed_count: number;
+    insufficient_count: number;
+    criteria: Array<{
+      key: string;
+      label: string;
+      status: "passed" | "failed" | "insufficient";
+      observed: string | number | boolean | null;
+      threshold: string;
+      detail: string;
+    }>;
+    next_action: string;
+    evidence_fingerprint: string;
+  };
+  pool: {
+    id: string;
+    screener_run_id: string;
+    factor_trade_date: string;
+    signal_available_date: string;
+    policy_version: string;
+    strict_overlap_count: number;
+    strict_eligible_count: number;
+    candidate_count: number;
+    target_count: number;
+    top30_evidence: {
+      lightgbm_top30: Array<{ rank: number; ts_code: string; name: string; tradeability_eligible: boolean }>;
+      xgboost_top30: Array<{ rank: number; ts_code: string; name: string; tradeability_eligible: boolean }>;
+      strict_overlap_codes: string[];
+      strict_eligible_codes: string[];
+    };
+    selection_policy: Record<string, string | number | boolean>;
+    data_quality: Record<string, string | number | boolean | null>;
+    evidence_fingerprint: string;
+  };
+  items: Array<{
+    consensus_rank: number;
+    ts_code: string;
+    name: string;
+    industry: string | null;
+    lightgbm_rank: number;
+    lightgbm_percentile: string;
+    xgboost_rank: number;
+    xgboost_percentile: string;
+    linear_rank: number;
+    linear_percentile: string;
+    linear_score: number;
+    consensus_score: string;
+    strict_top30_overlap: boolean;
+  }>;
+  ai_review: null | {
+    id: string;
+    status: "succeeded" | "failed";
+    retained_count: number;
+    target_count: number;
+    model_id: string;
+    prompt_version: string;
+    summary: string | null;
+    error_message: string | null;
+    reused_from_review_id: string | null;
+    items: Array<{
+      ts_code: string;
+      name: string;
+      industry: string | null;
+      original_rank: number;
+      review_rank: number | null;
+      decision: "retain" | "watch" | "drop" | "insufficient";
+      confidence: "high" | "medium" | "low";
+      rationale: string;
+    }>;
+  };
+  boundary: string;
+};
+
+type ModelFridayAiReviewQueued = {
+  job_id: string;
+  pool_id: string;
+  status: "queued" | "running";
+};
+
+type ModelImprovementWorkbench = {
+  clocks: Record<string, {
+    role: string;
+    horizon_days: number;
+    mature_factor_date: string | null;
+    evidence_available_date: string | null;
+    mature_row_count: number;
+    independent_clock: boolean;
+  }>;
+  current_gate: {
+    status: "eligible" | "observing" | "not_eligible";
+    passed_count: number;
+    failed_count: number;
+    insufficient_count: number;
+    next_action: string;
+    criteria: ModelFridayAction["gate"]["criteria"];
+  };
+  experiment: null | {
+    id: string;
+    job_id: string;
+    base_model_version: string;
+    base_artifact_checksum: string;
+    candidate_model_version: string;
+    experiment_code: string;
+    label_protocol_version: string;
+    label_definition: { levels: Array<{ level: number; percentile: string }> };
+    only_changed_variable: string;
+    status: "queued" | "running" | "succeeded" | "failed";
+    stage: string;
+    progress_percent: number;
+    artifact_checksum: string | null;
+    result_summary: null | {
+      hypothesis_supported_on_validation: boolean;
+      candidate_disposition: string;
+      reason: string;
+      historical_replay_boundary: string;
+      validation: Record<string, { v14: number | null; v15: number | null; delta: number | null }>;
+      historical_replay_diagnostic: Record<string, { v14: number | null; v15: number | null; delta: number | null }>;
+    };
+    error_message: string | null;
+  };
+  v14_review_plan: null | {
+    model_version: string;
+    artifact_checksum: string;
+    signal_available_date: string;
+    window_trade_days: number;
+    required_window_count: number;
+    status: string;
+    binding_fingerprint: string;
+    resolved_calendar_through: string | null;
+    windows: Array<{
+      sequence_number: number;
+      observation_positions: [number, number];
+      resolved_start: string | null;
+      resolved_end: string | null;
+      resolved_trade_days: number;
+      status: string;
+    }>;
+  };
+  top30_disagreement: null | {
+    factor_trade_date: string;
+    item_count: number;
+    evidence_fingerprint: string;
+    summary: {
+      strict_overlap_count: number;
+      lightgbm_only_count: number;
+      xgboost_only_count: number;
+      buckets: Record<string, {
+        security_count: number;
+        mean_size_log_mv: number | null;
+        mean_liquidity_20: number | null;
+        mean_beta_60: number | null;
+        beta_coverage: number;
+        top_industries: Array<{ industry_code: string; count: number }>;
+      }>;
+      lightgbm_minus_xgboost: Record<string, number | null>;
+      interpretation_boundary: string;
+    };
+  };
+  v14_attribution: null | {
+    id: string;
+    model_version: string;
+    artifact_checksum: string;
+    diagnostic_version: string;
+    evidence_fingerprint: string;
+    diagnostic: {
+      conclusion_code: string;
+      conclusion: string;
+      next_action: string;
+      periods: Record<"validation" | "historical_replay", {
+        period: string;
+        start: string;
+        end: string;
+        trade_days: number;
+        deciles: Array<{ code: string; mean_forward_return: number }>;
+        decile_monotonic_pair_ratio: number;
+        middle_decile_monotonic_pair_ratio: number;
+        decile_rank_return_correlation: number;
+        d1_minus_d10: number;
+        mean_top20_return: number;
+        mean_top20_active_return: number;
+        mean_top30_active_return: number;
+        mean_rank21_30_active_return: number;
+        top20_minus_rank21_30: number;
+        positive_top20_active_ratio: number;
+        top20_minus_d1_remainder: number;
+        pattern_code: "ranking_effective" | "directional_but_non_monotonic" | "top_tail_failure" | "broad_ranking_instability";
+        market_regimes: Array<{
+          code: "up" | "balanced" | "down";
+          label: string;
+          days: number;
+          mean_market_forward_return: number;
+          mean_top20_return: number;
+          mean_top20_active_return: number;
+          positive_top20_active_ratio: number;
+        }>;
+        style_attribution: Record<"size" | "liquidity", {
+          top20_mean_market_percentile: number;
+          buckets: Array<{ code: string; label: string; mean_top20_share: number; mean_active_contribution: number }>;
+        }>;
+        bottom_industry_contributors: Array<{ industry: string; mean_top20_share: number; mean_active_contribution: number }>;
+      }>;
+      portfolio_transmission: {
+        net_active_return: number;
+        gross_active_static_proxy: number;
+        transaction_cost_share: number;
+        cost_gap_share_static_proxy: number | null;
+        internal_benchmark_beta: number | null;
+        average_cash_weight: number;
+        unexecuted_order_ratio: number;
+        average_top_industry_weight: number;
+        effective_industry_count: number;
+        target_size: number;
+        holding_trade_days: number;
+        rebalance_trade_days: number;
+      };
+      loss_drivers: Array<{
+        code: string;
+        label: string;
+        status: "primary" | "secondary" | "watch" | "not_dominant";
+        evidence: string;
+      }>;
+      rule_evaluations: {
+        middle_monotonic_top_failed: boolean;
+        all_deciles_unstable: boolean;
+        cross_period_ranking_instability: boolean;
+        deciles_strictly_monotonic: boolean;
+        model_signal_valid_portfolio_negative: boolean;
+        rank21_30_dilutes_top20: boolean;
+      };
+    };
+  };
+  v14_horizon_comparison: null | {
+    id: string;
+    status: "running" | "succeeded" | "failed";
+    comparison_version: string;
+    rule_code: "PORT-HORIZON-R1";
+    only_changed_variable: "rebalance_trade_days_10_to_20";
+    assessment: "promising" | "mixed" | "rejected" | "invalid" | null;
+    evidence_fingerprint: string | null;
+    error_message: string | null;
+    summary: {
+      model_version: string;
+      evaluation_start: string;
+      evaluation_end: string;
+      evaluation_role: "historical_replay_not_sealed";
+      assessment: "promising" | "mixed" | "rejected" | "invalid";
+      decision: string;
+      evidence: {
+        baseline: {
+          active_return: string;
+          maximum_drawdown: string;
+          turnover: string;
+          transaction_cost_cny: string;
+          rebalance_trade_days: number;
+        };
+        candidate: {
+          active_return: string;
+          maximum_drawdown: string;
+          turnover: string;
+          transaction_cost_cny: string;
+          rebalance_trade_days: number;
+        };
+        delta: {
+          active_return: string;
+          maximum_drawdown: string;
+          turnover_reduction_ratio: string;
+          transaction_cost_reduction_ratio: string;
+          realized_internal_beta: string;
+        };
+        schedule_audit: {
+          baseline_rebalance_count: number;
+          candidate_rebalance_count: number;
+          candidate_dates_are_every_other_baseline_date: boolean;
+          shared_date_raw_rankings_identical: boolean;
+          shared_date_top30_identical: boolean;
+        };
+        windows: Array<{
+          sequence_number: number;
+          evaluation_start: string;
+          evaluation_end: string;
+          observation_days: number;
+          baseline_active_return: string;
+          candidate_active_return: string;
+          active_return_delta: string;
+          maximum_drawdown_delta: string;
+        }>;
+        positive_active_delta_windows: number;
+        required_positive_windows: number;
+        median_window_active_delta: string;
+        integrity_ready: boolean;
+        only_changed_variable_verified: boolean;
+      };
+    };
+  };
+  boundary: string;
+};
+
+type ModelV14ForwardTrial = {
+  plan: {
+    id: string;
+    lifecycle: "scheduled" | "active" | "awaiting_evaluation";
+    model_version: string;
+    artifact_checksum: string;
+    planned_start_date: string;
+    required_window_count: number;
+    window_schedule: Array<{
+      sequence_number: number;
+      resolved_start: string | null;
+      resolved_end: string | null;
+      status: string;
+    }>;
+    evidence_fingerprint: string;
+  };
+  shadow: {
+    strategy_code: string;
+    member_count: number;
+    proves_model_performance: true;
+  };
+  micro_pilot: {
+    strategy_code: string;
+    member_count: number;
+    proves_model_performance: false;
+    budget: {
+      reference_total_limit_cny: string | null;
+      reference_single_limit_cny: string | null;
+      maximum_simultaneous_holdings: number;
+    };
+  };
+  boundary: string;
+};
+
+type ModelMondayFreeze = {
+  acceptance: {
+    id: string;
+    policy_version: string;
+    passed_count: number;
+    failed_count: number;
+    insufficient_count: number;
+    decision: "accepted_for_manual_observation" | "rejected_consensus_only";
+    disposition: string;
+    evidence_fingerprint: string;
+    criteria: ModelFridayAction["gate"]["criteria"];
+  };
+  freeze: {
+    id: string;
+    observation_date: string;
+    observation_mode: "v15_manual_observation" | "three_model_consensus_only";
+    model_versions: Record<string, unknown>;
+    data_cutoffs: Record<string, string | null>;
+    risk_budget: Record<string, string | number | boolean>;
+    readiness: {
+      ready_for_manual_pilot: boolean;
+      passed_count: number;
+      total_count: number;
+      blocking_items: Array<{ code: string; name: string; evidence: string }>;
+      remaining_actions: string[];
+    };
+    candidate_count: number;
+    evidence_fingerprint: string;
+    intraday_model_changes_allowed: false;
+    automatic_execution_allowed: false;
+  };
+  items: Array<{
+    observation_rank: number;
+    ts_code: string;
+    name: string;
+    industry: string | null;
+    selection_reason: string;
+    opposing_evidence: string[];
+    risk_items: string[];
+    data_cutoff: Record<string, string | null>;
+    model_evidence: Record<string, string | number | null>;
+  }>;
+  boundary: string;
+};
+
+type DurableJobState = {
+  status: "queued" | "running" | "succeeded" | "failed" | "partial";
+  error_message: string | null;
 };
 
 const profileLabels: Record<Horizon, { code: string; label: string; description: string }> = {
@@ -928,6 +1409,12 @@ const proposalMetricLabels: Record<string, string> = {
 
 function integer(value: number | null | undefined) {
   return value === null || value === undefined ? "—" : new Intl.NumberFormat("zh-CN").format(value);
+}
+
+function cny(value: string | null | undefined) {
+  return value === null || value === undefined
+    ? "—"
+    : `¥${Number(value).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function shortFingerprint(value: string) {
@@ -970,6 +1457,14 @@ function percent(value: string | number | boolean | undefined) {
   return Number.isFinite(numeric) ? `${(numeric * 100).toFixed(2)}%` : "—";
 }
 
+function observedValue(value: string | number | boolean | null) {
+  if (value === null) return "—";
+  if (typeof value === "boolean") return value ? "是" : "否";
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && Math.abs(numeric) <= 1 && String(value).includes(".")) return `${(numeric * 100).toFixed(2)}%`;
+  return String(value);
+}
+
 function acceptanceText(item: ResearchProposal["acceptance_criteria"][number]) {
   const operator = { eq: "=", gte: "≥", lte: "≤" }[item.operator];
   const ratioMetrics = new Set([
@@ -991,6 +1486,10 @@ export function BacktestCenterWorkspace() {
   const [state, setState] = useState<Readiness>();
   const [modelOperations, setModelOperations] = useState<ModelResearchOperations>();
   const [horizonStability, setHorizonStability] = useState<ModelHorizonStability | null>();
+  const [fridayAction, setFridayAction] = useState<ModelFridayAction | null>();
+  const [modelImprovement, setModelImprovement] = useState<ModelImprovementWorkbench>();
+  const [mondayFreeze, setMondayFreeze] = useState<ModelMondayFreeze | null>();
+  const [v14ForwardTrial, setV14ForwardTrial] = useState<ModelV14ForwardTrial | null>();
   const [tab, setTab] = useState<Tab>("overview");
   const [message, setMessage] = useState("正在核验回测输入与策略版本");
   const [busy, setBusy] = useState(false);
@@ -999,21 +1498,37 @@ export function BacktestCenterWorkspace() {
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const [response, operationResponse, stabilityResponse] = await Promise.all([
+      const [response, operationResponse, stabilityResponse, fridayResponse, improvementResponse, mondayResponse, trialResponse] = await Promise.all([
         fetch("/api/v1/backtests/readiness", { cache: "no-store" }),
         fetch("/api/v1/backtests/model-research", { cache: "no-store" }),
         fetch("/api/v1/backtests/model-horizon-stability", { cache: "no-store" }),
+        fetch("/api/v1/research/model-friday-action", { cache: "no-store" }),
+        fetch("/api/v1/research/model-improvement-workbench", { cache: "no-store" }),
+        fetch("/api/v1/research/model-monday-freeze", { cache: "no-store" }),
+        fetch("/api/v1/research/model-v14-forward-trial", { cache: "no-store" }),
       ]);
       const body = (await response.json().catch(() => ({}))) as Readiness | { detail?: string };
       const operationBody = (await operationResponse.json().catch(() => ({}))) as ModelResearchOperations | { detail?: string };
       const stabilityBody = (await stabilityResponse.json().catch(() => null)) as ModelHorizonStability | { detail?: string } | null;
+      const fridayBody = (await fridayResponse.json().catch(() => null)) as ModelFridayAction | { detail?: string } | null;
+      const improvementBody = (await improvementResponse.json().catch(() => null)) as ModelImprovementWorkbench | { detail?: string } | null;
+      const mondayBody = (await mondayResponse.json().catch(() => null)) as ModelMondayFreeze | { detail?: string } | null;
+      const trialBody = (await trialResponse.json().catch(() => null)) as ModelV14ForwardTrial | { detail?: string } | null;
       if (!response.ok) throw new Error("detail" in body ? body.detail : "回测中心就绪度读取失败");
       if (!operationResponse.ok) throw new Error("detail" in operationBody ? operationBody.detail : "模型研究状态读取失败");
       if (!stabilityResponse.ok) throw new Error(stabilityBody && "detail" in stabilityBody ? stabilityBody.detail : "多周期稳定性读取失败");
+      if (!fridayResponse.ok) throw new Error(fridayBody && "detail" in fridayBody ? fridayBody.detail : "周五收盘行动快照读取失败");
+      if (!improvementResponse.ok) throw new Error(improvementBody && "detail" in improvementBody ? improvementBody.detail : "模型晋级工作台读取失败");
+      if (!mondayResponse.ok) throw new Error(mondayBody && "detail" in mondayBody ? mondayBody.detail : "周一冻结方案读取失败");
+      if (!trialResponse.ok) throw new Error(trialBody && "detail" in trialBody ? trialBody.detail : "V1.4前向试用计划读取失败");
       const next = body as Readiness;
       setState(next);
       setModelOperations(operationBody as ModelResearchOperations);
       setHorizonStability(stabilityBody && "status" in stabilityBody ? stabilityBody : null);
+      setFridayAction(fridayBody && "freeze" in fridayBody ? fridayBody : null);
+      setModelImprovement(improvementBody && "clocks" in improvementBody ? improvementBody : undefined);
+      setMondayFreeze(mondayBody && "acceptance" in mondayBody ? mondayBody : null);
+      setV14ForwardTrial(trialBody && "plan" in trialBody ? trialBody : null);
       const latestRule = next.evidence.latest_turnover_comparison?.summary.approved_rule_code;
       setMessage(latestRule === "TURN-R1B" ? "TURN-R1B证据已记录 · 研究继续开放，暂不替换基线" : next.evidence.latest_stability ? "固定窗口复核完成 · 研究继续开放" : next.evidence.latest_diagnostic ? "负收益诊断已冻结 · 可继续挑战模型" : next.generic_execution_enabled ? "短期撮合证据已通过 · 可研究、可回测" : next.input_ready ? "权威输入已通过 · 通用撮合待首轮验证" : "权威输入存在阻断");
     } catch (error: unknown) {
@@ -1030,10 +1545,10 @@ export function BacktestCenterWorkspace() {
   }, [load]);
 
   useEffect(() => {
-    if (![modelOperations?.latest_run?.status, modelOperations?.latest_inference?.status].some((status) => status && ["queued", "running"].includes(status))) return;
+    if (![modelOperations?.latest_run?.status, modelOperations?.latest_inference?.status, modelImprovement?.experiment?.status].some((status) => status && ["queued", "running"].includes(status))) return;
     const timer = window.setInterval(() => void load(), 5000);
     return () => window.clearInterval(timer);
-  }, [load, modelOperations?.latest_run?.status, modelOperations?.latest_inference?.status]);
+  }, [load, modelImprovement?.experiment?.status, modelOperations?.latest_run?.status, modelOperations?.latest_inference?.status]);
 
   const updateResearchMode = useCallback(async (triggerMode: "manual" | "automatic") => {
     setOperationBusy(true);
@@ -1084,12 +1599,87 @@ export function BacktestCenterWorkspace() {
     }
   }, []);
 
+  const prepareFridayAction = useCallback(async () => {
+    setOperationBusy(true);
+    try {
+      const response = await authFetch("/api/v1/research/model-friday-action/prepare", { method: "POST" });
+      const body = (await response.json().catch(() => ({}))) as ModelFridayAction | { detail?: string };
+      if (!response.ok) throw new Error("detail" in body ? body.detail : "周五收盘行动快照生成失败");
+      setFridayAction(body as ModelFridayAction);
+      setMessage("V1.4基线、九项门禁和三模型共识池已冻结 · 未触发重复训练");
+    } catch (error: unknown) {
+      setMessage(error instanceof Error ? error.message : "周五收盘行动快照生成失败");
+    } finally {
+      setOperationBusy(false);
+    }
+  }, []);
+
+  const reviewFridayConsensus = useCallback(async () => {
+    setOperationBusy(true);
+    try {
+      const response = await authFetch("/api/v1/research/model-friday-action/ai-review", { method: "POST" });
+      const body = (await response.json().catch(() => ({}))) as ModelFridayAiReviewQueued | { detail?: string };
+      if (!response.ok) throw new Error("detail" in body ? body.detail : "周一观察池AI复核失败");
+      const queued = body as ModelFridayAiReviewQueued;
+      setMessage("AI复核已进入耐久队列 · 正在核验19只冻结研究证据");
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 3000));
+        const jobResponse = await authFetch(`/api/v1/data/sync/jobs/${queued.job_id}`, { cache: "no-store" });
+        const job = (await jobResponse.json().catch(() => ({}))) as DurableJobState | { detail?: string };
+        if (!jobResponse.ok) throw new Error("detail" in job ? job.detail : "AI复核任务状态读取失败");
+        const durable = job as DurableJobState;
+        if (durable.status === "failed" || durable.status === "partial") throw new Error(durable.error_message ?? "周一观察池AI复核失败");
+        if (durable.status === "succeeded") {
+          await load();
+          setMessage("三模型共识池AI二次复核已完成 · 只形成周一人工观察清单");
+          return;
+        }
+      }
+      throw new Error("AI复核仍在后台运行，请稍后刷新模型晋级页签查看结果");
+    } catch (error: unknown) {
+      setMessage(error instanceof Error ? error.message : "周一观察池AI复核失败");
+    } finally {
+      setOperationBusy(false);
+    }
+  }, [load]);
+
+  const runV15LabelExperiment = useCallback(async () => {
+    setOperationBusy(true);
+    try {
+      const response = await authFetch("/api/v1/research/model-improvement-workbench/prepare", { method: "POST" });
+      const body = (await response.json().catch(() => ({}))) as ModelImprovementWorkbench | { detail?: string };
+      if (!response.ok) throw new Error("detail" in body ? body.detail : "V1.5单变量实验提交失败");
+      setModelImprovement(body as ModelImprovementWorkbench);
+      setMessage("V1.5顶部细分标签实验已排队 · 特征、P3参数、日期切分和组合规则保持冻结");
+    } catch (error: unknown) {
+      setMessage(error instanceof Error ? error.message : "V1.5单变量实验提交失败");
+    } finally {
+      setOperationBusy(false);
+    }
+  }, []);
+
+  const finalizeMondayFreeze = useCallback(async () => {
+    setOperationBusy(true);
+    try {
+      const response = await authFetch("/api/v1/research/model-monday-freeze/finalize", { method: "POST" });
+      const body = (await response.json().catch(() => ({}))) as ModelMondayFreeze | { detail?: string };
+      if (!response.ok) throw new Error("detail" in body ? body.detail : "周一验收与冻结失败");
+      setMondayFreeze(body as ModelMondayFreeze);
+      setMessage("六项固定验收已落档 · 周一观察池、模型版本与风险预算已冻结 · 盘中禁止改模型");
+    } catch (error: unknown) {
+      setMessage(error instanceof Error ? error.message : "周一验收与冻结失败");
+    } finally {
+      setOperationBusy(false);
+    }
+  }, []);
+
   const evidence = state?.evidence;
   const reference = evidence?.latest_reference_account;
   const baseline = evidence?.latest_baseline;
   const medium = evidence?.latest_medium;
   const fairComparison = evidence?.latest_model_comparison;
   const portfolioAttribution = fairComparison?.portfolio_attribution?.diagnostic;
+  const mediumTurnover = evidence?.latest_medium_turnover_comparison?.summary;
   const portBetaComparison = evidence?.latest_port_beta_comparison?.summary;
   const portBetaDiagnostic = evidence?.latest_port_beta_exposure_diagnostic;
   const portBetaAttribution = evidence?.latest_port_beta_factor_attribution;
@@ -1117,6 +1707,7 @@ export function BacktestCenterWorkspace() {
     <AppShell active="回测中心">
       <main className="backtest-center-workspace institutional-workspace">
         <ResearchPageHeader
+          showModelEvidence
           code={`BACKTEST CENTER · ${state?.engine_version ?? "P2 CONTRACT"}`}
           title="回测中心"
           description="把历史时点选股、可交易性门禁、模拟订单、逐日净值和绩效证据组织为可复核的研究闭环"
@@ -1127,6 +1718,7 @@ export function BacktestCenterWorkspace() {
 
         <nav className="backtest-center-tabs workspace-local-nav" aria-label="回测中心功能">
           <button type="button" className={tab === "overview" ? "is-active" : ""} onClick={() => setTab("overview")}>回测总览</button>
+          <button type="button" className={tab === "promotion" ? "is-active" : ""} onClick={() => setTab("promotion")}>模型晋级</button>
           <button type="button" className={tab === "assets" ? "is-active" : ""} onClick={() => setTab("assets")}>研究资产台账</button>
           <button type="button" className={tab === "profiles" ? "is-active" : ""} onClick={() => setTab("profiles")}>三周期策略</button>
           <button type="button" className={tab === "tradeability" ? "is-active" : ""} onClick={() => setTab("tradeability")}>可交易性门禁</button>
@@ -1141,7 +1733,7 @@ export function BacktestCenterWorkspace() {
           items={[
             {
               label: "当前工作区",
-              value: tab === "overview" ? "回测总览" : tab === "assets" ? "研究资产台账" : tab === "profiles" ? "三周期策略" : "可交易性门禁",
+              value: tab === "overview" ? "回测总览" : tab === "promotion" ? "模型晋级" : tab === "assets" ? "研究资产台账" : tab === "profiles" ? "三周期策略" : "可交易性门禁",
               detail: state?.engine_version ?? "等待引擎契约",
               tone: "accent",
             },
@@ -1172,6 +1764,220 @@ export function BacktestCenterWorkspace() {
           ]}
         />
 
+        {tab === "promotion" ? <section className="model-promotion-workbench">
+          <header>
+            <div><span>MODEL PROMOTION · CONTROLLED IMPROVEMENT</span><h2>V1.4冻结基线与V1.5单变量候选</h2></div>
+            <div className="model-promotion-actions">
+              <button type="button" onClick={() => void prepareFridayAction()} disabled={operationBusy || Boolean(fridayAction)}>{fridayAction ? "今日证据已冻结" : operationBusy ? "冻结中" : "冻结今日证据"}</button>
+              <button type="button" onClick={() => void reviewFridayConsensus()} disabled={operationBusy || !fridayAction || fridayAction.ai_review?.status === "succeeded"}>{fridayAction?.ai_review?.status === "succeeded" ? "AI复核已完成" : operationBusy ? "复核中" : "执行AI二次复核"}</button>
+              <button type="button" onClick={() => void runV15LabelExperiment()} disabled={operationBusy || Boolean(modelImprovement?.experiment)}>{modelImprovement?.experiment?.status === "succeeded" ? "V1.5证据已生成" : modelImprovement?.experiment?.status === "running" ? `V1.5运行 ${modelImprovement.experiment.progress_percent}%` : modelImprovement?.experiment ? "V1.5已排队" : "运行V1.5单变量实验"}</button>
+              <button type="button" onClick={() => void finalizeMondayFreeze()} disabled={operationBusy || Boolean(mondayFreeze)}>{mondayFreeze ? "周一方案已冻结" : operationBusy ? "验收中" : "验收并冻结周一方案"}</button>
+            </div>
+          </header>
+          {fridayAction ? <>
+            <div className="model-promotion-kpis">
+              <article><span>冻结模型</span><strong>{fridayAction.freeze.model_version}</strong><em>制品 {shortFingerprint(fridayAction.freeze.artifact_checksum)}</em></article>
+              <article><span>当前晋级门禁</span><strong>{modelImprovement?.current_gate.passed_count ?? fridayAction.gate.passed_count}过 / {modelImprovement?.current_gate.failed_count ?? fridayAction.gate.failed_count}败 / {modelImprovement?.current_gate.insufficient_count ?? fridayAction.gate.insufficient_count}不足</strong><em>冻结快照原值 {fridayAction.gate.passed_count}/{fridayAction.gate.failed_count}/{fridayAction.gate.insufficient_count} 保留审计</em></article>
+              <article><span>严格Top30共识</span><strong>{fridayAction.pool.strict_eligible_count}/{fridayAction.pool.strict_overlap_count}只可用</strong><em>不足8只时不伪造名单</em></article>
+              <article><span>扩展共识池</span><strong>{fridayAction.pool.candidate_count} → {fridayAction.ai_review?.retained_count ?? fridayAction.pool.target_count}只</strong><em>8月17日信号可用</em></article>
+              <article><span>收盘数据</span><strong>{fridayAction.pool.data_quality.status === "ready" ? "核心数据就绪" : "存在阻断"}</strong><em>日线 {String(fridayAction.pool.data_quality.daily_bar_valid ?? "—")} · 因子 {String(fridayAction.pool.data_quality.factor_rows ?? "—")}</em></article>
+            </div>
+            {modelImprovement ? <div className="model-improvement-grid">
+              <section className="model-clock-panel">
+                <header><span>INDEPENDENT DATA CLOCKS</span><h3>20日主模型 / 60日辅助模型分时钟</h3></header>
+                <div>{Object.values(modelImprovement.clocks).map((clock) => <article key={clock.horizon_days}>
+                  <span>{clock.role}</span><strong>样本成熟至 {clock.mature_factor_date ?? "—"}</strong><em>证据到达 {clock.evidence_available_date ?? "—"} · {integer(clock.mature_row_count)}行</em>
+                </article>)}</div>
+              </section>
+              <section className="model-v15-panel" data-state={modelImprovement.experiment?.status ?? "planned"}>
+                <header><span>ONE-VARIABLE V1.5</span><h3>只细化原Top20标签</h3></header>
+                <div className="model-v15-levels">{(modelImprovement.experiment?.label_definition.levels ?? [
+                  { level: 0, percentile: "0–20%" }, { level: 1, percentile: "20–40%" }, { level: 2, percentile: "40–60%" }, { level: 3, percentile: "60–80%" }, { level: 4, percentile: "80–90%" }, { level: 5, percentile: "90–95%" }, { level: 6, percentile: "95–100%" },
+                ]).map((level) => <span key={level.level}>L{level.level}<b>{level.percentile}</b></span>)}</div>
+                <strong>{modelImprovement.experiment ? modelImprovement.experiment.status === "succeeded" ? (modelImprovement.experiment.result_summary?.hypothesis_supported_on_validation ? "验证期支持进入前瞻观察" : "验证期未支持，不叠加调参") : `${modelImprovement.experiment.stage} · ${modelImprovement.experiment.progress_percent}%` : "等待运行唯一V1.5候选"}</strong>
+                <p>{modelImprovement.experiment?.result_summary?.reason ?? "特征、P3参数、训练/验证/历史重放区间、成本与组合规则全部冻结。"}</p>
+                {modelImprovement.experiment?.result_summary ? <div className="model-v15-metrics">{["mean_rank_ic", "mean_ndcg_at_20", "mean_top_bottom_spread", "mean_top20_return_after_cost_proxy"].map((key) => {
+                  const item = modelImprovement.experiment?.result_summary?.validation[key];
+                  return <span key={key}><em>{({ mean_rank_ic: "验证RankIC", mean_ndcg_at_20: "验证NDCG@20", mean_top_bottom_spread: "验证Top-Bottom", mean_top20_return_after_cost_proxy: "验证成本后Top20" } as Record<string, string>)[key]}</em><b>{item?.v14 === null || item?.v14 === undefined ? "—" : percent(item.v14)} → {item?.v15 === null || item?.v15 === undefined ? "—" : percent(item.v15)}</b></span>;
+                })}</div> : null}
+              </section>
+            </div> : null}
+            {mondayFreeze ? <section className="model-monday-freeze" data-state={mondayFreeze.acceptance.decision}>
+              <header>
+                <div><span>MONDAY ACCEPTANCE · IMMUTABLE FREEZE</span><h3>周一人工观察方案</h3></div>
+                <strong>{mondayFreeze.acceptance.decision === "accepted_for_manual_observation" ? "V1.5仅进入人工观察" : "V1.5未通过 · 仅用三模型共识"}</strong>
+              </header>
+              <div className="model-monday-summary">
+                <article><span>固定六项验收</span><b>{mondayFreeze.acceptance.passed_count}过 / {mondayFreeze.acceptance.failed_count}败 / {mondayFreeze.acceptance.insufficient_count}不足</b><em>{mondayFreeze.acceptance.policy_version}</em></article>
+                <article><span>周一观察池</span><b>{mondayFreeze.freeze.candidate_count}只 · {mondayFreeze.freeze.observation_date}</b><em>盘中模型变更：禁止</em></article>
+                <article><span>冻结风险预算</span><b>建议总仓 {percent(mondayFreeze.freeze.risk_budget.suggested_total_position_min_rate)}—{percent(mondayFreeze.freeze.risk_budget.suggested_total_position_max_rate)}</b><em>硬上限 {percent(mondayFreeze.freeze.risk_budget.hard_total_position_limit_rate)} · 单券 {percent(mondayFreeze.freeze.risk_budget.single_position_limit_rate)}</em></article>
+                <article><span>盘前剩余门禁</span><b>{mondayFreeze.freeze.readiness.blocking_items.length}项人工确认</b><em>{mondayFreeze.freeze.readiness.blocking_items.map((item) => item.name).join(" · ")}</em></article>
+              </div>
+              <div className="model-monday-criteria">
+                {mondayFreeze.acceptance.criteria.map((criterion) => <article key={criterion.key} data-state={criterion.status}>
+                  <span>{criterion.label}</span><strong>{criterion.status === "passed" ? "通过" : criterion.status === "failed" ? "失败" : "证据不足"}</strong>
+                  <b>{String(criterion.observed ?? "—")}</b><em>{criterion.threshold}</em><p>{criterion.detail}</p>
+                </article>)}
+              </div>
+              <div className="model-monday-items">
+                {mondayFreeze.items.map((item) => <article key={item.ts_code}>
+                  <header><b>{String(item.observation_rank).padStart(2, "0")}</b><div><strong>{item.name}</strong><span>{item.ts_code} · {item.industry ?? "行业待补"}</span></div></header>
+                  <p><em>入选</em>{item.selection_reason}</p>
+                  <p><em>反对</em>{item.opposing_evidence.join("；") || "无额外反对证据"}</p>
+                  <p><em>风险</em>{item.risk_items.join("；") || "无额外风险项"}</p>
+                  <footer>数据截止 {item.data_cutoff.authority_close_date ?? "—"} · LGBM #{String(item.model_evidence.lightgbm_rank ?? "—")} · XGB #{String(item.model_evidence.xgboost_rank ?? "—")}</footer>
+                </article>)}
+              </div>
+              <footer><span>{mondayFreeze.acceptance.disposition}</span><strong>冻结指纹 {shortFingerprint(mondayFreeze.freeze.evidence_fingerprint)}</strong></footer>
+            </section> : null}
+            <div className="model-promotion-gates">
+              <header><div><span>NINE-CRITERIA GAP · DIRECT VIEW</span><h3>当前九项晋级工作台</h3></div><p>{modelImprovement?.current_gate.next_action ?? fridayAction.gate.next_action}</p></header>
+              <div>{(modelImprovement?.current_gate.criteria ?? fridayAction.gate.criteria).map((criterion) => <article key={criterion.key} data-state={criterion.status}>
+                <span>{criterion.label}</span><strong>{criterion.status === "passed" ? "通过" : criterion.status === "failed" ? "失败" : "证据不足"}</strong>
+                <b>{observedValue(criterion.observed)}</b><em>门槛 {criterion.threshold}</em><p>{criterion.detail}</p>
+              </article>)}</div>
+            </div>
+            {modelImprovement?.v14_review_plan ? <div className="model-review-diagnostic-grid">
+              <section className="model-forward-plan">
+                <header><span>ARTIFACT-BOUND FORWARD PLAN</span><h3>V1.4三个非重叠窗口</h3></header>
+                <p>绑定 {shortFingerprint(modelImprovement.v14_review_plan.artifact_checksum)} · 从 {modelImprovement.v14_review_plan.signal_available_date} 起，每窗20个交易日</p>
+                <div>{modelImprovement.v14_review_plan.windows.map((window) => <article key={window.sequence_number} data-state={window.status}>
+                  <b>W{window.sequence_number}</b><span>第{window.observation_positions[0]}–{window.observation_positions[1]}个交易日</span><em>{window.resolved_start ?? "待交易日历"} → {window.resolved_end ?? `已解析${window.resolved_trade_days}日`}</em>
+                </article>)}</div>
+              </section>
+              {modelImprovement.top30_disagreement ? <section className="model-disagreement-panel">
+                <header><span>TOP30 DISAGREEMENT</span><h3>LightGBM / XGBoost暴露分歧</h3></header>
+                <p>共同 {modelImprovement.top30_disagreement.summary.strict_overlap_count} · LightGBM独有 {modelImprovement.top30_disagreement.summary.lightgbm_only_count} · XGBoost独有 {modelImprovement.top30_disagreement.summary.xgboost_only_count}</p>
+                <div>{(["lightgbm_only", "xgboost_only"] as const).map((bucket) => {
+                  const item = modelImprovement.top30_disagreement?.summary.buckets[bucket];
+                  return <article key={bucket}><strong>{bucket === "lightgbm_only" ? "LightGBM独有" : "XGBoost独有"}</strong><span>规模 {item?.mean_size_log_mv?.toFixed(2) ?? "—"}</span><span>流动性 {item?.mean_liquidity_20?.toFixed(4) ?? "—"}</span><span>Beta {item?.mean_beta_60?.toFixed(2) ?? "—"} · 覆盖 {percent(item?.beta_coverage)}</span><em>{item?.top_industries.map((entry) => `${entry.industry_code} ${entry.count}`).join(" · ") || "行业待补"}</em></article>;
+                })}</div>
+                <footer>{modelImprovement.top30_disagreement.summary.interpretation_boundary}</footer>
+              </section> : null}
+            </div> : null}
+            {modelImprovement?.v14_attribution ? (() => {
+              const attribution = modelImprovement.v14_attribution.diagnostic;
+              const periodEntries = (["validation", "historical_replay"] as const).map((key) => [key, attribution.periods[key]] as const);
+              return <section className="model-v14-attribution" data-state={attribution.conclusion_code}>
+                <header>
+                  <div><span>V1.4 ECONOMIC ATTRIBUTION · INFERENCE ONLY</span><h3>十分位、Top20与组合传导归因</h3></div>
+                  <strong>{attribution.conclusion}</strong>
+                </header>
+                <div className="model-v14-attribution-kpis">
+                  <article><span>十分位严格单调</span><b>{attribution.rule_evaluations.deciles_strictly_monotonic ? "是" : "否"}</b><em>两个时期均只有5/9组相邻分层顺序正确</em></article>
+                  <article><span>验证Top20超额</span><b>{percent(attribution.periods.validation.mean_top20_active_return)}</b><em>正超额日 {percent(attribution.periods.validation.positive_top20_active_ratio)}</em></article>
+                  <article><span>重放Top20超额</span><b>{percent(attribution.periods.historical_replay.mean_top20_active_return)}</b><em>已观察诊断，不作新测试</em></article>
+                  <article data-state="blocked"><span>同成本组合超额</span><b>{percent(attribution.portfolio_transmission.net_active_return)}</b><em>静态加回成本仍 {percent(attribution.portfolio_transmission.gross_active_static_proxy)}</em></article>
+                  <article><span>成本解释代理</span><b>{percent(attribution.portfolio_transmission.transaction_cost_share)}</b><em>约占净主动缺口 {percent(attribution.portfolio_transmission.cost_gap_share_static_proxy ?? undefined)}</em></article>
+                  <article><span>组合周期契约</span><b>Top{attribution.portfolio_transmission.target_size} · {attribution.portfolio_transmission.rebalance_trade_days}日调仓</b><em>{attribution.portfolio_transmission.holding_trade_days}日持有 · 下一步只核验周期对齐</em></article>
+                </div>
+                <div className="model-v14-period-grid">
+                  {periodEntries.map(([key, period]) => {
+                    const maxMagnitude = Math.max(...period.deciles.map((item) => Math.abs(item.mean_forward_return)), 0.0001);
+                    return <section className="model-v14-period" key={key}>
+                      <header><div><span>{key === "validation" ? "VALIDATION" : "HISTORICAL REPLAY"}</span><h4>{key === "validation" ? "验证期" : "历史重放"} · {period.trade_days}日</h4></div><b>{period.pattern_code === "directional_but_non_monotonic" ? "方向有效 · 内部不单调" : period.pattern_code === "ranking_effective" ? "分层有效" : period.pattern_code === "top_tail_failure" ? "顶部失效" : "整体不稳定"}</b></header>
+                      <div className="model-decile-chart" aria-label={`${key === "validation" ? "验证期" : "历史重放"}十分位收益`}>
+                        {period.deciles.map((item) => <article key={item.code} data-state={item.mean_forward_return >= 0 ? "positive" : "negative"}>
+                          <em>{percent(item.mean_forward_return)}</em><div><i style={{ height: `${Math.max(4, Math.abs(item.mean_forward_return) / maxMagnitude * 100)}%` }} /></div><b>{item.code}</b>
+                        </article>)}
+                      </div>
+                      <div className="model-v14-period-metrics">
+                        <span><em>相邻单调</em><b>{percent(period.decile_monotonic_pair_ratio)}</b></span>
+                        <span><em>秩序相关</em><b>{period.decile_rank_return_correlation.toFixed(3)}</b></span>
+                        <span><em>D1 − D10</em><b>{percent(period.d1_minus_d10)}</b></span>
+                        <span><em>Top20 − D1其余</em><b>{percent(period.top20_minus_d1_remainder)}</b></span>
+                        <span><em>第21—30名超额</em><b>{percent(period.mean_rank21_30_active_return)}</b></span>
+                        <span><em>Top20相对21—30</em><b>{percent(period.top20_minus_rank21_30)}</b></span>
+                      </div>
+                      <div className="model-v14-regimes">
+                        {period.market_regimes.map((regime) => <article key={regime.code} data-state={regime.code}>
+                          <span>{regime.label} · {regime.days}日</span><b>Top20超额 {percent(regime.mean_top20_active_return)}</b><em>胜率 {percent(regime.positive_top20_active_ratio)}</em>
+                        </article>)}
+                      </div>
+                      <div className="model-v14-style">
+                        <article><span>规模暴露</span><b>市场分位 {percent(period.style_attribution.size.top20_mean_market_percentile)}</b><em>{period.style_attribution.size.buckets.map((bucket) => `${bucket.label}${percent(bucket.mean_top20_share)}`).join(" · ")}</em></article>
+                        <article><span>流动性暴露</span><b>市场分位 {percent(period.style_attribution.liquidity.top20_mean_market_percentile)}</b><em>{period.style_attribution.liquidity.buckets.map((bucket) => `${bucket.label}${percent(bucket.mean_top20_share)}`).join(" · ")}</em></article>
+                      </div>
+                    </section>;
+                  })}
+                </div>
+                <div className="model-v14-driver-grid">
+                  <section><header><span>LOSS DRIVERS</span><h4>亏损来源分级</h4></header><div>{attribution.loss_drivers.map((driver) => <article key={driver.code} data-state={driver.status}><span>{driver.label}</span><b>{driver.status === "primary" ? "主缺口" : driver.status === "secondary" ? "次要拖累" : driver.status === "watch" ? "观察" : "非主因"}</b><em>{driver.evidence}</em></article>)}</div></section>
+                  <section><header><span>NEGATIVE INDUSTRY CONTRIBUTION</span><h4>重放期Top20负贡献行业</h4></header><div>{attribution.periods.historical_replay.bottom_industry_contributors.map((item) => <article key={item.industry}><span>{item.industry}</span><b>{percent(item.mean_active_contribution)}</b><em>平均占Top20 {percent(item.mean_top20_share)}</em></article>)}</div></section>
+                </div>
+                <footer><span>{attribution.next_action}</span><strong>证据 {shortFingerprint(modelImprovement.v14_attribution.evidence_fingerprint)} · 未训练、未改模型、未改组合</strong></footer>
+              </section>;
+            })() : null}
+            {modelImprovement?.v14_horizon_comparison?.status === "succeeded" ? (() => {
+              const comparison = modelImprovement.v14_horizon_comparison;
+              const summary = comparison.summary;
+              const evidence = summary.evidence;
+              const assessmentLabel = comparison.assessment === "promising" ? "历史候选通过" : comparison.assessment === "mixed" ? "局部改善" : comparison.assessment === "rejected" ? "候选拒绝" : "证据无效";
+              return <section className="model-horizon-comparison" data-state={comparison.assessment ?? "invalid"}>
+                <header>
+                  <div><span>PORT-HORIZON-R1 · SINGLE VARIABLE</span><h3>V1.4组合周期对齐验收</h3></div>
+                  <strong>{assessmentLabel}</strong>
+                </header>
+                <div className="model-horizon-contract">
+                  <article><span>唯一变量</span><b>10日调仓 → 20日调仓</b><em>V1.4 · Top30 · 持有20日 · 成本与可交易域不变</em></article>
+                  <article><span>完整性</span><b>{evidence.integrity_ready && evidence.only_changed_variable_verified ? "契约通过" : "证据阻断"}</b><em>共享日模型分数、排名与Top30完全一致</em></article>
+                  <article><span>历史窗口</span><b>{summary.evaluation_start} → {summary.evaluation_end}</b><em>已观察重放，不是新封存测试</em></article>
+                </div>
+                <div className="model-horizon-scoreboard">
+                  <article><span>成本后主动收益</span><div><em>10日</em><b>{percent(evidence.baseline.active_return)}</b></div><div data-state="candidate"><em>20日</em><b>{percent(evidence.candidate.active_return)}</b></div><strong>改善 {percent(evidence.delta.active_return)}</strong></article>
+                  <article><span>组合换手</span><div><em>10日</em><b>{Number(evidence.baseline.turnover).toFixed(2)}×</b></div><div data-state="candidate"><em>20日</em><b>{Number(evidence.candidate.turnover).toFixed(2)}×</b></div><strong>下降 {percent(evidence.delta.turnover_reduction_ratio)}</strong></article>
+                  <article><span>交易成本</span><div><em>10日</em><b>¥{Number(evidence.baseline.transaction_cost_cny).toLocaleString("zh-CN")}</b></div><div data-state="candidate"><em>20日</em><b>¥{Number(evidence.candidate.transaction_cost_cny).toLocaleString("zh-CN")}</b></div><strong>下降 {percent(evidence.delta.transaction_cost_reduction_ratio)}</strong></article>
+                  <article><span>最大回撤</span><div><em>10日</em><b>{percent(evidence.baseline.maximum_drawdown)}</b></div><div data-state="candidate"><em>20日</em><b>{percent(evidence.candidate.maximum_drawdown)}</b></div><strong>改善 {percent(evidence.delta.maximum_drawdown)}</strong></article>
+                </div>
+                <div className="model-horizon-windows">
+                  {evidence.windows.map((window) => <article key={window.sequence_number} data-state={Number(window.active_return_delta) > 0 ? "passed" : "failed"}>
+                    <span>W{window.sequence_number} · {window.observation_days}日</span>
+                    <b>{window.evaluation_start} → {window.evaluation_end}</b>
+                    <div><em>基线 {percent(window.baseline_active_return)}</em><em>候选 {percent(window.candidate_active_return)}</em><strong>改善 {percent(window.active_return_delta)}</strong></div>
+                  </article>)}
+                  <article className="model-horizon-audit"><span>调仓日审计</span><b>{evidence.schedule_audit.baseline_rebalance_count}次 → {evidence.schedule_audit.candidate_rebalance_count}次</b><em>跨窗口 {evidence.positive_active_delta_windows}/{evidence.required_positive_windows} 改善 · 中位改善 {percent(evidence.median_window_active_delta)}</em></article>
+                </div>
+                <footer><span>{summary.decision}</span><strong>证据 {comparison.evidence_fingerprint ? shortFingerprint(comparison.evidence_fingerprint) : "—"} · 未训练 · 未调参 · 不授权交易</strong></footer>
+              </section>;
+            })() : null}
+            {v14ForwardTrial ? <section className="model-v14-forward-trial" data-state={v14ForwardTrial.plan.lifecycle}>
+              <header>
+                <div><span>V1.4 FORWARD TRIAL · DUAL IDENTITY</span><h3>Top30科学影子与人工微型试用已分轨</h3></div>
+                <strong>{v14ForwardTrial.plan.lifecycle === "scheduled" ? `${v14ForwardTrial.plan.planned_start_date} 启动` : v14ForwardTrial.plan.lifecycle === "active" ? "前向观察中" : "等待评价"}</strong>
+              </header>
+              <div className="model-v14-forward-trial-kpis">
+                <article><span>科学主口径</span><b>{v14ForwardTrial.shadow.strategy_code}</b><em>{v14ForwardTrial.shadow.member_count}只 · 20日调仓 · 3个不重叠窗口</em></article>
+                <article><span>人工试用口径</span><b>{v14ForwardTrial.micro_pilot.strategy_code}</b><em>{v14ForwardTrial.micro_pilot.member_count}只观察 · 同时最多{v14ForwardTrial.micro_pilot.budget.maximum_simultaneous_holdings}只</em></article>
+                <article><span>试用资金硬上限</span><b>{cny(v14ForwardTrial.micro_pilot.budget.reference_total_limit_cny)}</b><em>总资金5% · 单券{cny(v14ForwardTrial.micro_pilot.budget.reference_single_limit_cny)}（1%）</em></article>
+              </div>
+              <div className="model-v14-forward-trial-windows">
+                {v14ForwardTrial.plan.window_schedule.map((window) => <article key={window.sequence_number}>
+                  <span>W{window.sequence_number}</span><b>{window.resolved_start ?? "待日历"} → {window.resolved_end ?? "待日历"}</b><em>{window.status}</em>
+                </article>)}
+              </div>
+              <footer><span>{v14ForwardTrial.boundary}</span><strong>制品 {shortFingerprint(v14ForwardTrial.plan.artifact_checksum)} · 计划 {shortFingerprint(v14ForwardTrial.plan.evidence_fingerprint)}</strong></footer>
+            </section> : null}
+            <div className="model-consensus-pool">
+              <header><div><span>THREE-MODEL CONSENSUS</span><h3>周一初始观察池</h3></div><p>严格Top30交集如实保留；当前采用双模型Top100＋线性正向＋权威可交易的显式扩展口径。</p></header>
+              <div className="model-consensus-table">
+                <div><span>共识</span><span>证券</span><span>LightGBM</span><span>XGBoost</span><span>线性方向</span><span>AI复核</span></div>
+                {fridayAction.items.map((item) => {
+                  const review = fridayAction.ai_review?.items.find((candidate) => candidate.ts_code === item.ts_code);
+                  return <article key={item.ts_code}>
+                    <b>{String(item.consensus_rank).padStart(2, "0")}</b>
+                    <span><strong>{item.name}</strong><em>{item.ts_code} · {item.industry ?? "行业待补"}</em></span>
+                    <span><strong>#{item.lightgbm_rank}</strong><em>{Number(item.lightgbm_percentile).toFixed(2)}%</em></span>
+                    <span><strong>#{item.xgboost_rank}</strong><em>{Number(item.xgboost_percentile).toFixed(2)}%</em></span>
+                    <span><strong>{item.linear_score > 0 ? "正向" : "反对"}</strong><em>#{item.linear_rank}</em></span>
+                    <span data-state={review?.decision ?? "pending"}><strong>{review ? review.decision === "retain" ? `保留 #${review.review_rank}` : review.decision === "watch" ? "观察" : review.decision === "drop" ? "剔除" : "证据不足" : "等待复核"}</strong><em>{review?.confidence ?? "—"}</em></span>
+                  </article>;
+                })}
+              </div>
+              <footer><span>冻结 {shortFingerprint(fridayAction.freeze.evidence_fingerprint)} · 门禁 {shortFingerprint(fridayAction.gate.evidence_fingerprint)} · 共识池 {shortFingerprint(fridayAction.pool.evidence_fingerprint)}</span><strong>仅人工研究 · 不生成交易指令</strong></footer>
+            </div>
+          </> : <div className="model-promotion-empty"><strong>尚未冻结8月14日收盘行动证据</strong><span>先核验权威收盘数据，再一次性形成V1.4基线、九项门禁和三模型共识池。</span></div>}
+        </section> : null}
+
         {tab === "tradeability" ? <TradeabilityWorkspace embedded /> : null}
 
         {tab === "assets" ? <section className="research-asset-workspace">
@@ -1185,6 +1991,13 @@ export function BacktestCenterWorkspace() {
             <article><span>已冻结调度</span><strong>{integer(researchAssets?.summary.frozen_count)}</strong><em>混合、拒绝、替代、过期与归档</em></article>
             <article><span>生产发布指针</span><strong>{integer(researchAssets?.summary.production_pointer_count)}</strong><em>生产不按“最新批次”自动切换</em></article>
             <article><span>血缘关系</span><strong>{integer(researchAssets?.summary.lineage_edge_count)}</strong><em>可追溯来源、诊断与派生研究</em></article>
+          </div>
+          <div className="research-asset-triage">
+            <header><div><span>PERSONAL RESEARCH TRIAGE</span><h3>待复核资产按类型分组</h3></div><b>{integer(researchAssets?.triage.manual_review_queue_count)} 项仅待人工判断</b></header>
+            <div>
+              {(researchAssets?.triage.review_queue_by_type ?? []).map((group) => <article key={group.asset_type}><strong>{group.asset_type}</strong><span>待复核 {group.pending_review_count}</span><em>观察 {group.observing_count} · 冻结 {group.frozen_count} · 共 {group.total_count}</em></article>)}
+            </div>
+            <footer>{researchAssets?.triage.personal_research_boundary ?? "只分组提示，不自动改变研究结论。"}</footer>
           </div>
           <div className="research-asset-release">
             <header><div><span>PRODUCTION POINTER</span><h3>唯一生产发布口径</h3></div><b>自动晋级关闭 · 自动交易关闭</b></header>
@@ -1249,7 +2062,7 @@ export function BacktestCenterWorkspace() {
                 <strong>{modelOperations?.control.trigger_mode === "automatic" ? (modelOperations.control.schedule_frequency === "monthly" ? "每月首个周六 09:30 训练候选版本" : "每周六 09:30 训练候选版本") : "仅在人工点击后运行"}</strong>
                 <span>最多 {integer(modelOperations?.control.max_rows)} 行 · {modelOperations?.control.max_trade_days ?? 1400}交易日 · 硬超时 {Math.round((modelOperations?.control.hard_timeout_seconds ?? 3600) / 60)}分钟</span>
               </div>
-              <button className="backtest-ml-run" type="button" onClick={() => void startResearch()} disabled={operationBusy || ["queued", "running"].includes(modelOperations?.latest_run?.status ?? "")}>{operationBusy ? "提交中" : "立即运行一次"}</button>
+              <button className="backtest-ml-run" type="button" onClick={() => void startResearch()} title={modelOperations?.repeat_run_block_reason ?? "仅在出现新的成熟数据截止日后训练新研究候选"} disabled={operationBusy || !modelOperations?.new_research_available || ["queued", "running"].includes(modelOperations?.latest_run?.status ?? "")}>{operationBusy ? "提交中" : modelOperations?.new_research_available ? "训练新研究候选" : "同截止日已冻结"}</button>
               <button className="backtest-ml-run is-secondary" type="button" onClick={() => void reviewFrozenHorizons()} disabled={operationBusy || !modelOperations?.latest_run || modelOperations.latest_run.status !== "succeeded"}>复核冻结窗口</button>
               <div className="backtest-ml-trade-lock"><span>交易执行</span><strong>全面禁止自动买卖</strong><em>只输出研究证据，由人决定、由人操作</em></div>
             </div>
@@ -1275,7 +2088,8 @@ export function BacktestCenterWorkspace() {
                 <b>{modelOperations?.latest_inference?.status === "succeeded" ? "评分已形成" : modelOperations?.latest_inference?.status === "running" ? `推理中 ${modelOperations.latest_inference.progress_percent}%` : modelOperations?.latest_inference?.status === "queued" ? "等待工作进程" : modelOperations?.latest_inference?.status === "failed" ? "推理失败" : "等待首轮推理"}</b>
               </header>
               <div className="backtest-ml-clock-grid">
-                <div><span>历史测试成熟截止</span><strong>{modelOperations?.latest_run?.test_end ?? "—"}</strong><em>5/20/60日标签共同成熟口径</em></div>
+                <div><span>20日主模型时钟</span><strong>{modelOperations?.horizon_clocks?.primary_20d?.mature_factor_date ?? "—"}</strong><em>证据到达 {modelOperations?.horizon_clocks?.primary_20d?.evidence_available_date ?? "—"}</em></div>
+                <div><span>60日辅助时钟</span><strong>{modelOperations?.horizon_clocks?.auxiliary_60d?.mature_factor_date ?? "—"}</strong><em>证据到达 {modelOperations?.horizon_clocks?.auxiliary_60d?.evidence_available_date ?? "—"}</em></div>
                 <div><span>最新因子评分日</span><strong>{modelOperations?.latest_inference?.factor_trade_date ?? "—"}</strong><em>不等待未来收益即可推理</em></div>
                 <div><span>信号可用日</span><strong>{modelOperations?.latest_inference?.signal_available_date ?? "—"}</strong><em>用于下一交易日人工研判</em></div>
                 <div><span>评分覆盖</span><strong>{modelOperations?.latest_inference ? `${integer(modelOperations.latest_inference.security_count)}只 / ${integer(modelOperations.latest_inference.score_row_count)}行` : "—"}</strong><em>{modelOperations?.latest_inference ? `${Number(modelOperations.latest_inference.coverage_ratio).toFixed(1)}% · ${modelOperations.latest_inference.algorithm_count}个模型` : "等待可重载模型制品"}</em></div>
@@ -1376,6 +2190,37 @@ export function BacktestCenterWorkspace() {
                 })}
               </div>
               <footer>{portfolioAttribution.next_research_step}</footer>
+            </section> : null}
+            {mediumTurnover ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
+              <header>
+                <div><span>PORT-TURN-M1 · FROZEN LIGHTGBM</span><h3>中期Top30/Top60换手缓冲对照</h3></div>
+                <b>{mediumTurnover.assessment === "promising" ? "达到预注册门槛" : mediumTurnover.assessment === "mixed" ? "证据混合" : mediumTurnover.assessment === "rejected" ? "历史门禁拒绝" : "证据无效"}</b>
+              </header>
+              <div className="backtest-fair-grid">
+                <article>
+                  <span>原始 LightGBM Top30</span>
+                  <strong className={Number(mediumTurnover.evidence.baseline.active_return) >= 0 ? "is-positive" : "is-negative"}>{percent(mediumTurnover.evidence.baseline.active_return)}</strong>
+                  <dl>
+                    <div><dt>总收益</dt><dd>{percent(mediumTurnover.evidence.baseline.total_return)}</dd></div>
+                    <div><dt>最大回撤</dt><dd>{percent(mediumTurnover.evidence.baseline.maximum_drawdown)}</dd></div>
+                    <div><dt>累计换手</dt><dd>{Number(mediumTurnover.evidence.baseline.turnover).toFixed(2)}×</dd></div>
+                    <div><dt>交易成本</dt><dd>¥{Number(mediumTurnover.evidence.baseline.transaction_cost_cny).toLocaleString("zh-CN")}</dd></div>
+                  </dl>
+                  <em>冻结V1.4制品、原始分数与原始排名</em>
+                </article>
+                <article>
+                  <span>Top30进入 · Top60保留 · 越界退出</span>
+                  <strong className={Number(mediumTurnover.evidence.delta.active_return) >= 0 ? "is-positive" : "is-negative"}>{percent(mediumTurnover.evidence.delta.active_return)}</strong>
+                  <dl>
+                    <div><dt>候选主动收益</dt><dd>{percent(mediumTurnover.evidence.candidate.active_return)}</dd></div>
+                    <div><dt>换手降幅</dt><dd>{percent(mediumTurnover.evidence.delta.turnover_reduction_ratio)}</dd></div>
+                    <div><dt>成本降幅</dt><dd>{percent(mediumTurnover.evidence.delta.transaction_cost_reduction_ratio)}</dd></div>
+                    <div><dt>回撤变化</dt><dd>{percent(mediumTurnover.evidence.delta.maximum_drawdown)}</dd></div>
+                  </dl>
+                  <em>{mediumTurnover.evidence.rebalance_audit.rebalance_count}次调仓 · 平均保留 {Number(mediumTurnover.evidence.rebalance_audit.average_buffered_retentions).toFixed(1)}只 · 排名未变</em>
+                </article>
+              </div>
+              <footer>历史重放结论为拒绝：降低换手和成本未改善主动收益；不事后调整Top60参数，不改主模型，不授权自动交易。</footer>
             </section> : null}
             {portBetaComparison ? <section className="backtest-fair-comparison backtest-portfolio-attribution">
               <header>

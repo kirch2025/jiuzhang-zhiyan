@@ -538,6 +538,7 @@ export function ExecutablePortfolioWorkspace() {
     <AppShell active="策略实验室">
       <main className="content governance-workspace strategy-laboratory-workspace market-research-terminal institutional-workspace">
         <ResearchPageHeader
+          showModelEvidence
           code="JZ EXECUTABLE PORTFOLIO · MODEL V1.3"
           title="策略实验室"
           description="将五日均分、20%主动替换预算与ST、停牌、上市阶段、涨跌停及T+1逐订单联结；卖不掉真实留仓，买不进按排名顺延。"
@@ -581,9 +582,9 @@ export function ExecutablePortfolioWorkspace() {
               tone: gateRows.length > 0 && gateRows.every((row) => row.pass) ? "ready" : "watch",
             },
             {
-              label: "治理状态",
-              value: overview?.governance_status === "rejected" ? "研究未晋级" : overview?.governance_status === "shadow" ? "研究可观察" : "等待计算",
-              detail: "不阻断后续实验",
+              label: "历史研究结论",
+              value: overview?.governance_status === "rejected" ? "V1.3候选未晋级" : overview?.governance_status === "shadow" ? "研究可观察" : "等待计算",
+              detail: "冻结历史结论，不代表当前系统或前瞻研究不可用",
               tone: overview?.governance_status === "rejected" ? "watch" : "ready",
             },
             {

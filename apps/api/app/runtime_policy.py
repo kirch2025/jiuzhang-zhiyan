@@ -3,7 +3,7 @@ from __future__ import annotations
 INTRADAY_FULL_MARKET_REFRESH_SECONDS = 60.0
 INTRADAY_FAILURE_COOLDOWN_SECONDS = 300.0
 INTRADAY_STALE_AFTER_SECONDS = 180
-MARKET_INDEX_CACHE_SECONDS = 10.0
+MARKET_INDEX_CACHE_SECONDS = 60.0
 
 
 RUNTIME_REFRESH_POLICIES: tuple[dict[str, object], ...] = (
@@ -11,8 +11,8 @@ RUNTIME_REFRESH_POLICIES: tuple[dict[str, object], ...] = (
         "code": "market-index-ticker",
         "name": "核心指数滚动行情",
         "source": "TDX",
-        "source_refresh_seconds": 10,
-        "client_poll_seconds": 15,
+        "source_refresh_seconds": 60,
+        "client_poll_seconds": 60,
         "stale_after_seconds": 180,
         "active_window": "开放交易日盘中；闭市后保留盘后快照",
         "usage_boundary": "用于市场观察，不作为券商成交回报。",
@@ -25,7 +25,7 @@ RUNTIME_REFRESH_POLICIES: tuple[dict[str, object], ...] = (
         "source_refresh_seconds": int(INTRADAY_FULL_MARKET_REFRESH_SECONDS),
         "client_poll_seconds": 60,
         "stale_after_seconds": INTRADAY_STALE_AFTER_SECONDS,
-        "active_window": "开放交易日 09:35–11:30 / 13:00–15:00",
+        "active_window": "开放交易日 09:30–11:30 / 13:00–15:00",
         "usage_boundary": "仅用于盘中观察和人工执行核验，不改写收盘权威层。",
         "state": "active",
     },
@@ -33,9 +33,9 @@ RUNTIME_REFRESH_POLICIES: tuple[dict[str, object], ...] = (
         "code": "security-intraday-reference",
         "name": "目标证券实时行情",
         "source": "TDX目标直连 → Tushare授权接口 → AKShare公共快照 → 已核验快照",
-        "source_refresh_seconds": 2,
-        "client_poll_seconds": 3,
-        "stale_after_seconds": 5,
+        "source_refresh_seconds": 60,
+        "client_poll_seconds": 60,
+        "stale_after_seconds": 90,
         "active_window": "持仓、智能选股Top50或证券研究抽屉存在目标证券期间",
         "usage_boundary": (
             "盘中时效按TDX 5秒、Tushare 90秒、AKShare 45秒分层；"

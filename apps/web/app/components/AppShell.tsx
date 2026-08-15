@@ -34,6 +34,12 @@ type DataOverview = {
   review_required_impacted_security_count: number;
   out_of_scope_quality_issue_count: number;
   latest_trade_date: string | null;
+  latest_expected_stock_count: number;
+  latest_daily_stock_count: number;
+  latest_traded_stock_count: number;
+  latest_suspended_stock_count: number;
+  latest_unclassified_nontrading_stock_count: number;
+  latest_daily_sources: string[];
   last_sync_at: string | null;
 };
 
@@ -43,12 +49,16 @@ type IntradayClockState = {
     trade_date: string;
     captured_at: string;
     coverage_ratio: string | number;
+    source_event_time_count: number;
+    valid_security_count: number;
+    timestamp_evidence_status: "verified" | "partial" | "unverified";
   } | null;
 };
 
 type AiModelState = {
   configured: boolean;
-  provider: "mimo" | null;
+  provider: string | null;
+  provider_name: string | null;
   model: string | null;
   api_key_configured: boolean;
 };
@@ -78,6 +88,25 @@ type ResearchSnapshotState = {
 
 function compactDate(value: string | null | undefined): string {
   return value ? value.slice(5) : "—";
+}
+
+function compactCount(value: number | null | undefined): string {
+  return typeof value === "number" ? value.toLocaleString("zh-CN") : "—";
+}
+
+function fullDate(value: string | null | undefined): string {
+  return value ?? "—";
+}
+
+function shanghaiTime(value: string | null | undefined, includeSeconds = false): string {
+  if (!value) return "—";
+  return new Date(value).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(includeSeconds ? { second: "2-digit" } : {}),
+    hour12: false,
+    timeZone: "Asia/Shanghai",
+  });
 }
 
 type TaskRunnerState = {
@@ -230,7 +259,7 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
       }
     };
     void refresh();
-    const timer = window.setInterval(refresh, 15_000);
+    const timer = window.setInterval(refresh, 60_000);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -357,6 +386,26 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
     : systemHasPendingState
       ? "系统状态待核验"
       : "系统运行正常";
+  const intradayReferenceReady = Boolean(
+    intradayClock?.status === "ready" && intradayClock.snapshot,
+  );
+  const expectedStockCount = dataOverview?.latest_expected_stock_count;
+  const displayedCoverageCount = intradayReferenceReady
+    ? intradayClock?.snapshot?.valid_security_count
+    : dataOverview?.latest_daily_stock_count;
+  const dailySourceLabel = dataOverview?.latest_daily_sources?.length
+    ? dataOverview.latest_daily_sources.map((source) => source.toUpperCase()).join(" / ")
+    : "待核验";
+  const sourceTimeEvidence = intradayClock?.snapshot
+    ? intradayClock.snapshot.timestamp_evidence_status === "verified"
+      ? `已验证 ${intradayClock.snapshot.source_event_time_count}/${intradayClock.snapshot.valid_security_count}`
+      : intradayClock.snapshot.timestamp_evidence_status === "partial"
+        ? `部分验证 ${intradayClock.snapshot.source_event_time_count}/${intradayClock.snapshot.valid_security_count}`
+        : "TDX未提供逐证券源时间"
+    : "无盘中快照";
+  const qualityGateBlocked = Boolean(
+    dataOverview && dataOverview.action_required_quality_issue_count > 0,
+  );
 
   return (
     <div className={`app-shell ${collapsed ? "sidebar-collapsed" : ""}`}>
@@ -532,10 +581,10 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
               </span>
               </div>
               <div className="health-row">
-              <span>MiMo</span>
+              <span>{aiModelState?.provider_name ?? "AI模型"}</span>
               <span
                 className="health-value"
-                title={aiModelState?.model ?? "小米MiMo状态"}
+                title={aiModelState?.model ?? "AI模型状态"}
               >
                 <em>
                   {aiModelState?.configured
@@ -554,10 +603,10 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
                   aria-label={
                     aiModelState?.configured &&
                     aiModelState.api_key_configured
-                      ? `MiMo已配置，当前模型${aiModelState.model ?? "未知"}`
+                      ? `${aiModelState.provider_name ?? "AI模型"}已配置，当前模型${aiModelState.model ?? "未知"}`
                       : aiModelState === null
-                        ? "MiMo状态不可用"
-                        : "MiMo尚未配置"
+                        ? "AI模型状态不可用"
+                        : "AI模型尚未配置"
                   }
                 />
               </span>
@@ -599,28 +648,61 @@ export function AppShell({ active, children, showMarketStrip = false }: AppShell
             <span aria-hidden="true" />
           </button>
           {showMarketStrip ? (
-            <div className="market-strip verified-strip" aria-label="可信数据状态">
-              <div className="ticker">
-                <span className="ticker-name">数据时钟</span>
-                <span className="ticker-value">
-                  {`权威 ${compactDate(dataOverview?.latest_trade_date)} · 盘中 ${
-                    intradayClock?.snapshot?.captured_at
-                      ? new Date(intradayClock.snapshot.captured_at).toLocaleTimeString(
-                          "zh-CN",
-                          { hour: "2-digit", minute: "2-digit", second: "2-digit" },
-                        )
-                      : "待采集"
-                  }`}
-                </span>
+            <div className="market-strip data-authority-strip" aria-label="数据权威状态">
+              <div className="data-authority-item data-authority-basis">
+                <span>{intradayReferenceReady ? "盘中参考" : "数据基准"}</span>
+                <strong>
+                  {intradayReferenceReady
+                    ? `${fullDate(intradayClock?.snapshot?.trade_date)} ${shanghaiTime(intradayClock?.snapshot?.captured_at)}`
+                    : `${fullDate(dataOverview?.latest_trade_date)} 收盘`}
+                </strong>
               </div>
-              <div className="ticker">
-                <span className="ticker-name">质量状态</span>
-                <span className="ticker-value">
+              <div className="data-authority-item data-authority-coverage">
+                <span>证券覆盖</span>
+                <strong>{`${compactCount(displayedCoverageCount)} / ${compactCount(expectedStockCount)}`}</strong>
+              </div>
+              <div
+                className="data-authority-item data-authority-market-state"
+                data-state={dataOverview?.latest_unclassified_nontrading_stock_count ? "warning" : "ready"}
+              >
+                <span>{intradayReferenceReady ? "源时间" : "交易状态"}</span>
+                <strong>
+                  {intradayReferenceReady
+                    ? sourceTimeEvidence
+                    : `成交 ${compactCount(dataOverview?.latest_traded_stock_count)} · 停牌 ${compactCount(dataOverview?.latest_suspended_stock_count)}${
+                        dataOverview?.latest_unclassified_nontrading_stock_count
+                          ? ` · 待核 ${compactCount(dataOverview.latest_unclassified_nontrading_stock_count)}`
+                          : ""
+                      }`}
+                </strong>
+              </div>
+              <div
+                className="data-authority-item data-authority-quality"
+                data-state={qualityGateBlocked ? "blocked" : "ready"}
+              >
+                <span>质量门禁</span>
+                <strong>
                   {dataOverview
-                    ? `核心阻断 ${dataOverview.action_required_quality_issue_count} 项 · ${dataOverview.review_required_impacted_security_count} 只证券待复核 · ${dataOverview.out_of_scope_quality_issue_count} 项范围外审计`
-                    : "未校验"}
-                </span>
+                    ? `${qualityGateBlocked ? "阻断" : "可用"} · 阻断 ${dataOverview.action_required_quality_issue_count} · 待复核 ${dataOverview.review_required_impacted_security_count}`
+                    : "正在核验"}
+                </strong>
               </div>
+              <details className="data-evidence-details">
+                <summary>证据详情</summary>
+                <div className="data-evidence-panel">
+                  <header>
+                    <span>DATA AUTHORITY</span>
+                    <strong>数据证据与使用边界</strong>
+                  </header>
+                  <dl>
+                    <div><dt>权威层</dt><dd>PostgreSQL有效日线</dd></div>
+                    <div><dt>日线来源</dt><dd>{dailySourceLabel}</dd></div>
+                    <div><dt>末次盘中采集</dt><dd>{intradayClock?.snapshot ? `${fullDate(intradayClock.snapshot.trade_date)} ${shanghaiTime(intradayClock.snapshot.captured_at, true)}` : "无"}</dd></div>
+                    <div><dt>源时间证据</dt><dd>{sourceTimeEvidence}</dd></div>
+                  </dl>
+                  <p>盘中快照仅作人工参考，不参与收盘研究、因子计算或回测。</p>
+                </div>
+              </details>
             </div>
           ) : (
             <div className="topbar-context">

@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
+from .ai_model_gateway import request_chat_completion, response_message_content
 from .config_store import EncryptedBootstrapStore
 from .database import open_database
 from .migrations import apply_migrations
@@ -63,7 +64,7 @@ SOURCE_NAMES.update(
 
 
 class StrategyAiError(RuntimeError):
-    """Raised when evidence collection or MiMo analysis cannot complete safely."""
+    """Raised when evidence collection or controlled AI analysis cannot complete safely."""
 
 
 def _json_safe(value: Any) -> Any:
@@ -345,7 +346,7 @@ class StrategyAiService:
         evidence_hash = _evidence_hash(evidence)
         config = self.store.raw_ai_model()
         if config is None:
-            raise StrategyAiError("小米MiMo尚未配置")
+            raise StrategyAiError("AI模型尚未配置")
 
         with open_database(self.store) as connection:
             apply_migrations(connection)
@@ -371,13 +372,14 @@ class StrategyAiService:
                     id, scope, status, evidence_hash, evidence_snapshot,
                     provider, model_id, prompt_version
                 )
-                values (%s, %s, 'running', %s, %s::jsonb, 'mimo', %s, %s)
+                values (%s, %s, 'running', %s, %s::jsonb, %s, %s, %s)
                 """,
                 (
                     analysis_id,
                     scope,
                     evidence_hash,
                     json.dumps(evidence, ensure_ascii=False),
+                    config["provider"],
                     config["model"],
                     PROMPT_VERSION,
                 ),
@@ -390,7 +392,7 @@ class StrategyAiService:
             self._mark_failed(analysis_id, exc)
             if isinstance(exc, StrategyAiError):
                 raise
-            raise StrategyAiError("MiMo研究解读生成失败") from exc
+            raise StrategyAiError("AI研究解读生成失败") from exc
 
         with open_database(self.store) as connection:
             row = connection.execute(
@@ -436,28 +438,18 @@ class StrategyAiService:
             ],
             "response_format": {"type": "json_object"},
         }
-        headers = {
-            "Authorization": f"Bearer {config['api_key']}",
-            "api-key": config["api_key"],
-            "Content-Type": "application/json",
-        }
-        endpoint = f"{str(config['base_url']).rstrip('/')}/chat/completions"
-        with httpx.Client(
-            transport=self.transport,
-            timeout=httpx.Timeout(50.0, connect=10.0),
-        ) as client:
-            response = client.post(endpoint, headers=headers, json=payload)
-            if response.status_code == 400:
-                payload.pop("response_format")
-                response = client.post(endpoint, headers=headers, json=payload)
-            response.raise_for_status()
-            body = response.json()
         try:
-            content = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise StrategyAiError("MiMo响应缺少有效正文") from exc
-        if not isinstance(content, str):
-            raise StrategyAiError("MiMo响应正文格式无效")
+            body = request_chat_completion(
+                config,
+                payload,
+                transport=self.transport,
+                timeout=httpx.Timeout(50.0, connect=10.0),
+            )
+            content = response_message_content(body)
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            raise StrategyAiError(
+                f"{config.get('provider_name', config['provider'])}模型调用失败"
+            ) from exc
         return self._parse_analysis(content, allowed_keys)
 
     @staticmethod
@@ -472,7 +464,7 @@ class StrategyAiService:
         try:
             parsed = StrategyAnalysisPayload.model_validate_json(clean)
         except ValueError as exc:
-            raise StrategyAiError("MiMo未返回符合契约的结构化解读") from exc
+            raise StrategyAiError("AI模型未返回符合契约的结构化解读") from exc
 
         for field in (
             "facts",
@@ -549,7 +541,7 @@ class StrategyAiService:
             scope=row["scope"],
             status="succeeded",
             evidence_hash=str(row["evidence_hash"]),
-            provider="mimo",
+            provider=row["provider"],
             model_id=row["model_id"],
             prompt_version=row["prompt_version"],
             data_cutoff=evidence.get("data_cutoff"),

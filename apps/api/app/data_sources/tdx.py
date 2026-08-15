@@ -30,12 +30,14 @@ class TdxAdapter:
         *,
         count: int,
         field_list: list[str] | None = None,
+        fill_data: bool = False,
     ) -> dict[str, RawRow]:
         return self.fetch_market_data(
             stock_list,
             period="1d",
             count=count,
             field_list=field_list,
+            fill_data=fill_data,
         )
 
     def fetch_market_data(
@@ -45,6 +47,7 @@ class TdxAdapter:
         period: str,
         count: int,
         field_list: list[str] | None = None,
+        fill_data: bool = False,
     ) -> dict[str, RawRow]:
         if not stock_list:
             return {}
@@ -57,6 +60,9 @@ class TdxAdapter:
                 "dividend_type": "none",
                 "period": period,
                 "field_list": field_list or [],
+                # Forward-filled K-lines can make an unchanged or missing source
+                # row look current.  Governed callers must opt in explicitly.
+                "fill_data": fill_data,
             },
         }
         try:

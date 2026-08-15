@@ -2,8 +2,10 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+
 from app.schemas import ScreenerEvaluationRequest
-from app.screener_service import PRIMARY_RANKING_MODEL, ScreenerService
+from app.screener_service import PRIMARY_RANKING_MODEL, ScreenerError, ScreenerService
 
 
 class FakeRankingConnection:
@@ -49,6 +51,19 @@ class FakeEvidenceConnection:
         return FakeEvidenceResult(self.rows)
 
 
+class FakePrimaryModelStateConnection:
+    def __init__(self, row: dict[str, object]) -> None:
+        self.row = row
+        self.params: object = None
+
+    def execute(self, _query: str, params: object) -> "FakePrimaryModelStateConnection":
+        self.params = params
+        return self
+
+    def fetchone(self) -> dict[str, object]:
+        return self.row
+
+
 def request() -> ScreenerEvaluationRequest:
     return ScreenerEvaluationRequest.model_validate(
         {
@@ -65,6 +80,101 @@ def request() -> ScreenerEvaluationRequest:
             },
         }
     )
+
+
+def test_governed_rejection_is_audited_without_changing_the_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScreenerService()
+    recorded: dict[str, object] = {}
+
+    def reject(_request: ScreenerEvaluationRequest) -> dict[str, object]:
+        raise ScreenerError("目标因子日没有成功快照")
+
+    def record(
+        _request: ScreenerEvaluationRequest,
+        *,
+        status: str,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        recorded.update(
+            status=status,
+            error_code=error_code,
+            error_message=error_message,
+        )
+
+    monkeypatch.setattr(service, "_evaluate", reject)
+    monkeypatch.setattr(service, "_record_failed_attempt", record)
+
+    with pytest.raises(ScreenerError, match="目标因子日没有成功快照"):
+        service.evaluate(request())
+
+    assert recorded == {
+        "status": "rejected",
+        "error_code": "governed_rejection",
+        "error_message": "目标因子日没有成功快照",
+    }
+
+
+def test_unexpected_screener_failure_persists_only_the_exception_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ScreenerService()
+    recorded: dict[str, object] = {}
+
+    def fail(_request: ScreenerEvaluationRequest) -> dict[str, object]:
+        raise RuntimeError("internal detail must stay out of the audit receipt")
+
+    def record(
+        _request: ScreenerEvaluationRequest,
+        *,
+        status: str,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        recorded.update(
+            status=status,
+            error_code=error_code,
+            error_message=error_message,
+        )
+
+    monkeypatch.setattr(service, "_evaluate", fail)
+    monkeypatch.setattr(service, "_record_failed_attempt", record)
+
+    with pytest.raises(RuntimeError, match="internal detail"):
+        service.evaluate(request())
+
+    assert recorded == {
+        "status": "failed",
+        "error_code": "screener_internal_error",
+        "error_message": "RuntimeError",
+    }
+
+
+def test_primary_model_state_does_not_confuse_candidate_with_release() -> None:
+    connection = FakePrimaryModelStateConnection(
+        {
+            "registry_role": "challenger",
+            "research_status": "research_ready",
+            "candidate_model_run_id": "candidate-run",
+            "candidate_model_version": "jz-lightgbm-research-v1.3",
+            "candidate_artifact_status": "research_candidate",
+            "release_version": None,
+            "released_model_run_id": None,
+            "released_artifact_checksum": None,
+            "effective_from": None,
+        }
+    )
+
+    state = ScreenerService._primary_model_state(connection)
+
+    assert connection.params == (PRIMARY_RANKING_MODEL,)
+    assert state["designated_role"] == "primary_ranking"
+    assert state["registry_role"] == "challenger"
+    assert state["candidate_artifact_status"] == "research_candidate"
+    assert state["release_status"] == "not_released"
+    assert state["active_for_ranking"] is False
 
 
 def eligible_row() -> dict[str, object]:
@@ -136,6 +246,11 @@ def test_lightgbm_is_primary_only_with_complete_filtered_universe_coverage() -> 
     assert result["mode"] == "lightgbm_primary"
     assert result["coverage_ratio"] == Decimal("1")
     assert [item["ts_code"] for item in items] == ["600000.SH", "000001.SZ"]
+    assert connection.parameters[0] == (
+        date(2026, 8, 7),
+        PRIMARY_RANKING_MODEL,
+        PRIMARY_RANKING_MODEL,
+    )
     assert connection.parameters[1] == (
         "inference-1",
         "model-run-released",

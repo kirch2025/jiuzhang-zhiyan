@@ -53,6 +53,15 @@ RANKING_EVAL_METRIC = "ndcg@20"
 TRAINING_PROTOCOL_VERSION = "jz-ranker-validation-early-stop-v2.0"
 EARLY_STOP_DIAGNOSIS_VERSION = "jz-early-stop-diagnosis-v1.0"
 LONG_WINDOW_PROFILE_VERSION = "jz-long-window-3y-train-v1.0"
+MODEL_RESEARCH_VERSION = "v1.4"
+SAMPLE_ALIGNMENT_CANDIDATE = "V1.4-SAMPLE-ALIGN"
+FIVE_BUCKET_RELEVANCE_PROTOCOL = "jz-cross-section-five-bucket-v1.0"
+TOP_REFINED_RELEVANCE_PROTOCOL = "jz-cross-section-top-refined-seven-level-v1.0"
+SAMPLING_PROTOCOL_VERSION = "jz-stratified-cross-section-sample-v1.0"
+FULL_UNIVERSE_EVALUATION_VERSION = "jz-full-eligible-universe-eval-v1.0"
+DISTRIBUTION_ALIGNMENT_VERSION = "jz-train-inference-alignment-v1.0"
+PRIMARY_FIXED_TRIAL_CODE = "P3_SHALLOW_DIVERSIFIED"
+FULL_UNIVERSE_CHUNK_DAYS = 20
 LIGHTGBM_PARAMETERS: dict[str, Any] = {
     "objective": "lambdarank",
     "n_estimators": 180,
@@ -134,6 +143,10 @@ class ResearchDataset:
     qids: np.ndarray[Any, np.dtype[np.int64]]
     securities: list[str]
     dates: list[date]
+    industry_keys: list[str] | None = None
+    size_buckets: np.ndarray[Any, np.dtype[np.int64]] | None = None
+    liquidity_buckets: np.ndarray[Any, np.dtype[np.int64]] | None = None
+    eligible_universe_sizes: dict[date, int] | None = None
 
 
 def _as_time(value: time | str) -> time:
@@ -159,12 +172,34 @@ def _safe_correlation(
 def _relevance_by_date(
     returns: np.ndarray[Any, np.dtype[np.float64]],
     qids: np.ndarray[Any, np.dtype[np.int64]],
+    *,
+    protocol: str = FIVE_BUCKET_RELEVANCE_PROTOCOL,
 ) -> np.ndarray[Any, np.dtype[np.int64]]:
     relevance = np.zeros(len(returns), dtype=np.int64)
     for qid in np.unique(qids):
         indexes = np.flatnonzero(qids == qid)
         ranks = _ranks(returns[indexes])
-        relevance[indexes] = np.minimum(4, (ranks * 5 / max(1, len(indexes))).astype(np.int64))
+        if protocol == FIVE_BUCKET_RELEVANCE_PROTOCOL:
+            relevance[indexes] = np.minimum(
+                4,
+                (ranks * 5 / max(1, len(indexes))).astype(np.int64),
+            )
+        elif protocol == TOP_REFINED_RELEVANCE_PROTOCOL:
+            percentiles = ranks / max(1, len(indexes))
+            relevance[indexes] = np.select(
+                [
+                    percentiles < 0.20,
+                    percentiles < 0.40,
+                    percentiles < 0.60,
+                    percentiles < 0.80,
+                    percentiles < 0.90,
+                    percentiles < 0.95,
+                ],
+                [0, 1, 2, 3, 4, 5],
+                default=6,
+            ).astype(np.int64)
+        else:
+            raise ModelResearchError(f"未知排序标签协议：{protocol}")
     return relevance
 
 
@@ -186,6 +221,44 @@ def _ndcg_at_k(
 
 def _bounded_score(*conditions: bool) -> int:
     return int(round(100 * sum(1 for condition in conditions if condition) / len(conditions)))
+
+
+def _population_stability_index(
+    reference: np.ndarray[Any, np.dtype[np.float64]],
+    current: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    bin_count: int = 10,
+) -> float:
+    reference = reference[np.isfinite(reference)]
+    current = current[np.isfinite(current)]
+    if len(reference) < 2 or len(current) < 2:
+        return 0.0
+    quantiles = np.unique(
+        np.quantile(reference, np.linspace(0.0, 1.0, bin_count + 1))
+    )
+    if len(quantiles) <= 2:
+        center = float(np.median(reference))
+        spread = max(abs(center), 1.0) * 1e-9
+        edges = np.asarray(
+            [float("-inf"), center - spread, center + spread, float("inf")],
+            dtype=np.float64,
+        )
+    else:
+        edges = np.concatenate(
+            (
+                np.asarray([float("-inf")]),
+                quantiles[1:-1],
+                np.asarray([float("inf")]),
+            )
+        )
+    reference_counts = np.histogram(reference, bins=edges)[0].astype(np.float64)
+    current_counts = np.histogram(current, bins=edges)[0].astype(np.float64)
+    epsilon = 1e-6
+    reference_share = np.maximum(reference_counts / len(reference), epsilon)
+    current_share = np.maximum(current_counts / len(current), epsilon)
+    return float(
+        np.sum((current_share - reference_share) * np.log(current_share / reference_share))
+    )
 
 
 class ModelResearchService:
@@ -255,14 +328,73 @@ class ModelResearchService:
                         (latest_inference["id"],),
                     ).fetchall()
                 ]
+            maturity = connection.execute(
+                """
+                select max(label_60_available_date) as data_cutoff
+                from daily_forward_return_label
+                where forward_return_5 is not null
+                  and forward_return_20 is not null
+                  and forward_return_60 is not null
+                  and label_5_available_date is not null
+                  and label_20_available_date is not null
+                  and label_60_available_date is not null
+                """
+            ).fetchone() or {}
+            latest_mature_data_cutoff = maturity.get("data_cutoff")
+            horizon_clocks: dict[str, dict[str, Any]] = {}
+            for role, horizon_days in (("primary_20d", 20), ("auxiliary_60d", 60)):
+                clock = connection.execute(
+                    f"""
+                    select max(factor_trade_date) filter(
+                               where forward_return_{horizon_days} is not null
+                                 and label_{horizon_days}_available_date<=current_date
+                           ) as mature_factor_date,
+                           max(label_{horizon_days}_available_date) filter(
+                               where forward_return_{horizon_days} is not null
+                                 and label_{horizon_days}_available_date<=current_date
+                           ) as evidence_available_date,
+                           count(*) filter(
+                               where forward_return_{horizon_days} is not null
+                                 and label_{horizon_days}_available_date<=current_date
+                           )::bigint as mature_row_count
+                    from daily_forward_return_label
+                    """
+                ).fetchone() or {}
+                horizon_clocks[role] = {
+                    "horizon_days": horizon_days,
+                    "mature_factor_date": clock.get("mature_factor_date"),
+                    "evidence_available_date": clock.get("evidence_available_date"),
+                    "mature_row_count": int(clock.get("mature_row_count") or 0),
+                    "independent_clock": True,
+                }
+            latest_run_cutoff = latest.get("data_cutoff") if latest else None
+            new_research_available = bool(
+                latest_mature_data_cutoff
+                and (
+                    latest_run_cutoff is None
+                    or latest_mature_data_cutoff > latest_run_cutoff
+                )
+            )
             return {
                 "control": dict(control) if control else {},
                 "latest_run": dict(latest) if latest else None,
                 "latest_results": results,
                 "latest_inference": dict(latest_inference) if latest_inference else None,
                 "latest_score_summaries": score_summaries,
+                "latest_mature_data_cutoff": latest_mature_data_cutoff,
+                "horizon_clocks": horizon_clocks,
+                "new_research_available": new_research_available,
+                "repeat_run_block_reason": (
+                    None
+                    if new_research_available or latest is None
+                    else (
+                        f"数据截止{latest_run_cutoff}已存在成功冻结候选；"
+                        "相同截止日重复运行不会增加晋级证据"
+                    )
+                ),
                 "boundary": (
-                    "5日、20日、60日LightGBM使用同一历史时点切分和各自已成熟标签；"
+                    "20日主模型与60日辅助模型分别显示自身成熟样本时钟；"
+                    "完整多周期挑战仍使用同一历史时点切分和各自已成熟标签。"
                     "每周期仅运行预注册固定参数预算，以验证集选优，封存测试集不参与选参。"
                     "20日LightGBM仍是候选池正式主排序，5日与60日仅作多周期研究证据；"
                     "最新因子日由冻结制品独立推理。"
@@ -323,17 +455,21 @@ class ModelResearchService:
             data_cutoff = cutoff["data_cutoff"] if cutoff else None
             if not isinstance(data_cutoff, date):
                 raise ModelResearchError("尚无可用于5日、20日、60日共同研究的成熟真实标签")
-            if trigger_mode == "automatic":
-                exists = connection.execute(
-                    """
-                    select 1 from model_research_run
-                    where trigger_mode='automatic' and data_cutoff=%s
-                    limit 1
-                    """,
-                    (data_cutoff,),
-                ).fetchone()
-                if exists:
-                    raise ModelResearchError("当前数据截止日已完成或已登记自动研究")
+            exists = connection.execute(
+                """
+                select id
+                from model_research_run
+                where status='succeeded' and data_cutoff=%s
+                order by completed_at desc
+                limit 1
+                """,
+                (data_cutoff,),
+            ).fetchone()
+            if exists:
+                raise ModelResearchError(
+                    f"数据截止{data_cutoff.isoformat()}已存在成功冻结候选；"
+                    "相同截止日重复运行不会增加晋级证据"
+                )
             algorithms = [
                 code
                 for code in list(control["algorithms"] or [])
@@ -357,13 +493,24 @@ class ModelResearchService:
                 "purge_trade_days": purge_trade_days,
                 "parameter_search_protocol": PARAMETER_SEARCH_PROTOCOL_VERSION,
                 "training_profile_version": LONG_WINDOW_PROFILE_VERSION,
+                "candidate_code": SAMPLE_ALIGNMENT_CANDIDATE,
+                "model_research_version": MODEL_RESEARCH_VERSION,
+                "sampling_protocol": SAMPLING_PROTOCOL_VERSION,
+                "evaluation_universe_protocol": FULL_UNIVERSE_EVALUATION_VERSION,
+                "distribution_alignment_protocol": DISTRIBUTION_ALIGNMENT_VERSION,
+                "primary_fixed_trial_code": PRIMARY_FIXED_TRIAL_CODE,
+                "isolated_change": "training_cross_section_sampling_only",
+                "historical_test_role": "historical_replay_not_sealed",
                 "lightgbm_trial_codes": [code for code, _ in LIGHTGBM_PARAMETER_TRIALS],
                 "lightgbm_trial_budget_per_horizon": len(LIGHTGBM_PARAMETER_TRIALS),
+                "primary_lightgbm_trial_budget": 1,
                 "parameter_selection_set": "validation",
                 "sealed_test_used_for_selection": False,
                 "minimum_amount_cny": MINIMUM_AMOUNT_CNY,
                 "round_trip_cost_bps": ROUND_TRIP_COST_BPS,
                 "seed": RESEARCH_SEED,
+                "full_universe_chunk_days": FULL_UNIVERSE_CHUNK_DAYS,
+                "production_release_change_allowed": False,
                 "automatic_execution_allowed": False,
             }
             if trigger_mode == "automatic":
@@ -862,6 +1009,10 @@ class ModelResearchService:
                 reference_train, reference_validation, reference_test = self._split_dataset(
                     datasets[20], split
                 )
+                latest_inference_distribution = self._load_latest_inference_distribution(
+                    connection,
+                    parameters,
+                )
                 self._record_split(
                     connection,
                     job_id,
@@ -888,13 +1039,91 @@ class ModelResearchService:
                         train, validation, test = self._split_dataset(
                             datasets[horizon_days], split
                         )
+                        fixed_trial_code = (
+                            str(parameters.get("primary_fixed_trial_code"))
+                            if algorithm_code == "lightgbm_lambdarank"
+                            else None
+                        )
                         result = self._train_and_evaluate(
                             algorithm_code,
                             train,
                             validation,
                             test,
                             int(parameters["per_day_cap"]),
+                            fixed_lightgbm_trial_code=fixed_trial_code,
                         )
+                        runtime_model = result.pop("_runtime_model")
+                        result["sampling_evidence"] = self._sampling_evidence(train)
+                        result["distribution_alignment"] = (
+                            self._distribution_alignment_evidence(
+                                train,
+                                latest_inference_distribution,
+                            )
+                        )
+                        result["evaluation_contract"] = {
+                            "protocol_version": FULL_UNIVERSE_EVALUATION_VERSION,
+                            "historical_test_role": str(
+                                parameters.get(
+                                    "historical_test_role",
+                                    "historical_replay_not_sealed",
+                                )
+                            ),
+                            "test_used_for_training": False,
+                            "test_used_for_selection": False,
+                            "production_release_change_allowed": False,
+                        }
+                        if algorithm_code in {
+                            "lightgbm_lambdarank",
+                            "xgboost_ranker",
+                        }:
+                            sampled_validation = result["validation"]
+                            sampled_test = result["test"]
+                            best_tree_count = int(
+                                result["training"]["best_tree_count"]
+                            )
+                            self._progress(
+                                connection,
+                                job_id,
+                                f"full_universe_validation_{algorithm_code}",
+                                min(90, progress + 8),
+                            )
+                            result["validation"] = self._evaluate_full_universe(
+                                connection,
+                                model=runtime_model,
+                                algorithm_code=algorithm_code,
+                                best_tree_count=best_tree_count,
+                                dates=split["validation"],
+                                parameters=parameters,
+                                horizon_days=horizon_days,
+                            )
+                            self._progress(
+                                connection,
+                                job_id,
+                                f"full_universe_historical_replay_{algorithm_code}",
+                                min(94, progress + 12),
+                            )
+                            result["test"] = self._evaluate_full_universe(
+                                connection,
+                                model=runtime_model,
+                                algorithm_code=algorithm_code,
+                                best_tree_count=best_tree_count,
+                                dates=split["test"],
+                                parameters=parameters,
+                                horizon_days=horizon_days,
+                            )
+                            result["sampled_validation"] = sampled_validation
+                            result["sampled_test"] = sampled_test
+                            result["scorecard"] = self._scorecard(
+                                result["validation"], result["test"]
+                            )
+                            composite = int(result["scorecard"]["composite_score"])
+                            result["verdict"] = (
+                                "promising"
+                                if composite >= 75
+                                else "mixed"
+                                if composite >= 50
+                                else "weak"
+                            )
                         self._save_result(connection, UUID(str(run["id"])), algorithm_code, result)
                         assessments.append(str(result["verdict"]))
                         succeeded += 1
@@ -1103,27 +1332,50 @@ class ModelResearchService:
         connection.execute("select set_config(%s, %s, true)", ("statement_timeout", "120000"))
         rows = connection.execute(
             f"""
-            with eligible as (
+            with eligible_base as (
                 select processed.ts_code, processed.trade_date,
                        processed.momentum_20_neutralized,
                        processed.reversal_5_neutralized,
                        processed.volatility_20_neutralized,
                        processed.liquidity_20_neutralized,
                        processed.size_log_mv_neutralized,
+                       snapshot.liquidity_20 as raw_liquidity_20,
+                       snapshot.size_log_mv as raw_size_log_mv,
                        label.{return_column} as target_return,
-                       row_number() over (
+                       case
+                           when industry.membership_count=1 then industry.l1_code
+                           when industry.membership_count>1 then 'AMBIGUOUS'
+                           else 'UNCLASSIFIED'
+                       end as industry_key,
+                       count(*) over (
                            partition by processed.trade_date
-                           order by bar.amount desc, processed.ts_code
-                       ) as liquidity_rank
+                       )::integer as eligible_universe_size
                 from daily_factor_processed processed
+                join daily_factor_snapshot snapshot
+                  on snapshot.ts_code=processed.ts_code
+                 and snapshot.trade_date=processed.trade_date
                 join daily_forward_return_label label
                   on label.ts_code=processed.ts_code
                  and label.factor_trade_date=processed.trade_date
                 join daily_bar bar
                   on bar.ts_code=processed.ts_code
                  and bar.trade_date=processed.trade_date
+                 and bar.quality_status='valid'
+                left join lateral (
+                    select count(*)::integer as membership_count,
+                           min(membership.l1_code) as l1_code
+                    from security_industry_membership membership
+                    where membership.classification_source='SW2021'
+                      and membership.ts_code=processed.ts_code
+                      and membership.valid_from<=processed.trade_date
+                      and (
+                          membership.valid_to_exclusive is null
+                          or processed.trade_date<membership.valid_to_exclusive
+                      )
+                ) industry on true
                 where processed.trade_date = any(%s)
                   and processed.signal_available_date <= label.entry_date
+                  and snapshot.signal_available_date <= label.entry_date
                   and label.label_5_available_date <= %s
                   and label.label_20_available_date <= %s
                   and label.label_60_available_date <= %s
@@ -1133,14 +1385,55 @@ class ModelResearchService:
                   and label.forward_return_60 is not null
                   and label.{return_column} is not null
                   and bar.amount >= %s
+                  and snapshot.liquidity_20 is not null
+                  and snapshot.size_log_mv is not null
                   and processed.momentum_20_neutralized is not null
                   and processed.reversal_5_neutralized is not null
                   and processed.volatility_20_neutralized is not null
                   and processed.liquidity_20_neutralized is not null
                   and processed.size_log_mv_neutralized is not null
+            ), bucketed as (
+                select eligible_base.*,
+                       ntile(3) over (
+                           partition by trade_date
+                           order by raw_size_log_mv, ts_code
+                       )::integer as size_bucket,
+                       ntile(3) over (
+                           partition by trade_date
+                           order by raw_liquidity_20, ts_code
+                       )::integer as liquidity_bucket
+                from eligible_base
+            ), stratum_positioned as (
+                select bucketed.*,
+                       row_number() over (
+                           partition by trade_date, industry_key,
+                                        size_bucket, liquidity_bucket
+                           order by md5(
+                               ts_code || '|' || trade_date::text || '|' || %s::text
+                           ), ts_code
+                       )::integer as stratum_rank,
+                       count(*) over (
+                           partition by trade_date, industry_key,
+                                        size_bucket, liquidity_bucket
+                       )::integer as stratum_size
+                from bucketed
+            ), proportionally_ranked as (
+                select stratum_positioned.*,
+                       row_number() over (
+                           partition by trade_date
+                           order by
+                               (stratum_rank - 0.5)::double precision
+                                   / nullif(stratum_size, 0),
+                               industry_key, size_bucket, liquidity_bucket,
+                               md5(
+                                   ts_code || '|' || trade_date::text || '|' || %s::text
+                               ),
+                               ts_code
+                       )::integer as proportional_sample_rank
+                from stratum_positioned
             )
-            select * from eligible
-            where liquidity_rank <= %s
+            select * from proportionally_ranked
+            where proportional_sample_rank <= %s
             order by trade_date, ts_code
             limit %s
             """,
@@ -1151,6 +1444,8 @@ class ModelResearchService:
                 parameters["data_cutoff"],
                 parameters["data_cutoff"],
                 int(parameters["minimum_amount_cny"]),
+                int(parameters.get("seed", RESEARCH_SEED)),
+                int(parameters.get("seed", RESEARCH_SEED)),
                 int(parameters["per_day_cap"]),
                 int(parameters["max_rows"]),
             ),
@@ -1167,6 +1462,13 @@ class ModelResearchService:
         date_to_qid = {item: index for index, item in enumerate(ordered_dates)}
         qids = np.asarray([date_to_qid[row["trade_date"]] for row in rows], dtype=np.int64)
         relevance = _relevance_by_date(returns, qids)
+        eligible_universe_sizes: dict[date, int] = {}
+        for row in rows:
+            trade_date = row["trade_date"]
+            eligible_universe_sizes[trade_date] = max(
+                eligible_universe_sizes.get(trade_date, 0),
+                int(row["eligible_universe_size"]),
+            )
         return ResearchDataset(
             features=features,
             returns=returns,
@@ -1174,6 +1476,14 @@ class ModelResearchService:
             qids=qids,
             securities=[str(row["ts_code"]) for row in rows],
             dates=[row["trade_date"] for row in rows],
+            industry_keys=[str(row["industry_key"]) for row in rows],
+            size_buckets=np.asarray(
+                [int(row["size_bucket"]) for row in rows], dtype=np.int64
+            ),
+            liquidity_buckets=np.asarray(
+                [int(row["liquidity_bucket"]) for row in rows], dtype=np.int64
+            ),
+            eligible_universe_sizes=eligible_universe_sizes,
         )
 
     @staticmethod
@@ -1192,6 +1502,30 @@ class ModelResearchService:
             qids=normalized_qids,
             securities=[dataset.securities[int(index)] for index in indexes],
             dates=[dataset.dates[int(index)] for index in indexes],
+            industry_keys=(
+                [dataset.industry_keys[int(index)] for index in indexes]
+                if dataset.industry_keys is not None
+                else None
+            ),
+            size_buckets=(
+                dataset.size_buckets[indexes]
+                if dataset.size_buckets is not None
+                else None
+            ),
+            liquidity_buckets=(
+                dataset.liquidity_buckets[indexes]
+                if dataset.liquidity_buckets is not None
+                else None
+            ),
+            eligible_universe_sizes=(
+                {
+                    item: dataset.eligible_universe_sizes[item]
+                    for item in set(dataset.dates[int(index)] for index in indexes)
+                    if item in dataset.eligible_universe_sizes
+                }
+                if dataset.eligible_universe_sizes is not None
+                else None
+            ),
         )
 
     def _split_dataset(
@@ -1209,6 +1543,440 @@ class ModelResearchService:
                 raise ModelResearchError(f"{period}真实样本不足2,000行")
             subsets.append(self._subset(dataset, indexes))
         return subsets[0], subsets[1], subsets[2]
+
+    @staticmethod
+    def _sampling_evidence(dataset: ResearchDataset) -> dict[str, Any]:
+        daily_counts: dict[date, int] = {}
+        for item in dataset.dates:
+            daily_counts[item] = daily_counts.get(item, 0) + 1
+        expected_rows = (
+            sum(dataset.eligible_universe_sizes.get(item, 0) for item in daily_counts)
+            if dataset.eligible_universe_sizes is not None
+            else len(dataset.features)
+        )
+        industry_counts: dict[str, int] = {}
+        for industry_key in dataset.industry_keys or []:
+            industry_counts[industry_key] = industry_counts.get(industry_key, 0) + 1
+        size_counts = (
+            {
+                str(bucket): int(np.sum(dataset.size_buckets == bucket))
+                for bucket in np.unique(dataset.size_buckets)
+            }
+            if dataset.size_buckets is not None
+            else {}
+        )
+        liquidity_counts = (
+            {
+                str(bucket): int(np.sum(dataset.liquidity_buckets == bucket))
+                for bucket in np.unique(dataset.liquidity_buckets)
+            }
+            if dataset.liquidity_buckets is not None
+            else {}
+        )
+        maximum_industry_share = (
+            max(industry_counts.values()) / len(dataset.features)
+            if industry_counts and len(dataset.features)
+            else 0.0
+        )
+        return {
+            "protocol_version": SAMPLING_PROTOCOL_VERSION,
+            "method": "pit_industry_x_size_tercile_x_liquidity_tercile_proportional",
+            "deterministic_seed": RESEARCH_SEED,
+            "sample_rows": len(dataset.features),
+            "eligible_rows": expected_rows,
+            "sampling_coverage_ratio": round(
+                len(dataset.features) / max(1, expected_rows), 8
+            ),
+            "trade_days": len(daily_counts),
+            "minimum_rows_per_day": min(daily_counts.values()) if daily_counts else 0,
+            "maximum_rows_per_day": max(daily_counts.values()) if daily_counts else 0,
+            "mean_rows_per_day": round(
+                float(np.mean(list(daily_counts.values()))) if daily_counts else 0.0,
+                8,
+            ),
+            "industry_count": len(industry_counts),
+            "maximum_sampled_industry_share": round(maximum_industry_share, 8),
+            "unclassified_rows": industry_counts.get("UNCLASSIFIED", 0),
+            "ambiguous_rows": industry_counts.get("AMBIGUOUS", 0),
+            "size_bucket_rows": size_counts,
+            "liquidity_bucket_rows": liquidity_counts,
+            "selection_or_promotion_allowed": False,
+        }
+
+    @staticmethod
+    def _distribution_alignment_evidence(
+        train: ResearchDataset,
+        latest: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        if latest is None:
+            return {
+                "protocol_version": DISTRIBUTION_ALIGNMENT_VERSION,
+                "status": "unavailable",
+                "used_for_training": False,
+                "used_for_selection": False,
+                "release_allowed": False,
+                "reason": "latest_complete_inference_cross_section_unavailable",
+            }
+        current_features = np.asarray(latest["features"], dtype=np.float64)
+        feature_psi = {
+            factor_code: round(
+                _population_stability_index(
+                    train.features[:, index], current_features[:, index]
+                ),
+                8,
+            )
+            for index, (factor_code, _) in enumerate(FEATURE_COLUMNS)
+        }
+        maximum_psi = max(feature_psi.values(), default=0.0)
+        mean_psi = float(np.mean(list(feature_psi.values()))) if feature_psi else 0.0
+        coverage_ratio = float(latest["coverage_ratio"])
+        if coverage_ratio < 0.99 or maximum_psi > 0.25:
+            status = "drift"
+        elif maximum_psi > 0.10:
+            status = "monitor"
+        else:
+            status = "stable"
+        training_industries = set(train.industry_keys or [])
+        current_industries = set(latest.get("industry_keys") or [])
+        industry_overlap_ratio = (
+            len(training_industries & current_industries) / len(current_industries)
+            if current_industries
+            else 0.0
+        )
+        return {
+            "protocol_version": DISTRIBUTION_ALIGNMENT_VERSION,
+            "status": status,
+            "latest_factor_trade_date": latest["factor_trade_date"].isoformat(),
+            "latest_signal_available_date": latest["signal_available_date"].isoformat(),
+            "training_rows": len(train.features),
+            "inference_rows": len(current_features),
+            "expected_inference_rows": int(latest["expected_security_count"]),
+            "inference_coverage_ratio": round(coverage_ratio, 8),
+            "feature_psi": feature_psi,
+            "maximum_feature_psi": round(maximum_psi, 8),
+            "mean_feature_psi": round(mean_psi, 8),
+            "training_industry_count": len(training_industries),
+            "inference_industry_count": len(current_industries),
+            "industry_overlap_ratio": round(industry_overlap_ratio, 8),
+            "thresholds": {"stable_maximum": 0.10, "monitor_maximum": 0.25},
+            "used_for_training": False,
+            "used_for_selection": False,
+            "release_allowed": False,
+            "interpretation_boundary": (
+                "PSI describes distribution difference only; it does not prove causality "
+                "and cannot authorize tuning, promotion, or trading."
+            ),
+        }
+
+    @staticmethod
+    def _load_latest_inference_distribution(
+        connection: psycopg.Connection[dict[str, Any]],
+        parameters: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        feature_columns = [column for _, column in FEATURE_COLUMNS]
+        selected = ", ".join(f"processed.{column}" for column in feature_columns)
+        completeness = " and ".join(
+            f"processed.{column} is not null" for column in feature_columns
+        )
+        rows = connection.execute(
+            f"""
+            with latest as (
+                select max(trade_date) as trade_date
+                from daily_factor_processed
+            ), eligible as (
+                select processed.ts_code, processed.trade_date,
+                       processed.signal_available_date, {selected},
+                       case
+                           when industry.membership_count=1 then industry.l1_code
+                           when industry.membership_count>1 then 'AMBIGUOUS'
+                           else 'UNCLASSIFIED'
+                       end as industry_key,
+                       count(*) over ()::integer as expected_security_count
+                from daily_factor_processed processed
+                join latest on latest.trade_date=processed.trade_date
+                join daily_bar bar
+                  on bar.ts_code=processed.ts_code
+                 and bar.trade_date=processed.trade_date
+                 and bar.quality_status='valid'
+                left join lateral (
+                    select count(*)::integer as membership_count,
+                           min(membership.l1_code) as l1_code
+                    from security_industry_membership membership
+                    where membership.classification_source='SW2021'
+                      and membership.ts_code=processed.ts_code
+                      and membership.valid_from<=processed.trade_date
+                      and (
+                          membership.valid_to_exclusive is null
+                          or processed.trade_date<membership.valid_to_exclusive
+                      )
+                ) industry on true
+                where bar.amount >= %s
+                  and {completeness}
+            )
+            select * from eligible
+            order by ts_code
+            limit %s
+            """,
+            (
+                int(parameters.get("minimum_amount_cny", MINIMUM_AMOUNT_CNY)),
+                int(parameters.get("inference_universe_cap", 6000)),
+            ),
+        ).fetchall()
+        if not rows:
+            return None
+        expected_security_count = int(rows[0]["expected_security_count"])
+        signal_available_date = max(row["signal_available_date"] for row in rows)
+        return {
+            "factor_trade_date": rows[0]["trade_date"],
+            "signal_available_date": signal_available_date,
+            "expected_security_count": expected_security_count,
+            "coverage_ratio": len(rows) / max(1, expected_security_count),
+            "features": np.asarray(
+                [
+                    [float(row[column]) for column in feature_columns]
+                    for row in rows
+                ],
+                dtype=np.float64,
+            ),
+            "industry_keys": [str(row["industry_key"]) for row in rows],
+        }
+
+    @staticmethod
+    def _load_full_evaluation_chunk(
+        connection: psycopg.Connection[dict[str, Any]],
+        dates: list[date],
+        parameters: dict[str, Any],
+        horizon_days: int,
+        relevance_protocol: str = FIVE_BUCKET_RELEVANCE_PROTOCOL,
+    ) -> ResearchDataset:
+        return_column, available_column = LABEL_COLUMNS[horizon_days]
+        feature_columns = [column for _, column in FEATURE_COLUMNS]
+        selected = ", ".join(f"processed.{column}" for column in feature_columns)
+        completeness = " and ".join(
+            f"processed.{column} is not null" for column in feature_columns
+        )
+        connection.execute(
+            "select set_config(%s, %s, true)",
+            ("statement_timeout", "120000"),
+        )
+        rows = connection.execute(
+            f"""
+            select processed.ts_code, processed.trade_date, {selected},
+                   label.{return_column} as target_return,
+                   count(*) over (
+                       partition by processed.trade_date
+                   )::integer as eligible_universe_size
+            from daily_factor_processed processed
+            join daily_forward_return_label label
+              on label.ts_code=processed.ts_code
+             and label.factor_trade_date=processed.trade_date
+            join daily_bar bar
+              on bar.ts_code=processed.ts_code
+             and bar.trade_date=processed.trade_date
+             and bar.quality_status='valid'
+            where processed.trade_date=any(%s)
+              and processed.signal_available_date<=label.entry_date
+              and label.label_5_available_date<=%s
+              and label.label_20_available_date<=%s
+              and label.label_60_available_date<=%s
+              and label.{available_column}<=%s
+              and label.forward_return_5 is not null
+              and label.forward_return_20 is not null
+              and label.forward_return_60 is not null
+              and label.{return_column} is not null
+              and bar.amount>=%s
+              and {completeness}
+            order by processed.trade_date, processed.ts_code
+            """,
+            (
+                dates,
+                parameters["data_cutoff"],
+                parameters["data_cutoff"],
+                parameters["data_cutoff"],
+                parameters["data_cutoff"],
+                int(parameters["minimum_amount_cny"]),
+            ),
+        ).fetchall()
+        observed_dates = {row["trade_date"] for row in rows}
+        missing_dates = sorted(set(dates) - observed_dates)
+        if missing_dates:
+            preview = "、".join(item.isoformat() for item in missing_dates[:3])
+            raise ModelResearchError(f"完整市场评价缺少交易日：{preview}")
+        returns = np.asarray(
+            [float(row["target_return"]) for row in rows], dtype=np.float64
+        )
+        ordered_dates = sorted(observed_dates)
+        date_to_qid = {item: index for index, item in enumerate(ordered_dates)}
+        qids = np.asarray(
+            [date_to_qid[row["trade_date"]] for row in rows], dtype=np.int64
+        )
+        eligible_universe_sizes: dict[date, int] = {}
+        for row in rows:
+            trade_date = row["trade_date"]
+            eligible_universe_sizes[trade_date] = max(
+                eligible_universe_sizes.get(trade_date, 0),
+                int(row["eligible_universe_size"]),
+            )
+        return ResearchDataset(
+            features=np.asarray(
+                [
+                    [float(row[column]) for column in feature_columns]
+                    for row in rows
+                ],
+                dtype=np.float64,
+            ),
+            returns=returns,
+            relevance=_relevance_by_date(
+                returns,
+                qids,
+                protocol=relevance_protocol,
+            ),
+            qids=qids,
+            securities=[str(row["ts_code"]) for row in rows],
+            dates=[row["trade_date"] for row in rows],
+            eligible_universe_sizes=eligible_universe_sizes,
+        )
+
+    @staticmethod
+    def _predict_runtime_model(
+        model: Any,
+        algorithm_code: str,
+        features: np.ndarray[Any, np.dtype[np.float64]],
+        best_tree_count: int,
+    ) -> np.ndarray[Any, np.dtype[np.float64]]:
+        prediction_arguments: dict[str, Any] = (
+            {"num_iteration": best_tree_count}
+            if algorithm_code in LIGHTGBM_ALGORITHMS
+            else {"iteration_range": (0, best_tree_count)}
+        )
+        return np.asarray(
+            model.predict(features, **prediction_arguments), dtype=np.float64
+        )
+
+    @staticmethod
+    def _daily_metric_rows(
+        dataset: ResearchDataset,
+        scores: np.ndarray[Any, np.dtype[np.float64]],
+        fallback_expected_rows: int | None = None,
+    ) -> list[dict[str, Any]]:
+        daily_rows: list[dict[str, Any]] = []
+        for qid in np.unique(dataset.qids):
+            indexes = np.flatnonzero(dataset.qids == qid)
+            period_scores = scores[indexes]
+            period_returns = dataset.returns[indexes]
+            order = np.argsort(period_scores)[::-1]
+            top_indexes = indexes[order[: min(20, len(order))]]
+            bottom_indexes = indexes[order[-min(20, len(order)) :]]
+            top_return = float(np.mean(dataset.returns[top_indexes]))
+            bottom_return = float(np.mean(dataset.returns[bottom_indexes]))
+            trade_date = dataset.dates[int(indexes[0])]
+            expected_rows = (
+                dataset.eligible_universe_sizes.get(trade_date, len(indexes))
+                if dataset.eligible_universe_sizes is not None
+                else fallback_expected_rows or len(indexes)
+            )
+            daily_rows.append(
+                {
+                    "trade_date": trade_date,
+                    "sample_rows": len(indexes),
+                    "expected_rows": expected_rows,
+                    "rank_ic": _safe_correlation(
+                        _ranks(period_scores), _ranks(period_returns)
+                    ),
+                    "ndcg_at_20": _ndcg_at_k(
+                        dataset.relevance[indexes], period_scores, 20
+                    ),
+                    "top_return": top_return,
+                    "spread": top_return - bottom_return,
+                    "top_set": {
+                        dataset.securities[int(index)] for index in top_indexes
+                    },
+                }
+            )
+        return daily_rows
+
+    @staticmethod
+    def _summarize_daily_metrics(
+        daily_rows: list[dict[str, Any]],
+        *,
+        universe_scope: str,
+    ) -> dict[str, Any]:
+        if not daily_rows:
+            raise ModelResearchError("评价期未生成任何逐日指标")
+        ordered = sorted(daily_rows, key=lambda item: item["trade_date"])
+        turnovers: list[float] = []
+        top_sets = [set(row["top_set"]) for row in ordered]
+        for previous, current in zip(top_sets[::5], top_sets[5::5], strict=False):
+            denominator = max(1, min(len(previous), len(current)))
+            turnovers.append(1.0 - len(previous & current) / denominator)
+        daily_ic = np.asarray([float(row["rank_ic"]) for row in ordered])
+        daily_ndcg = np.asarray([float(row["ndcg_at_20"]) for row in ordered])
+        daily_top = np.asarray([float(row["top_return"]) for row in ordered])
+        daily_spread = np.asarray([float(row["spread"]) for row in ordered])
+        sample_rows = sum(int(row["sample_rows"]) for row in ordered)
+        expected_rows = sum(int(row["expected_rows"]) for row in ordered)
+        mean_ic = float(np.mean(daily_ic))
+        ic_std = float(np.std(daily_ic, ddof=1)) if len(daily_ic) > 1 else 0.0
+        mean_turnover = float(np.mean(turnovers)) if turnovers else 0.0
+        mean_top = float(np.mean(daily_top))
+        return {
+            "protocol_version": FULL_UNIVERSE_EVALUATION_VERSION,
+            "universe_scope": universe_scope,
+            "sample_rows": sample_rows,
+            "expected_rows": expected_rows,
+            "trade_days": len(ordered),
+            "coverage_ratio": round(sample_rows / max(1, expected_rows), 8),
+            "mean_rank_ic": round(mean_ic, 8),
+            "rank_ic_ir": round(mean_ic / ic_std, 8) if ic_std else 0.0,
+            "positive_rank_ic_ratio": round(float(np.mean(daily_ic > 0)), 8),
+            "mean_ndcg_at_20": round(float(np.mean(daily_ndcg)), 8),
+            "mean_top20_forward_return": round(mean_top, 8),
+            "mean_top_bottom_spread": round(float(np.mean(daily_spread)), 8),
+            "five_day_top20_turnover_proxy": round(mean_turnover, 8),
+            "mean_top20_return_after_cost_proxy": round(
+                mean_top - mean_turnover * ROUND_TRIP_COST_BPS / 10_000,
+                8,
+            ),
+        }
+
+    def _evaluate_full_universe(
+        self,
+        connection: psycopg.Connection[dict[str, Any]],
+        *,
+        model: Any,
+        algorithm_code: str,
+        best_tree_count: int,
+        dates: set[date],
+        parameters: dict[str, Any],
+        horizon_days: int,
+        relevance_protocol: str = FIVE_BUCKET_RELEVANCE_PROTOCOL,
+    ) -> dict[str, Any]:
+        ordered_dates = sorted(dates)
+        chunk_days = max(
+            1,
+            int(parameters.get("full_universe_chunk_days", FULL_UNIVERSE_CHUNK_DAYS)),
+        )
+        daily_rows: list[dict[str, Any]] = []
+        for start in range(0, len(ordered_dates), chunk_days):
+            chunk = ordered_dates[start : start + chunk_days]
+            dataset = self._load_full_evaluation_chunk(
+                connection,
+                chunk,
+                parameters,
+                horizon_days,
+                relevance_protocol,
+            )
+            scores = self._predict_runtime_model(
+                model,
+                algorithm_code,
+                dataset.features,
+                best_tree_count,
+            )
+            daily_rows.extend(self._daily_metric_rows(dataset, scores))
+        return self._summarize_daily_metrics(
+            daily_rows,
+            universe_scope="full_eligible_market",
+        )
 
     def _record_split(
         self,
@@ -1254,9 +2022,12 @@ class ModelResearchService:
         validation: ResearchDataset,
         test: ResearchDataset,
         per_day_cap: int,
+        *,
+        fixed_lightgbm_trial_code: str | None = None,
     ) -> dict[str, Any]:
         train_groups = np.bincount(train.qids).tolist()
         parameter_trials: list[dict[str, Any]] = []
+        configured_trials = LIGHTGBM_PARAMETER_TRIALS
         if algorithm_code in LIGHTGBM_ALGORITHMS:
             from lightgbm import LGBMRanker, early_stopping
 
@@ -1264,8 +2035,18 @@ class ModelResearchService:
             hyperparameters: dict[str, Any] = {}
             selected_score = float("-inf")
             selected_trial_code = ""
+            if fixed_lightgbm_trial_code is not None:
+                configured_trials = tuple(
+                    item
+                    for item in LIGHTGBM_PARAMETER_TRIALS
+                    if item[0] == fixed_lightgbm_trial_code
+                )
+                if not configured_trials:
+                    raise ModelResearchError(
+                        f"未注册的固定LightGBM参数组：{fixed_lightgbm_trial_code}"
+                    )
             for trial_order, (trial_code, overrides) in enumerate(
-                LIGHTGBM_PARAMETER_TRIALS,
+                configured_trials,
                 start=1,
             ):
                 trial_parameters = {**LIGHTGBM_PARAMETERS, **overrides}
@@ -1395,9 +2176,15 @@ class ModelResearchService:
             "parameter_search": {
                 "protocol_version": PARAMETER_SEARCH_PROTOCOL_VERSION,
                 "bounded": True,
-                "trial_budget": len(LIGHTGBM_PARAMETER_TRIALS)
+                "trial_budget": len(configured_trials)
                 if algorithm_code in LIGHTGBM_ALGORITHMS
                 else 1,
+                "fixed_trial_code": fixed_lightgbm_trial_code,
+                "isolated_variable": (
+                    "training_cross_section_sampling_only"
+                    if fixed_lightgbm_trial_code is not None
+                    else None
+                ),
                 "selection_set": "validation",
                 "test_used_for_selection": False,
                 "selected_trial_code": selected_trial_code
@@ -1421,7 +2208,10 @@ class ModelResearchService:
             "hyperparameters": {
                 **hyperparameters,
                 "_training": training,
+                "_sampling_protocol": SAMPLING_PROTOCOL_VERSION,
+                "_evaluation_universe_protocol": FULL_UNIVERSE_EVALUATION_VERSION,
             },
+            "_runtime_model": model,
         }
 
     @staticmethod
@@ -1567,53 +2357,14 @@ class ModelResearchService:
         scores: np.ndarray[Any, np.dtype[np.float64]],
         per_day_cap: int,
     ) -> dict[str, Any]:
-        daily_ic: list[float] = []
-        daily_ndcg: list[float] = []
-        daily_top: list[float] = []
-        daily_spread: list[float] = []
-        top_sets: list[set[str]] = []
-        unique_qids = np.unique(dataset.qids)
-        for qid in unique_qids:
-            indexes = np.flatnonzero(dataset.qids == qid)
-            period_scores = scores[indexes]
-            period_returns = dataset.returns[indexes]
-            daily_ic.append(_safe_correlation(_ranks(period_scores), _ranks(period_returns)))
-            daily_ndcg.append(_ndcg_at_k(dataset.relevance[indexes], period_scores, 20))
-            order = np.argsort(period_scores)[::-1]
-            top_indexes = indexes[order[: min(20, len(order))]]
-            bottom_indexes = indexes[order[-min(20, len(order)) :]]
-            top_return = float(np.mean(dataset.returns[top_indexes]))
-            bottom_return = float(np.mean(dataset.returns[bottom_indexes]))
-            daily_top.append(top_return)
-            daily_spread.append(top_return - bottom_return)
-            top_sets.append({dataset.securities[int(index)] for index in top_indexes})
-        turnovers: list[float] = []
-        for previous, current in zip(top_sets[::5], top_sets[5::5], strict=False):
-            denominator = max(1, min(len(previous), len(current)))
-            turnovers.append(1.0 - len(previous & current) / denominator)
-        mean_ic = float(np.mean(daily_ic))
-        ic_std = float(np.std(daily_ic, ddof=1)) if len(daily_ic) > 1 else 0.0
-        mean_turnover = float(np.mean(turnovers)) if turnovers else 0.0
-        mean_top = float(np.mean(daily_top))
-        return {
-            "sample_rows": len(dataset.features),
-            "trade_days": len(unique_qids),
-            "coverage_ratio": round(
-                len(dataset.features) / max(1, len(unique_qids) * per_day_cap),
-                8,
+        return self._summarize_daily_metrics(
+            self._daily_metric_rows(
+                dataset,
+                scores,
+                fallback_expected_rows=per_day_cap,
             ),
-            "mean_rank_ic": round(mean_ic, 8),
-            "rank_ic_ir": round(mean_ic / ic_std, 8) if ic_std else 0.0,
-            "positive_rank_ic_ratio": round(float(np.mean(np.asarray(daily_ic) > 0)), 8),
-            "mean_ndcg_at_20": round(float(np.mean(daily_ndcg)), 8),
-            "mean_top20_forward_return": round(mean_top, 8),
-            "mean_top_bottom_spread": round(float(np.mean(daily_spread)), 8),
-            "five_day_top20_turnover_proxy": round(mean_turnover, 8),
-            "mean_top20_return_after_cost_proxy": round(
-                mean_top - mean_turnover * ROUND_TRIP_COST_BPS / 10_000,
-                8,
-            ),
-        }
+            universe_scope="bounded_research_sample",
+        )
 
     @staticmethod
     def _scorecard(validation: dict[str, Any], test: dict[str, Any]) -> dict[str, Any]:
@@ -1681,15 +2432,22 @@ class ModelResearchService:
             (
                 run_id,
                 algorithm_code,
-                f"jz-{algorithm_code}-research-v1.3",
+                f"jz-{algorithm_code}-research-{MODEL_RESEARCH_VERSION}",
                 result["verdict"],
                 Jsonb(
                     {
                         "validation": result["validation"],
                         "test": result["test"],
+                        "sampled_validation": result.get("sampled_validation"),
+                        "sampled_test": result.get("sampled_test"),
                         "training": result["training"],
                         "horizon_days": result["horizon_days"],
                         "parameter_search": result["parameter_search"],
+                        "sampling_evidence": result.get("sampling_evidence"),
+                        "distribution_alignment": result.get(
+                            "distribution_alignment"
+                        ),
+                        "evaluation_contract": result.get("evaluation_contract"),
                     }
                 ),
                 Jsonb(result["scorecard"]),
@@ -1724,7 +2482,7 @@ class ModelResearchService:
             (
                 run_id,
                 algorithm_code,
-                f"jz-{algorithm_code}-research-v1.3",
+                f"jz-{algorithm_code}-research-{MODEL_RESEARCH_VERSION}",
                 result["artifact_format"],
                 result["artifact_payload"],
                 result["artifact_checksum"],

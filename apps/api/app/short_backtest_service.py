@@ -35,6 +35,7 @@ REBALANCE_DAYS = 5
 MAX_CALENDAR_DAYS = 183
 MAX_RUNTIME_SECONDS = 60.0
 MAX_CANDIDATES = 120
+PORT_HORIZON_EXPERIMENT_CODE = "PORT-HORIZON-R1"
 class ProfileRule(TypedDict):
     strategy_code: str
     target_size: int
@@ -345,8 +346,14 @@ class ShortBacktestService:
         )
         if target_size != int(profile_rule["target_size"]):
             raise ShortBacktestError("目标组合规模与冻结策略周期契约不一致")
-        if rebalance_days != int(profile_rule["rebalance_days"]):
-            raise ShortBacktestError("调仓周期与冻结策略周期契约不一致")
+        self._validate_rebalance_contract(
+            run,
+            configuration,
+            horizon_profile=horizon_profile,
+            target_size=target_size,
+            rebalance_days=rebalance_days,
+            baseline_rebalance_days=int(profile_rule["rebalance_days"]),
+        )
         executions = {
             calendar[index + 1]: calendar[index]
             for index in range(0, len(calendar) - 1, rebalance_days)
@@ -764,6 +771,42 @@ class ShortBacktestService:
         }
 
     @staticmethod
+    def _validate_rebalance_contract(
+        run: dict[str, Any],
+        configuration: dict[str, Any],
+        *,
+        horizon_profile: str,
+        target_size: int,
+        rebalance_days: int,
+        baseline_rebalance_days: int,
+    ) -> None:
+        experiment_code = configuration.get("portfolio_experiment_code")
+        if experiment_code is None:
+            if rebalance_days != baseline_rebalance_days:
+                raise ShortBacktestError("调仓周期与冻结策略周期契约不一致")
+            return
+        if experiment_code != PORT_HORIZON_EXPERIMENT_CODE:
+            raise ShortBacktestError("未知组合周期实验")
+        if not (
+            horizon_profile == "medium"
+            and run.get("signal_source") == "lightgbm_lambdarank"
+            and run.get("source_algorithm_code") == "lightgbm_lambdarank"
+            and target_size == 30
+            and int(configuration.get("holding_trade_days") or 0) == 20
+            and baseline_rebalance_days == 10
+            and rebalance_days == 20
+            and configuration.get("portfolio_selection_rule", "top_n_full_refresh")
+            == "top_n_full_refresh"
+            and configuration.get("only_changed_variable")
+            == "rebalance_trade_days_10_to_20"
+            and configuration.get("automatic_execution") is False
+            and configuration.get("live_trading_enabled") is False
+        ):
+            raise ShortBacktestError(
+                "PORT-HORIZON-R1只允许冻结V1.4 Top30并把调仓周期10日改为20日"
+            )
+
+    @staticmethod
     def _desired_codes(
         candidates: list[dict[str, Any]],
         holdings: dict[str, Position],
@@ -779,6 +822,7 @@ class ShortBacktestService:
         supported_buffer_rules = {
             "turn_r1_top20_entry_top40_retain_max4",
             "turn_r1b_top20_entry_top40_retain_forced_exit",
+            "turn_m1_top30_entry_top60_retain_forced_exit",
         }
         if selection_rule not in supported_buffer_rules:
             raise ShortBacktestError(f"未知短期组合形成规则：{selection_rule}")
@@ -805,9 +849,9 @@ class ShortBacktestService:
             replacements = set(outside_buffer[:max_replacements])
         else:
             if configuration.get("maximum_replacements_per_rebalance") is not None:
-                raise ShortBacktestError("TURN-R1B禁止使用固定替换只数限制越界退出")
+                raise ShortBacktestError("换手缓冲候选禁止使用固定替换只数限制越界退出")
             if configuration.get("force_exit_rank_gt") != retention_rank:
-                raise ShortBacktestError("TURN-R1B越界退出线必须与Top40保留线一致")
+                raise ShortBacktestError("换手缓冲越界退出线必须与保留线一致")
             replacements = set(outside_buffer)
         desired = current - replacements
         for code in ranked_codes[:entry_rank]:
@@ -1635,9 +1679,19 @@ class ShortBacktestService:
     def _clear_evidence(connection: Any, run_id: UUID) -> None:
         for table in (
             "backtest_beta_constraint_audit",
+            "backtest_order_audit",
+        ):
+            existing = connection.execute(
+                f"select exists(select 1 from {table} where run_id=%s) as exists",
+                (run_id,),
+            ).fetchone()
+            if existing and bool(existing["exists"]):
+                raise RuntimeError(
+                    f"回测运行{run_id}已存在只追加证据{table}，禁止覆盖；请新建运行"
+                )
+        for table in (
             "backtest_signal_candidate",
             "backtest_position_daily",
-            "backtest_order_audit",
             "backtest_nav_daily",
             "backtest_performance_metric",
         ):

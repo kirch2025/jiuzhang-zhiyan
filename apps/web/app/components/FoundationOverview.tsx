@@ -374,7 +374,7 @@ export function FoundationOverview() {
       }
     };
     void loadIndices();
-    const timer = window.setInterval(() => void loadIndices(), 15_000);
+    const timer = window.setInterval(() => void loadIndices(), 60_000);
     return () => {
       controller.abort();
       window.clearInterval(timer);
@@ -625,7 +625,7 @@ export function FoundationOverview() {
       content: (
         <span className={`market-ticker-source ${indicesUnavailable ? "warning" : ""}`}>
           {marketIndices
-            ? `通达信 · ${marketIndices.snapshot_type === "intraday" ? "盘中动态" : "盘后快照"} · 数据日 ${marketIndices.data_date} · ${marketIndices.received_count}/${marketIndices.requested_count} 指数 · 15秒检查`
+            ? `通达信 · ${marketIndices.snapshot_type === "intraday" ? "分钟级盘中快照" : "盘后快照"} · 数据日 ${marketIndices.data_date} · ${marketIndices.received_count}/${marketIndices.requested_count} 指数 · 60秒检查`
             : indicesUnavailable
               ? "通达信指数行情暂不可用，等待自动重试"
               : "正在获取通达信重要指数行情"}
@@ -707,6 +707,20 @@ export function FoundationOverview() {
     advancement && !limitReady,
     stability && stability.hard_integrity_violation_count > 0,
   ].filter(Boolean).length;
+  const marketAttentionState = !situationRegime
+    ? "loading"
+    : Number(situationRegime.temperature_score ?? 50) < 40
+      || Number(situationRegime.downside_ratio) >= 0.35
+      ? "warning"
+      : "ready";
+  const marketAttentionTitle = !situationRegime
+    ? "等待市场决策证据"
+    : marketAttentionState === "warning"
+      ? `${situationRegime.temperature_label} · 下跌压力 ${ratioPercent(situationRegime.downside_ratio)}`
+      : `${situationRegime.temperature_label} · 市场状态可继续观察`;
+  const marketAttentionDetail = situationRegime
+    ? `${useIntradaySnapshot ? "盘中参考" : "收盘权威"} · ${situationRegime.trade_date} · 上涨 ${situationRegime.advancers} / 下跌 ${situationRegime.decliners}`
+    : "不生成占位判断；待市场横截面、温度和广度完成同口径聚合。";
 
   return (
     <>
@@ -759,7 +773,7 @@ export function FoundationOverview() {
         <article data-state={useIntradaySnapshot ? "live" : "authority"}>
           <span>DATA CLOCK</span>
           <strong>{marketIndices?.data_date ?? overview?.latest_trade_date ?? "—"}</strong>
-          <em>{useIntradaySnapshot ? "盘中参考 · 15秒检查" : "收盘权威 · 研究口径"}</em>
+          <em>{useIntradaySnapshot ? "分钟级盘中参考 · 60秒检查" : "收盘权威 · 研究口径"}</em>
         </article>
         <article data-state="market">
           <span>MARKET REGIME</span>
@@ -786,6 +800,19 @@ export function FoundationOverview() {
         </article>
       </section>
 
+      <section className="cockpit-attention-bar" data-state={marketAttentionState} aria-label="当前市场关注事项">
+        <div>
+          <span>NOW · 当前关注</span>
+          <strong>{marketAttentionTitle}</strong>
+          <em>{marketAttentionDetail}</em>
+        </div>
+        <div className="cockpit-attention-actions">
+          <a href="#strategy-risk-status">核验人工行动</a>
+          <a href="#market-heatmap">查看市场全景</a>
+          <a href="#research-gates">检查研究门禁</a>
+        </div>
+      </section>
+
       <MarketOperationsPanel
         regime={displayedRegime ?? marketRegime}
         mode={useIntradaySnapshot ? "intraday" : "close"}
@@ -802,6 +829,10 @@ export function FoundationOverview() {
         <header className="cockpit-zone-heading cockpit-zone-grid-heading">
           <div><span>02 · MARKET PANORAMA</span><h2>市场全景与指数联动</h2></div>
           <p>先看方向与广度，再下钻行业和个股；盘中快照与收盘权威明确标识。</p>
+        </header>
+        <header className="cockpit-zone-heading cockpit-zone-grid-heading cockpit-index-zone-heading">
+          <div><span>03 · INDEX LINKAGE</span><h2>核心指数趋势与强弱</h2></div>
+          <p>在市场热力之后核验指数路径与横截面强弱，不把单日涨跌解释为交易指令。</p>
         </header>
         <article className="terminal-panel cockpit-index-panel" id="market-overview">
           <PanelHeader
@@ -956,7 +987,7 @@ export function FoundationOverview() {
         </article>
 
         <header className="cockpit-zone-heading cockpit-zone-grid-heading cockpit-governance-heading">
-          <div><span>03 · RESEARCH GOVERNANCE</span><h2>研究治理与数据权威</h2></div>
+          <div><span>04 · RESEARCH GOVERNANCE</span><h2>研究治理与数据权威</h2></div>
           <p>门禁失败保留真实阻断；数据缺失保持空白，不用推测值美化状态。</p>
         </header>
 
@@ -1107,7 +1138,7 @@ export function FoundationOverview() {
       </section>
 
       <div className="cockpit-zone-heading cockpit-assets-heading">
-        <div><span>04 · DATA FOUNDATION</span><h2>可信数据基础</h2></div>
+        <div><span>05 · DATA FOUNDATION</span><h2>可信数据基础</h2></div>
         <p>基础设施状态下沉展示，为上方每个研究结论提供资产规模、时点与质量依据。</p>
       </div>
       <section className="overview-strip cockpit-overview" aria-label="可信基础数据状态">

@@ -1,9 +1,10 @@
+import json
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .system_settings_schemas import (
     AccessPolicyState as AccessPolicyState,
@@ -334,16 +335,24 @@ class DataOverviewState(BaseModel):
     daily_basic_count: int = 0
     daily_basic_trade_date_count: int = 0
     latest_trade_date: date | None = None
+    latest_expected_stock_count: int = 0
+    latest_daily_stock_count: int = 0
+    latest_traded_stock_count: int = 0
+    latest_suspended_stock_count: int = 0
+    latest_unclassified_nontrading_stock_count: int = 0
+    latest_daily_sources: list[str] = Field(default_factory=list)
     open_quality_issues: int = 0
     open_quality_error_count: int = 0
     open_quality_warning_count: int = 0
     action_required_quality_issue_count: int = 0
     review_required_quality_issue_count: int = 0
+    acknowledged_review_required_quality_issue_count: int = 0
     out_of_scope_quality_issue_count: int = 0
     open_quality_audit_count: int = 0
     quality_impacted_security_count: int = 0
     action_required_impacted_security_count: int = 0
     review_required_impacted_security_count: int = 0
+    acknowledged_review_impacted_security_count: int = 0
     last_sync_at: datetime | None = None
     database_size_bytes: int = 0
 
@@ -369,7 +378,7 @@ class MarketIndexTickerState(BaseModel):
     snapshot_type: Literal["intraday", "close"]
     as_of: datetime
     data_date: date
-    refresh_after_seconds: int = 15
+    refresh_after_seconds: int = 60
     requested_count: int
     received_count: int
     items: list[MarketIndexTickerItem]
@@ -575,6 +584,9 @@ class ModelResearchOperationsState(BaseModel):
     latest_results: list[ModelResearchResultState] = Field(default_factory=list)
     latest_inference: ModelResearchInferenceState | None = None
     latest_score_summaries: list[ModelResearchScoreSummary] = Field(default_factory=list)
+    latest_mature_data_cutoff: date | None = None
+    new_research_available: bool = False
+    repeat_run_block_reason: str | None = None
     boundary: str
 
 
@@ -676,6 +688,12 @@ class IntradayMarketSnapshotMeta(BaseModel):
     capture_skew_ms: int
     duration_ms: int
     batch_count: int
+    source_event_time_count: int = 0
+    realtime_evidence_count: int = 0
+    timestamp_verification_ratio: Decimal = Decimal("0")
+    timestamp_evidence_status: Literal["verified", "partial", "unverified"] = (
+        "unverified"
+    )
     source: Literal["tdx"] = "tdx"
     timestamp_semantics: Literal["collector_batch_time"] = "collector_batch_time"
 
@@ -751,6 +769,18 @@ class IntradaySecuritySnapshot(BaseModel):
     trade_date: date | None = None
     authority_date: date | None = None
     captured_at: datetime | None = None
+    source_event_time: datetime | None = None
+    received_at: datetime | None = None
+    freshness_status: Literal[
+        "realtime",
+        "delayed",
+        "preopen",
+        "frozen",
+        "closed",
+        "stale",
+        "unverified",
+    ] = "unverified"
+    transport_latency_ms: int | None = None
     open: Decimal | None = None
     high: Decimal | None = None
     low: Decimal | None = None
@@ -813,6 +843,8 @@ class TargetQuoteItem(BaseModel):
     status: Literal["ready", "stale"]
     trade_date: date
     captured_at: datetime
+    source_event_time: datetime | None = None
+    received_at: datetime
     price: Decimal
     previous_close: Decimal
     open: Decimal | None = None
@@ -829,7 +861,17 @@ class TargetQuoteItem(BaseModel):
     source_priority: int
     fallback: bool
     quality_status: str
-    age_seconds: int
+    freshness_status: Literal[
+        "realtime",
+        "delayed",
+        "preopen",
+        "frozen",
+        "closed",
+        "stale",
+        "unverified",
+    ]
+    age_seconds: int | None = None
+    transport_latency_ms: int | None = None
     trading_activity: TargetQuoteTradingActivity | None = None
 
 
@@ -841,6 +883,10 @@ class TargetQuoteBatchState(BaseModel):
     received_count: int
     cache_hit_count: int
     latency_ms: int
+    realtime_count: int
+    delayed_count: int
+    unverified_count: int
+    stale_count: int
     source_priority: list[str]
     source_error: str | None = None
     refresh_after_seconds: int
@@ -895,6 +941,54 @@ class MarketHeatmapState(BaseModel):
     price_sources: list[str]
     size_sources: list[str]
     industries: list[MarketHeatmapIndustryItem]
+
+
+class CompanyGeographyCityItem(BaseModel):
+    name: str
+    company_count: int
+    security_codes: list[str]
+
+
+class CompanyGeographyRegionItem(BaseModel):
+    code: str
+    name: str
+    full_name: str
+    company_count: int
+    city_count: int
+    cities: list[CompanyGeographyCityItem]
+
+
+class CompanyGeographyOtherLocationItem(BaseModel):
+    name: str
+    company_count: int
+
+
+class CompanyGeographyState(BaseModel):
+    status: Literal["ok"] = "ok"
+    calculation_version: Literal["company-geography-v1.0"] = "company-geography-v1.0"
+    universe: Literal["currently_listed_a_share"] = "currently_listed_a_share"
+    classification: Literal["security_company_profile_snapshot.latest_valid"] = (
+        "security_company_profile_snapshot.latest_valid"
+    )
+    availability_scope: Literal["current_reference_snapshot"] = (
+        "current_reference_snapshot"
+    )
+    observed_on: date | None = None
+    oldest_observed_on: date | None = None
+    universe_count: int
+    classified_count: int
+    mapped_count: int
+    unclassified_count: int
+    coverage_ratio: Decimal
+    mapped_coverage_ratio: Decimal
+    region_count: int
+    city_count: int
+    sources: list[str]
+    regions: list[CompanyGeographyRegionItem]
+    other_locations: list[CompanyGeographyOtherLocationItem]
+    evidence_boundary: str = (
+        "当前上市状态与最新有效公司资料快照的地域截面，不回填为历史时点分布。"
+    )
 
 
 class MarketRegimeComponentItem(BaseModel):
@@ -1213,6 +1307,9 @@ class DataQualityIssueState(BaseModel):
     disposition: Literal["action_required", "review_required", "out_of_scope"]
     disposition_reason: str | None = None
     disposition_at: datetime | None = None
+    reviewed_at: datetime | None = None
+    reviewed_by: str | None = None
+    review_note: str | None = None
     created_at: datetime
 
 
@@ -4017,6 +4114,7 @@ class ManualPretradeCheckRequest(BaseModel):
     reference_price: Decimal = Field(gt=0)
     research_template_code: str | None = Field(default=None, max_length=64)
     research_observation_run_id: UUID | None = None
+    model_trial_plan_id: UUID | None = None
 
 
 class ManualTradeDecisionSheet(BaseModel):
@@ -4062,6 +4160,7 @@ class ManualPretradeCheckState(BaseModel):
     decision_sheet: ManualTradeDecisionSheet
     research_template_code: str | None = None
     research_observation_run_id: UUID | None = None
+    model_trial_plan_id: UUID | None = None
     research_signal_snapshot: dict[str, Any] = Field(default_factory=dict)
     result_boundary: str
 
@@ -4140,6 +4239,7 @@ class ManualTradeFillState(BaseModel):
     gate_exception: bool = False
     research_template_code: str | None = None
     research_observation_run_id: UUID | None = None
+    model_trial_plan_id: UUID | None = None
     automatic_order: Literal[False]
     result_boundary: str
 
@@ -4305,6 +4405,12 @@ class RiskMonitorOverviewState(BaseModel):
     latest_top10_weight: Decimal | None = None
     latest_factor_coverage_weight: Decimal | None = None
     latest_alert_count: int = 0
+    latest_zero_recovery_stress_nav: Decimal | None = None
+    latest_governed_nav: Decimal | None = None
+    latest_valuation_status: Literal[
+        "complete", "stale_mark", "terminal_unresolved"
+    ] | None = None
+    latest_terminal_unresolved_count: int = 0
     total_reference_market_pnl: Decimal = Decimal("0")
     total_active_timing_residual_pnl: Decimal = Decimal("0")
     total_dividend_pnl: Decimal = Decimal("0")
@@ -4314,8 +4420,9 @@ class RiskMonitorOverviewState(BaseModel):
     total_net_pnl: Decimal = Decimal("0")
     completed_at: datetime | None = None
     result_boundary: str = (
-        "当前结果全部属于历史基线。市场数据晚于账户订单血缘的日期只记录为前瞻血缘缺口，"
-        "不得冒充前瞻策略业绩；内部等权代理不是官方指数，主动残差也不是纯Alpha。"
+        "当前结果属于研究参考组合，不是人工实操账户。市场数据晚于账户订单血缘的日期只记录"
+        "为前瞻血缘缺口，不得冒充前瞻策略业绩；存在终端未知回收时，最后可观察标记和零回收"
+        "压力必须并列展示，均不得冒充正式治理净值。"
     )
 
 
@@ -4383,6 +4490,42 @@ class RiskMonitorAlertSummaryItem(BaseModel):
 
 class RiskMonitorAlertSummaryResponse(BaseModel):
     items: list[RiskMonitorAlertSummaryItem]
+
+
+class RiskMonitorTerminalPositionEvidenceItem(BaseModel):
+    trade_date: date
+    ts_code: str
+    name: str
+    acquired_trade_date: date
+    share_quantity: Decimal
+    pending_share_quantity: Decimal
+    mark_status: Literal["terminal_unresolved"]
+    last_observed_trade_date: date
+    raw_close_used: Decimal
+    observable_market_value: Decimal
+    stress_market_value: Decimal
+    observable_weight: Decimal | None = None
+    successor_market: str | None = None
+    successor_code: str | None = None
+    successor_name: str | None = None
+    successor_first_trade_date: date | None = None
+    mapping_status: Literal["identified", "verified", "rejected"] | None = None
+    share_conversion_status: Literal["pending", "verified", "not_applicable"] | None = None
+    price_evidence_status: Literal["pending", "available", "unavailable"] | None = None
+    valuation_policy: Literal["not_applied", "observable_mark", "resolved_exit"] | None = None
+    automatic_valuation_allowed: bool = False
+    evidence_available_date: date | None = None
+    official_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_note: str | None = None
+
+
+class RiskMonitorTerminalPositionEvidenceResponse(BaseModel):
+    trade_date: date | None = None
+    items: list[RiskMonitorTerminalPositionEvidenceItem]
+    result_boundary: str = (
+        "后续证券身份不等于股份、价格或回款证据；三项证据未全部核验前，不自动估值、"
+        "不生成退出收益，也不解除终端回收未知告警。"
+    )
 
 
 class ForwardAdvancementRunState(BaseModel):
@@ -4626,7 +4769,7 @@ class StrategyAnalysisState(BaseModel):
     scope: StrategyAnalysisScope
     status: Literal["succeeded"]
     evidence_hash: str
-    provider: Literal["mimo"]
+    provider: str
     model_id: str
     prompt_version: str
     data_cutoff: str | None = None
@@ -4718,7 +4861,7 @@ class SecurityAnalysisState(BaseModel):
     ts_code: str
     status: Literal["succeeded"]
     evidence_hash: str
-    provider: Literal["mimo"]
+    provider: str
     analysis_mode: Literal["standard", "deep"] = "standard"
     model_id: str
     prompt_version: str
@@ -5082,6 +5225,24 @@ class ScreenerTemplateState(BaseModel):
     boundary: str
 
 
+class ScreenerPrimaryModelState(BaseModel):
+    algorithm_code: Literal["lightgbm_lambdarank"] = "lightgbm_lambdarank"
+    designated_role: Literal["primary_ranking"] = "primary_ranking"
+    registry_role: Literal["champion", "challenger"] | None = None
+    research_status: Literal["active_baseline", "research_ready", "paused"] | None = None
+    candidate_model_run_id: UUID | None = None
+    candidate_model_version: str | None = None
+    candidate_artifact_status: Literal["research_candidate", "released", "retired"] | None = None
+    release_status: Literal["released", "not_released"]
+    active_for_ranking: bool
+    release_version: str | None = None
+    released_model_run_id: UUID | None = None
+    released_artifact_checksum: str | None = None
+    effective_from: datetime | None = None
+    usage_scope: Literal["research_candidate_ranking"] = "research_candidate_ranking"
+    automatic_execution_allowed: Literal[False] = False
+
+
 class ScreenerConfigurationState(BaseModel):
     snapshot_id: str
     as_of_date: date
@@ -5092,6 +5253,7 @@ class ScreenerConfigurationState(BaseModel):
     mandatory_gates: list[str]
     scoring_boundary: str
     primary_model: str
+    primary_model_state: ScreenerPrimaryModelState
     auxiliary_models: list[str]
     ranking_policy_version: str
 
@@ -5236,6 +5398,140 @@ class ScreenerFinancialQualityState(BaseModel):
     valuation_coverage_count: int
     items: list[ScreenerFinancialQualityItem]
     evidence_boundary: str
+
+
+ScreenerAiReviewDecision = Literal["retain", "watch", "drop", "insufficient"]
+ScreenerAiReviewConfidence = Literal["high", "medium", "low"]
+ScreenerAiPolicyEvidenceStatus = Literal["unavailable", "partial", "available"]
+
+
+class ScreenerAiReviewRequest(BaseModel):
+    target_count: int = Field(default=8, ge=5, le=10)
+    regenerate: bool = False
+
+
+class ScreenerAiReviewModelItem(BaseModel):
+    ts_code: str = Field(pattern=r"^[0-9]{6}\.(SH|SZ|BJ)$")
+    decision: ScreenerAiReviewDecision
+    confidence: ScreenerAiReviewConfidence
+    positive_evidence: list[str] = Field(default_factory=list, max_length=6)
+    negative_evidence: list[str] = Field(default_factory=list, max_length=6)
+    conflicts: list[str] = Field(default_factory=list, max_length=5)
+    missing_evidence: list[str] = Field(default_factory=list, max_length=6)
+    rationale: str = Field(min_length=1, max_length=600)
+    evidence_keys: list[str] = Field(min_length=1, max_length=12)
+
+    @field_validator(
+        "positive_evidence",
+        "negative_evidence",
+        "conflicts",
+        "missing_evidence",
+        mode="before",
+    )
+    @classmethod
+    def normalize_text_lists(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            normalized = value.strip()
+            return [normalized] if normalized else []
+        return value
+
+
+class ScreenerAiReviewModelPayload(BaseModel):
+    summary: str = Field(min_length=1, max_length=1000)
+    retain_order: list[str] = Field(default_factory=list, max_length=20)
+    items: list[ScreenerAiReviewModelItem] = Field(min_length=1, max_length=20)
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def normalize_summary(cls, value: Any) -> Any:
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return value
+
+
+class ScreenerAiReviewItem(BaseModel):
+    original_rank: int = Field(ge=1, le=20)
+    review_rank: int | None = Field(default=None, ge=1, le=10)
+    ts_code: str
+    name: str
+    industry: str | None = None
+    decision: ScreenerAiReviewDecision
+    confidence: ScreenerAiReviewConfidence
+    positive_evidence: list[str] = Field(default_factory=list)
+    negative_evidence: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+    missing_evidence: list[str] = Field(default_factory=list)
+    rationale: str
+    evidence_references: list[str] = Field(default_factory=list)
+    policy_evidence_status: ScreenerAiPolicyEvidenceStatus = "unavailable"
+
+
+class ScreenerAiReviewReliabilityState(BaseModel):
+    status: Literal["stable", "observing", "degraded"]
+    sample_size: int = Field(ge=0, le=20)
+    succeeded_count: int = Field(ge=0, le=20)
+    failed_count: int = Field(ge=0, le=20)
+    consecutive_failure_count: int = Field(ge=0, le=20)
+    success_ratio: Decimal = Field(ge=0, le=1)
+    target_success_ratio: Decimal = Field(ge=0, le=1)
+    minimum_sample_size: int = Field(ge=1, le=20)
+    last_attempt_status: Literal["succeeded", "failed"] | None = None
+    last_attempt_at: datetime | None = None
+    last_error: str | None = None
+    gate_passed: bool = False
+    version_scope: str
+
+
+class ScreenerAiReviewAttemptState(BaseModel):
+    screener_run_id: UUID
+    status: Literal["not_started", "running", "succeeded", "failed"]
+    attempt_id: UUID | None = None
+    review_id: UUID | None = None
+    target_count: int | None = Field(default=None, ge=5, le=10)
+    model_id: str | None = None
+    prompt_version: str
+    candidate_fingerprint: str | None = None
+    requested_at: datetime | None = None
+    completed_at: datetime | None = None
+    elapsed_seconds: int = Field(default=0, ge=0)
+    error_message: str | None = None
+    retryable: bool = False
+    reused: bool = False
+    reused_from_review_id: UUID | None = None
+    reliability: ScreenerAiReviewReliabilityState
+
+
+class ScreenerAiReviewState(BaseModel):
+    id: UUID
+    screener_run_id: UUID
+    status: Literal["succeeded"] = "succeeded"
+    source_candidate_count: int = Field(ge=1, le=20)
+    target_count: int = Field(ge=5, le=10)
+    retained_count: int = Field(ge=0, le=10)
+    as_of_date: date
+    factor_trade_date: date
+    ranking_model: str
+    ranking_policy_version: str
+    provider: str = "mimo"
+    model_id: str
+    prompt_version: str
+    evidence_hash: str
+    candidate_fingerprint: str | None = None
+    output_hash: str
+    summary: str
+    policy_evidence_status: ScreenerAiPolicyEvidenceStatus = "unavailable"
+    requested_at: datetime
+    completed_at: datetime
+    reused_from_review_id: UUID | None = None
+    items: list[ScreenerAiReviewItem]
+    reliability: ScreenerAiReviewReliabilityState
+    manual_only: Literal[True] = True
+    automatic_execution_allowed: Literal[False] = False
+    result_boundary: str = (
+        "AI仅复核冻结候选证据，不改变原始模型排名，不构成买卖、仓位或收益建议。"
+    )
 
 
 class ResearchAdvancementRunState(BaseModel):

@@ -1,5 +1,13 @@
 import httpx
 
+from .ai_model_gateway import (
+    AiModelGatewayError,
+    openai_compatible_endpoint,
+    openai_compatible_headers,
+    request_chat_completion,
+    response_message_content,
+)
+from .outbound_http import governed_http_client_options
 from .system_settings_schemas import AiModelInput, CredentialTestResult, DataSourcesInput
 
 TUSHARE_ENDPOINT = "http://api.tushare.pro"
@@ -10,7 +18,10 @@ def probe_tushare(
     transport: httpx.BaseTransport | None = None,
 ) -> CredentialTestResult:
     try:
-        with httpx.Client(timeout=10, transport=transport) as client:
+        with httpx.Client(
+            timeout=10,
+            **governed_http_client_options(transport),
+        ) as client:
             response = client.post(
                 TUSHARE_ENDPOINT,
                 json={
@@ -80,43 +91,80 @@ def probe_akshare() -> CredentialTestResult:
         )
 
 
+def probe_ai_model(
+    config: AiModelInput,
+    transport: httpx.BaseTransport | None = None,
+) -> CredentialTestResult:
+    provider = config.provider
+    provider_name = config.provider_name
+    raw_config = config.model_dump(mode="json", exclude={"api_key"})
+    raw_config["base_url"] = str(config.base_url).rstrip("/")
+    raw_config["api_key"] = (
+        config.api_key.get_secret_value() if config.api_key is not None else ""
+    )
+    endpoint = openai_compatible_endpoint(raw_config, "models")
+    try:
+        with httpx.Client(
+            timeout=12,
+            **governed_http_client_options(transport),
+        ) as client:
+            response = client.get(
+                endpoint,
+                headers=openai_compatible_headers(raw_config),
+            )
+        if response.status_code not in {404, 405}:
+            response.raise_for_status()
+            payload = response.json()
+            models = payload.get("data", []) if isinstance(payload, dict) else []
+            model_ids = {
+                item.get("id")
+                for item in models
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+        else:
+            model_ids = set()
+        if model_ids:
+            if config.model not in model_ids:
+                return CredentialTestResult(
+                    provider=provider,
+                    ok=False,
+                    message=f"{provider_name}连接成功，但当前账号未返回所选模型ID。",
+                )
+            return CredentialTestResult(
+                provider=provider,
+                ok=True,
+                message=f"{provider_name}连接、凭据和模型验证通过。",
+            )
+        body = request_chat_completion(
+            raw_config,
+            {
+                "model": config.model,
+                "temperature": 0,
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "只回复OK"}],
+            },
+            transport=transport,
+            timeout=httpx.Timeout(20.0, connect=8.0),
+            retry_without_response_format=False,
+        )
+        response_message_content(body)
+        return CredentialTestResult(
+            provider=provider,
+            ok=True,
+            message=f"{provider_name}完成最小推理验证，当前模型可调用。",
+        )
+    except (AiModelGatewayError, httpx.HTTPError, ValueError, KeyError):
+        return CredentialTestResult(
+            provider=provider,
+            ok=False,
+            message=f"无法验证{provider_name}，请检查Base URL、API Key、模型ID、套餐或网络。",
+        )
+
+
 def probe_mimo(
     config: AiModelInput,
     transport: httpx.BaseTransport | None = None,
 ) -> CredentialTestResult:
-    endpoint = f"{str(config.base_url).rstrip('/')}/models"
-    api_key = config.api_key.get_secret_value()
-    try:
-        with httpx.Client(timeout=12, transport=transport) as client:
-            response = client.get(
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "api-key": api_key,
-                },
-            )
-            response.raise_for_status()
-            payload = response.json()
-        models = payload.get("data", [])
-        model_ids = {
-            item.get("id")
-            for item in models
-            if isinstance(item, dict) and isinstance(item.get("id"), str)
-        }
-        if model_ids and config.model not in model_ids:
-            return CredentialTestResult(
-                provider="mimo",
-                ok=False,
-                message="MiMo连接成功，但当前账号未返回所选模型",
-            )
-        return CredentialTestResult(
-            provider="mimo",
-            ok=True,
-            message="小米MiMo连接、凭据和模型验证通过",
-        )
-    except (httpx.HTTPError, ValueError):
-        return CredentialTestResult(
-            provider="mimo",
-            ok=False,
-            message="无法验证小米MiMo，请检查Token Plan地址、API Key或网络",
-        )
+    """Backward-compatible alias for the legacy MiMo-only probe contract."""
+
+    return probe_ai_model(config, transport)

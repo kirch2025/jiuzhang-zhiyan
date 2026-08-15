@@ -2,7 +2,7 @@
 
 > 状态：2026-08-13 已实施并通过本机真实运行验收  
 > 适用范围：`apps/api`、`apps/web`、PostgreSQL 运行角色、HARNESS 及本地服务管理  
-> 明确不在本次范围：数据库备份、归档日志与 PITR；该项按实施指令省略，不得把配置密文回滚副本表述为数据库备份
+> 2026-08-15补充：已按后续明确指令完成一次PostgreSQL全库自定义格式逻辑备份并通过`pg_restore --list`校验；归档日志、PITR、异机副本和完整恢复演练仍不在既有加固基线范围内。不得把配置密文回滚副本表述为数据库备份。
 
 ## 1. 实施结论
 
@@ -27,6 +27,10 @@
 | `domain_job_dispatcher.py` | Worker 内的参数重建与领域服务调用；不接受任意模块或函数名 |
 | `database.py` | 加密配置读取、有界连接池、连接健康检查、指标与关闭 |
 | `observability.py` | `X-Request-ID`、低基数 HTTP 指标和脱敏结构化完成事件 |
+| `operational_read_model_router.py` | 高成本驾驶舱读模型接口、缓存命中与失败关闭 |
+| `read_model_service.py` | PostgreSQL 可重建读模型、时效、指纹和刷新 |
+| `security_policy.py` | 本地、测试、生产模式及生产启动失败关闭契约 |
+| `security_headers.py` | API 浏览器安全响应头 |
 | `login.css` | 登录页 V3 样式；加载顺序位于全局样式之后，保持原视觉覆盖语义 |
 
 系统设置、路由方法、响应模型和前端视觉定义均保持兼容；拆分不构成业务重做。
@@ -81,3 +85,7 @@ powershell -ExecutionPolicy Bypass -File tools/harness.ps1 build
 ```
 
 运行验收还必须检查首页、`/health`、`/ready`、`/api/v1/system/metrics`、Worker 心跳与服务日志。数据库备份/PITR 未纳入本轮，不得在验收报告中标记为已完成。
+
+## 7. 2026-08-14 增量基线
+
+第二轮加固加入生产安全模式、API/Web 安全头、Python 与前端依赖审计、PostgreSQL 驾驶舱读模型、批量任务后的受控 `ANALYZE`、人工账户短时缓存、迁移校验缓存、启动前日志轮转、PostgreSQL 18 CI 与地域联动浏览器测试。完整实施、性能数字、Vinext 上游例外和剩余边界见 [90-SYSTEM-HARDENING-AND-PERFORMANCE-V2.md](90-SYSTEM-HARDENING-AND-PERFORMANCE-V2.md)。

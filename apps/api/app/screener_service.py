@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import Counter
 from datetime import date, timedelta
 from decimal import Decimal
@@ -14,6 +15,7 @@ from psycopg.types.json import Jsonb
 from .config_store import EncryptedBootstrapStore
 from .database import open_database
 from .migrations import apply_migrations
+from .observability import request_id_context
 from .research_snapshot_service import ResearchSnapshotService
 from .schemas import ScreenerEvaluationRequest
 
@@ -58,6 +60,8 @@ AUXILIARY_MODELS = (
 )
 RANKING_POLICY_VERSION = "jz-selection-ranking-v2.0"
 EARNINGS_OBSERVATION_TARGET = 50
+
+logger = logging.getLogger("uvicorn.error")
 
 
 class ScreenerError(RuntimeError):
@@ -111,6 +115,7 @@ class ScreenerService:
                 connection,
                 snapshot["as_of_date"],
             )
+            primary_model_state = self._primary_model_state(connection)
         notes = {
             "momentum_20": "历史检验方向不稳定，默认仅作研究观察。",
             "reversal_5": "历史全样本方向获得支持，仍需绑定具体样本外区间。",
@@ -163,11 +168,88 @@ class ScreenerService:
                 "行业内复合评分须经独立研究后才能启用。"
             ),
             "primary_model": PRIMARY_RANKING_MODEL,
+            "primary_model_state": primary_model_state,
             "auxiliary_models": list(AUXILIARY_MODELS),
             "ranking_policy_version": RANKING_POLICY_VERSION,
         }
 
+    @staticmethod
+    def _primary_model_state(connection: Any) -> dict[str, Any]:
+        row = connection.execute(
+            """
+            select track.role as registry_role, track.research_status,
+                   candidate.run_id as candidate_model_run_id,
+                   candidate.model_version as candidate_model_version,
+                   candidate.lifecycle_status as candidate_artifact_status,
+                   release.release_version,
+                   release.model_run_id as released_model_run_id,
+                   release.artifact_checksum as released_artifact_checksum,
+                   release.effective_from
+            from model_research_track track
+            left join lateral (
+                select artifact.run_id, artifact.model_version,
+                       artifact.lifecycle_status, artifact.created_at
+                from model_research_artifact artifact
+                where artifact.algorithm_code=track.algorithm_code
+                order by artifact.created_at desc
+                limit 1
+            ) candidate on true
+            left join production_release_pointer release
+              on release.release_slot='primary_selection_model'
+             and release.algorithm_code=track.algorithm_code
+            where track.algorithm_code=%s
+            """,
+            (PRIMARY_RANKING_MODEL,),
+        ).fetchone()
+        active = bool(row and row.get("released_model_run_id"))
+        return {
+            "algorithm_code": PRIMARY_RANKING_MODEL,
+            "designated_role": "primary_ranking",
+            "registry_role": row.get("registry_role") if row else None,
+            "research_status": row.get("research_status") if row else None,
+            "candidate_model_run_id": row.get("candidate_model_run_id") if row else None,
+            "candidate_model_version": row.get("candidate_model_version") if row else None,
+            "candidate_artifact_status": (
+                row.get("candidate_artifact_status") if row else None
+            ),
+            "release_status": "released" if active else "not_released",
+            "active_for_ranking": active,
+            "release_version": row.get("release_version") if row else None,
+            "released_model_run_id": row.get("released_model_run_id") if row else None,
+            "released_artifact_checksum": (
+                row.get("released_artifact_checksum") if row else None
+            ),
+            "effective_from": row.get("effective_from") if row else None,
+            "usage_scope": "research_candidate_ranking",
+            "automatic_execution_allowed": False,
+        }
+
     def evaluate(self, request: ScreenerEvaluationRequest) -> dict[str, Any]:
+        try:
+            return self._evaluate(request)
+        except ScreenerError as exc:
+            self._record_failed_attempt(
+                request,
+                status="rejected",
+                error_code="governed_rejection",
+                error_message=str(exc),
+            )
+            raise
+        except Exception as exc:
+            self._record_failed_attempt(
+                request,
+                status="failed",
+                error_code="screener_internal_error",
+                error_message=type(exc).__name__,
+            )
+            logger.exception(
+                "智能选股执行异常 request_id=%s error_type=%s",
+                request_id_context.get(),
+                type(exc).__name__,
+            )
+            raise
+
+    def _evaluate(self, request: ScreenerEvaluationRequest) -> dict[str, Any]:
         snapshot = ResearchSnapshotService(store=self.store).current()
         snapshot_date = cast(date | None, snapshot["as_of_date"])
         if snapshot_date is None:
@@ -517,6 +599,45 @@ class ScreenerService:
             "attribution": attribution,
             "result_boundary": RESULT_BOUNDARY,
         }
+
+    def _record_failed_attempt(
+        self,
+        request: ScreenerEvaluationRequest,
+        *,
+        status: str,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        """Persist a sanitized failed/rejected receipt without masking the root error."""
+
+        try:
+            with open_database(self.store) as connection:
+                apply_migrations(connection)
+                connection.execute(
+                    """
+                    insert into screener_evaluation_attempt(
+                        id, status, requested_as_of_date, template_code, request,
+                        error_code, error_message, request_id
+                    ) values (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        uuid4(),
+                        status,
+                        request.as_of_date,
+                        request.template_code,
+                        Jsonb(request.model_dump(mode="json")),
+                        error_code,
+                        error_message[:500],
+                        request_id_context.get(),
+                    ),
+                )
+                connection.commit()
+        except Exception as audit_exc:
+            logger.warning(
+                "智能选股失败审计未写入 request_id=%s audit_error_type=%s",
+                request_id_context.get(),
+                type(audit_exc).__name__,
+            )
 
     def financial_quality(self, run_id: Any) -> dict[str, Any]:
         """Return point-in-time financial evidence for one persisted screener run."""
@@ -1059,7 +1180,7 @@ class ScreenerService:
                      inference.requested_at desc
             limit 1
             """,
-            (factor_date, PRIMARY_RANKING_MODEL),
+            (factor_date, PRIMARY_RANKING_MODEL, PRIMARY_RANKING_MODEL),
         ).fetchone()
         if inference is None:
             items.sort(key=lambda item: (-item["composite_score"], item["ts_code"]))

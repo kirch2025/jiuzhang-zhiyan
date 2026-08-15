@@ -51,6 +51,10 @@ const quantCommandCenterUrl = new URL(
   "../app/components/QuantCommandCenter.tsx",
   import.meta.url,
 );
+const manualAccountCommandChartUrl = new URL(
+  "../app/components/ManualAccountCommandChart.tsx",
+  import.meta.url,
+);
 const securityResearchDrawerUrl = new URL(
   "../app/components/SecurityResearchDrawer.tsx",
   import.meta.url,
@@ -59,6 +63,22 @@ const chartsUrl = new URL("../app/components/QuantCharts.tsx", import.meta.url);
 const workspacesUrl = new URL("../app/components/ResearchWorkspace.tsx", import.meta.url);
 const credentialsUrl = new URL("../app/components/CredentialSettings.tsx", import.meta.url);
 const marketWorkspaceUrl = new URL("../app/components/MarketWorkspace.tsx", import.meta.url);
+const companyGeographyUrl = new URL(
+  "../app/components/CompanyGeographyMap.tsx",
+  import.meta.url,
+);
+const companyGeographyChartUrl = new URL(
+  "../app/components/CompanyGeographyEChart.tsx",
+  import.meta.url,
+);
+const approvedProvinceMapAssetUrl = new URL(
+  "../app/components/ApprovedProvinceMapAsset.ts",
+  import.meta.url,
+);
+const provinceMapManifestUrl = new URL(
+  "../public/maps/china-provinces/asset-manifest.json",
+  import.meta.url,
+);
 const marketDragonTigerUrl = new URL("../app/components/MarketDragonTigerPanel.tsx", import.meta.url);
 const crossAssetMacroUrl = new URL("../app/components/CrossAssetMacroPanel.tsx", import.meta.url);
 const screenerWorkspaceUrl = new URL(
@@ -304,7 +324,7 @@ test("configures bounded post-close automation without unbounded polling", async
   assert.doesNotMatch(automation, /while\s*\(true\)/);
 });
 
-test("provides encrypted data-source and MiMo credential forms without embedded keys", async () => {
+test("provides encrypted data-source and multi-provider AI credential forms without embedded keys", async () => {
   const [settings, credentials] = await Promise.all([
     readFile(settingsUrl, "utf8"),
     readFile(credentialsUrl, "utf8"),
@@ -318,6 +338,9 @@ test("provides encrypted data-source and MiMo credential forms without embedded 
   assert.match(credentials, /type="password"/);
   assert.match(credentials, /\/data-sources\/test/);
   assert.match(credentials, /\/ai-model\/test/);
+  assert.match(credentials, /\/ai-model\/providers/);
+  assert.match(credentials, /openai_compatible/);
+  assert.match(credentials, /自定义兼容服务/);
   assert.match(credentials, /加密保存/);
   assert.doesNotMatch(credentials, /[a-f0-9]{40,}/i);
   assert.doesNotMatch(credentials, /TDX-[A-Za-z0-9]{20,}/);
@@ -325,11 +348,12 @@ test("provides encrypted data-source and MiMo credential forms without embedded 
 });
 
 test("keeps the cockpit professional and blocks unverified business values", async () => {
-  const [appShell, dashboard, foundationOverview, quantCommandCenter, charts, marketRegimeCenter, workspaces, styles] = await Promise.all([
+  const [appShell, dashboard, foundationOverview, quantCommandCenter, manualAccountCommandChart, charts, marketRegimeCenter, workspaces, styles] = await Promise.all([
     readFile(appShellUrl, "utf8"),
     readFile(dashboardUrl, "utf8"),
     readFile(foundationOverviewUrl, "utf8"),
     readFile(quantCommandCenterUrl, "utf8"),
+    readFile(manualAccountCommandChartUrl, "utf8"),
     readFile(chartsUrl, "utf8"),
     readFile(marketRegimeCenterUrl, "utf8"),
     readFile(workspacesUrl, "utf8"),
@@ -362,7 +386,7 @@ test("keeps the cockpit professional and blocks unverified business values", asy
 
   assert.match(dashboard, /可信数据模式/);
   assert.match(dashboard, /人工决策模式 · 自动交易关闭/);
-  assert.match(dashboard, /\["DECISION", "人工决策", "#strategy-risk-status"\]/);
+  assert.match(dashboard, /\["01 · DECISION", "人工决策", "账户 · 预算 · 行动", "#strategy-risk-status"\]/);
   assert.match(foundationOverview, /series=\{chartSeries\}/);
   assert.match(foundationOverview, /source: "通达信 TDX"/);
   assert.match(foundationOverview, /regime=\{displayedRegime \?\? marketRegime\}/);
@@ -373,18 +397,23 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(foundationOverview, /useIntradaySnapshot && intradayMarket\?\.snapshot/);
   assert.match(foundationOverview, /fallback=\{Boolean\(/);
   assert.match(foundationOverview, /cockpit-situation-ribbon/);
+  assert.match(foundationOverview, /cockpit-attention-bar/);
+  assert.match(foundationOverview, /当前市场关注事项/);
+  assert.match(foundationOverview, /核验人工行动/);
   assert.match(foundationOverview, /核验全部快照/);
   assert.match(foundationOverview, /INTRADAY_VERIFICATION_API/);
   assert.match(foundationOverview, /逐只检查交易日、来源、OHLC关系、价格范围及成交量额/);
   assert.match(styles, /\.batch-verification-button/);
   assert.match(foundationOverview, /市场一秒态势摘要/);
-  assert.match(quantCommandCenter, /01 · MANUAL DECISION DECK/);
+  assert.match(quantCommandCenter, /01 · PORTFOLIO COMMAND DECK/);
   assert.doesNotMatch(foundationOverview, /<h2>人工决策与风险<\/h2>/);
   assert.match(foundationOverview, /02 · MARKET PANORAMA/);
-  assert.match(foundationOverview, /04 · DATA FOUNDATION/);
-  assert.match(quantCommandCenter, /MARKET REGIME · \{mode === "intraday" \? "INTRADAY" : "CLOSE"\}/);
-  assert.match(quantCommandCenter, /盘中快照不可用 · 已明确回退收盘权威口径/);
-  assert.match(quantCommandCenter, /收盘权威 · \$\{regimeTimestamp/);
+  assert.match(foundationOverview, /03 · INDEX LINKAGE/);
+  assert.match(foundationOverview, /04 · RESEARCH GOVERNANCE/);
+  assert.match(foundationOverview, /05 · DATA FOUNDATION/);
+  assert.doesNotMatch(quantCommandCenter, /className="quant-regime-card"/);
+  assert.match(quantCommandCenter, /mode === "intraday" && !fallback/);
+  assert.match(quantCommandCenter, /收盘 \$\{regime\?\.trade_date/);
   assert.match(marketRegimeCenter, /shadow\.status === "ready"/);
   assert.match(marketRegimeCenter, /\["open", "lunch"\]\.includes\(shadow\.session\)/);
   for (const endpoint of [
@@ -409,7 +438,12 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   }
   assert.match(quantCommandCenter, /manual-account-tabs/);
   assert.match(quantCommandCenter, /manual-command-hero/);
-  assert.match(quantCommandCenter, /manual-allocation-ring/);
+  assert.match(quantCommandCenter, /ManualAccountCommandChart/);
+  assert.match(quantCommandCenter, /manual-account-details/);
+  assert.match(manualAccountCommandChart, /GaugeChart/);
+  assert.match(manualAccountCommandChart, /当前权益仓位/);
+  assert.match(manualAccountCommandChart, /总仓位上限/);
+  assert.match(manualAccountCommandChart, /renderer: "canvas"/);
   assert.match(quantCommandCenter, /manual-decision-strip/);
   assert.match(quantCommandCenter, /manual-readiness-details/);
   assert.match(quantCommandCenter, /随当前净值动态计算/);
@@ -443,18 +477,21 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(quantCommandCenter, /position_event_state/);
   assert.match(quantCommandCenter, /未来45日已知事件/);
   assert.match(quantCommandCenter, /当前持仓与账户活动/);
-  assert.match(quantCommandCenter, /quant-regime-components/);
   assert.match(quantCommandCenter, /manual-account-activity-deck/);
   assert.doesNotMatch(quantCommandCenter, /待完成解禁、减持与财报时点校验/);
   assert.match(quantCommandCenter, /selectedManualAction/);
-  assert.match(quantCommandCenter, /通达信盘中实时参考/);
   assert.match(quantCommandCenter, /\/settings\?tab=manual/);
   assert.match(quantCommandCenter, /市场驾驶舱策略与风险实况/);
   assert.match(quantCommandCenter, /market-operations-header/);
   assert.match(quantCommandCenter, /cockpit-decision-brief/);
-  assert.match(quantCommandCenter, /人工决策主甲板/);
+  assert.match(quantCommandCenter, /账户决策中枢/);
+  assert.match(quantCommandCenter, /资产与仓位/);
   assert.match(quantCommandCenter, /当前优先事项/);
   assert.match(quantCommandCenter, /账户门禁/);
+  assert.match(quantCommandCenter, /完成盘前人工确认/);
+  assert.match(quantCommandCenter, /broker-cash-confirmation/);
+  assert.match(quantCommandCenter, /daily-candidate-freeze/);
+  assert.match(quantCommandCenter, /前往实操账户处理/);
   assert.match(quantCommandCenter, /单券预算/);
   assert.match(quantCommandCenter, /资金与事件证据/);
   assert.match(quantCommandCenter, /自动交易永久关闭/);
@@ -474,12 +511,18 @@ test("keeps the cockpit professional and blocks unverified business values", asy
   assert.match(styles, /\.cockpit-execution-boundary/);
   assert.match(styles, /\.quant-command-grid/);
   assert.match(styles, /Market cockpit command deck V4/);
-  assert.match(styles, /grid-template-areas:\s*"account regime"\s*"account risk"/);
+  assert.match(styles, /Market cockpit V5 · attention-first command surface/);
+  assert.match(styles, /Market cockpit account command center V6/);
+  assert.match(styles, /grid-template-areas:\s*"priority boundary"\s*"signals signals"/);
+  assert.match(styles, /\.cockpit-attention-bar/);
+  assert.match(styles, /grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\)/);
+  assert.match(styles, /grid-template-areas:\s*"account risk"/);
   assert.match(styles, /\.quant-position-event-list/);
   assert.match(styles, /\.manual-account-activity-deck/);
   assert.match(styles, /Manual account command deck V2/);
   assert.match(styles, /\.manual-command-hero/);
-  assert.match(styles, /\.manual-allocation-ring/);
+  assert.match(styles, /\.manual-account-allocation-chart/);
+  assert.match(styles, /\.manual-account-details/);
   assert.match(styles, /\.manual-readiness-details/);
   assert.match(styles, /\.quant-manual-action-list/);
   assert.match(styles, /\.manual-rating-evidence/);
@@ -540,7 +583,8 @@ test("connects market, governance and factor workspaces to real-data APIs", asyn
   assert.match(foundationOverview, /上证指数|marketIndices/);
   assert.match(styles, /@keyframes market-ticker-scroll/);
   assert.match(styles, /translateX\(-50%\)/);
-  assert.match(appShell, /MiMo已配置，当前模型/);
+  assert.match(appShell, /provider_name/);
+  assert.match(appShell, /已配置，当前模型/);
   assert.doesNotMatch(appShell, /api_key[^_]/);
   assert.match(market, /const API_BASE = "\/api\/v1"/);
   assert.match(market, /\/market\/heatmap/);
@@ -663,7 +707,7 @@ test("connects market, governance and factor workspaces to real-data APIs", asyn
   assert.match(executablePortfolio, /StrategyAiDrawer/);
   assert.match(strategyAiDrawer, /\/api\/v1\/ai\/strategy-analysis/);
   assert.match(strategyAiDrawer, /结构化证据驱动/);
-  assert.match(strategyAiDrawer, /MiMo：\{modelState\?\.model/);
+  assert.match(strategyAiDrawer, /AI模型：\{modelState\?\.provider_name/);
   assert.match(strategyAiDrawer, /证据事实/);
   assert.match(strategyAiDrawer, /研究假设/);
   assert.match(strategyAiDrawer, /后续研究建议/);
@@ -695,6 +739,56 @@ test("connects market, governance and factor workspaces to real-data APIs", asyn
   assert.doesNotMatch(linearModel, /LightGBM|收益承诺/);
   assert.doesNotMatch(market, /3,412\.37|10,896\.21|\+12\.60%/);
   assert.doesNotMatch(governance, /3,412\.37|10,896\.21|\+12\.60%/);
+});
+
+test("adds governed company geography discovery with a local personal-research map gate", async () => {
+  const [market, geography, chart, assetGate, manifestText, styles] = await Promise.all([
+    readFile(marketWorkspaceUrl, "utf8"),
+    readFile(companyGeographyUrl, "utf8"),
+    readFile(companyGeographyChartUrl, "utf8"),
+    readFile(approvedProvinceMapAssetUrl, "utf8"),
+    readFile(provinceMapManifestUrl, "utf8"),
+    readFile(stylesUrl, "utf8"),
+  ]);
+  const manifest = JSON.parse(manifestText);
+
+  assert.match(market, /\/market\/company-geography/);
+  assert.match(market, /<CompanyGeographyMap/);
+  assert.match(market, /省级地区/);
+  assert.match(market, /全部城市/);
+  assert.match(geography, /currently_listed_a_share/);
+  assert.match(geography, /security_company_profile_snapshot\.latest_valid/);
+  assert.match(geography, /不描绘国界或行政区域界线/);
+  assert.match(geography, /security_codes/);
+  assert.match(geography, /loadApprovedProvinceMapAsset/);
+  assert.match(geography, /地图资产门禁待通过/);
+  assert.match(chart, /MapChart/);
+  assert.match(chart, /registerMap/);
+  assert.match(chart, /selectedMode: "single"/);
+  assert.match(chart, /company-geography-main-map/);
+  assert.match(chart, /company-geography-island-inset/);
+  assert.match(chart, /南海诸岛 · 示意/);
+  assert.match(assetGate, /SHA-256/);
+  assert.match(assetGate, /globalThis\.location\.origin/);
+  assert.match(assetGate, /EXPECTED_PROVINCE_REGION_NAMES/);
+  assert.match(assetGate, /personal_research/);
+  assert.match(assetGate, /validateGeoJson/);
+  assert.match(assetGate, /100000_JD/);
+  assert.match(assetGate, /insetMapData/);
+  assert.match(assetGate, /splitHainanMainIsland/);
+  assert.match(chart, /DENSE_REGION_LABELS/);
+  assert.match(chart, /COMPACT_REGION_LABELS/);
+  assert.match(styles, /\.company-geography-tile-map/);
+  assert.match(styles, /\.company-geography-approved-map/);
+  assert.match(styles, /\.company-geography-island-inset-label/);
+  assert.match(styles, /\.company-geography-keyboard-selector/);
+  assert.match(styles, /data-intensity/);
+  assert.equal(manifest.enabled, true);
+  assert.equal(manifest.usage_mode, "personal_research");
+  assert.equal(manifest.format, "geojson");
+  assert.equal(manifest.approval.public_release_approved, false);
+  assert.match(manifest.asset_path, /^\/maps\/china-provinces\/.*\.geojson$/);
+  assert.doesNotMatch(`${geography}${chart}${assetGate}`, /china\.json|geoJSON|fetch\(["']https?:/);
 });
 
 test("builds factor research as an evidence-grounded visual laboratory", async () => {
@@ -794,17 +888,26 @@ test("provides one real-data global security command across research menus", asy
   ]);
 
   assert.match(shell, /active !== "系统设置" \? <GlobalSecuritySearch/);
-  assert.doesNotMatch(shell, /<span className="ticker-name">行情快照<\/span>/);
-  assert.match(shell, /<span className="ticker-name">数据时钟<\/span>/);
+  assert.doesNotMatch(shell, /ticker-name|ticker-value|数据时钟/);
+  assert.match(shell, /aria-label="数据权威状态"/);
   assert.match(shell, /\/api\/v1\/market\/intraday\/state/);
-  assert.match(shell, /window\.setInterval\(refresh, 15_000\)/);
-  assert.match(shell, /权威 \$\{compactDate\(dataOverview\?\.latest_trade_date\)\}/);
-  assert.match(shell, /盘中 \$\{/);
-  assert.match(shell, /<span className="ticker-name">质量状态<\/span>/);
-  assert.match(shell, /核心阻断/);
+  assert.match(shell, /window\.setInterval\(refresh, 60_000\)/);
+  assert.match(shell, /数据基准/);
+  assert.match(shell, /证券覆盖/);
+  assert.match(shell, /交易状态/);
+  assert.match(shell, /质量门禁/);
+  assert.match(shell, /证据详情/);
+  assert.match(shell, /latest_expected_stock_count/);
+  assert.match(shell, /latest_daily_sources/);
+  assert.match(shell, /成交 \$\{compactCount\(dataOverview\?\.latest_traded_stock_count\)\}/);
+  assert.match(shell, /停牌 \$\{compactCount\(dataOverview\?\.latest_suspended_stock_count\)\}/);
+  assert.match(shell, /latest_unclassified_nontrading_stock_count/);
+  assert.match(shell, /intradayClock\?\.status === "ready"/);
+  assert.match(shell, /TDX未提供逐证券源时间/);
+  assert.match(shell, /PostgreSQL有效日线/);
+  assert.match(shell, /盘中快照仅作人工参考，不参与收盘研究、因子计算或回测/);
   assert.match(shell, /review_required_impacted_security_count/);
-  assert.match(shell, /只证券待复核/);
-  assert.match(shell, /项范围外审计/);
+  assert.doesNotMatch(shell, /out_of_scope_quality_issue_count[^\n]+范围外审计/);
   assert.match(search, /\/market\/securities\?/);
   assert.match(search, /list_status:\s*"L"/);
   assert.match(search, /RESULT_LIMIT = 10/);
@@ -820,8 +923,9 @@ test("provides one real-data global security command across research menus", asy
   assert.match(styles, /\.global-security-search-panel/);
   assert.match(styles, /\.global-security-search-panel > a\[aria-selected="true"\]/);
   assert.match(styles, /linear-gradient\(90deg,[^}]*var\(--accent\)/s);
-  assert.match(styles, /\.market-strip \.ticker:last-child/);
-  assert.match(styles, /text-overflow:\s*ellipsis/);
+  assert.match(styles, /\.data-authority-strip/);
+  assert.match(styles, /\.data-evidence-panel/);
+  assert.match(styles, /grid-template-columns:[\s\S]*minmax\(116px, \.78fr\)/);
 });
 
 test("builds data governance as a real-data command center", async () => {
@@ -867,11 +971,14 @@ test("builds data governance as a real-data command center", async () => {
   assert.match(governance, /database_size_bytes/);
   assert.match(governance, /latest_trade_date/);
   assert.match(governance, /open_quality_issues/);
+  assert.match(governance, /acknowledged_review_required_quality_issue_count/);
+  assert.match(governance, /acknowledged_review_impacted_security_count/);
   assert.match(governance, /out_of_scope_quality_issue_count/);
   assert.match(governance, /当前范围开放审计/);
   assert.match(governance, /ISSUE_GUIDANCE/);
   assert.match(governance, /局部阻断/);
   assert.match(governance, /待复核/);
+  assert.match(governance, /已复核隔离/);
   assert.match(governance, /范围外审计/);
   assert.match(governance, /默认不强制覆盖/);
   assert.match(governance, /数量不等同于质量评分/);
@@ -906,7 +1013,7 @@ test("builds the market center as a real-data research terminal", async () => {
     "横截面成交额",
     "成交额加权涨跌",
     "横截面因子暴露",
-    "打开完整证据与MiMo解读",
+    "打开完整证据与受控AI解读",
   ]) {
     assert.match(market, new RegExp(label));
   }
@@ -942,6 +1049,31 @@ test("builds the market center as a real-data research terminal", async () => {
   assert.match(styles, /\.market-orderbook-contract/);
   assert.doesNotMatch(market, /平安银行|贵州茅台|宁德时代/);
   assert.doesNotMatch(market, /3,412\.37|10,896\.21|82\.4亿/);
+});
+
+test("keeps provider brands out of generic AI business copy", async () => {
+  const businessSurfaceUrls = [
+    marketWorkspaceUrl,
+    marketRegimeCenterUrl,
+    workspacesUrl,
+    screenerWorkspaceUrl,
+    jiuzhangAiWorkspaceUrl,
+    strategyAiDrawerUrl,
+    securityResearchDrawerUrl,
+    loginPageUrl,
+    userAccessSettingsUrl,
+    new URL("../app/ai/page.tsx", import.meta.url),
+  ];
+  const sources = await Promise.all(
+    businessSurfaceUrls.map((sourceUrl) => readFile(sourceUrl, "utf8")),
+  );
+
+  for (const source of sources) {
+    assert.doesNotMatch(source, /MiMo/i);
+  }
+
+  const credentialSettings = await readFile(credentialsUrl, "utf8");
+  assert.match(credentialSettings, /Xiaomi MiMo/);
 });
 
 test("provides a complete point-in-time broker gold-list board", async () => {
@@ -1162,7 +1294,7 @@ test("opens a real-evidence security drawer from treemap stocks", async () => {
   assert.match(drawer, /涨跌停状态/);
   assert.match(drawer, /不产生交易指令/);
   assert.match(drawer, /生成综合研判/);
-  assert.match(drawer, /MiMo综合研判预计进度/);
+  assert.match(drawer, /AI综合研判预计进度/);
   assert.match(drawer, /预计进度/);
   assert.doesNotMatch(drawer, /生成标准解读|更新标准解读/);
   assert.match(drawer, /analysis_mode/);
@@ -1237,8 +1369,8 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(workspace, /不是组合收益归因/);
   assert.match(workspace, /financial-quality/);
   assert.match(workspace, /财报与质量/);
-  assert.match(workspace, /导出候选排名/);
-  assert.match(workspace, /导出财报核验/);
+  assert.doesNotMatch(workspace, /导出候选排名/);
+  assert.doesNotMatch(workspace, /导出财报核验/);
   assert.match(workspace, /20日龙虎榜/);
   assert.match(workspace, /股东户数变化/);
   assert.match(workspace, /shareholderCountText/);
@@ -1249,12 +1381,8 @@ test("builds intelligent screening as a governed factor assembly workflow", asyn
   assert.match(workspace, /dragonTigerText/);
   assert.match(workspace, /brokerRecommendationText/);
   assert.match(workspace, /broker_recommendation_brokers \?\? \[\]/);
-  assert.match(workspace, /不改变LightGBM排序或候选池/);
-  assert.match(workspace, /九章智研候选证券排名/);
-  assert.match(workspace, /九章智研财报与质量核验/);
   assert.match(workspace, /三项同向暴露/);
   assert.match(workspace, /不要求每项因子均为正/);
-  assert.match(workspace, /text\/markdown;charset=utf-8/);
   assert.match(workspace, /不会以零值或模拟数据补齐/);
   assert.match(workspace, /SecurityResearchDrawer/);
   assert.doesNotMatch(workspace, /平安银行|贵州茅台|宁德时代/);
@@ -1427,6 +1555,8 @@ test("builds portfolio risk as an interactive verified-analysis cockpit", async 
   assert.match(workspace, /\/models\/risk-monitor/);
   assert.match(workspace, /\/daily\?limit=2000/);
   assert.match(workspace, /\/alerts\?limit=100/);
+  assert.match(workspace, /\/alert-summary/);
+  assert.match(workspace, /\/terminal-position-evidence/);
   assert.match(workspace, /组合与内部代理走势/);
   assert.match(workspace, /风险阈值占用/);
   assert.match(workspace, /研究口径控制/);
@@ -1442,6 +1572,21 @@ test("builds portfolio risk as an interactive verified-analysis cockpit", async 
   assert.match(workspace, /自动模拟成交/);
   assert.match(workspace, /券商订单发送/);
   assert.match(workspace, /永久关闭/);
+  assert.match(workspace, /研究参考账户已绑定/);
+  assert.match(workspace, /研究参考组合完整告警台账/);
+  assert.match(workspace, /latestAlerts\.map/);
+  assert.doesNotMatch(workspace, /latestAlerts\.slice\(0, 4\)/);
+  assert.match(workspace, /实际值/);
+  assert.match(workspace, /预注册阈值/);
+  assert.match(workspace, /历史触发/);
+  assert.match(workspace, /正式治理净值/);
+  assert.match(workspace, /最后可观察标记/);
+  assert.match(workspace, /零回收压力估值/);
+  assert.match(workspace, /后续证券身份/);
+  assert.match(workspace, /股份转换待核验|股份转换/);
+  assert.match(workspace, /行情证据待接入|行情证据/);
+  assert.match(workspace, /自动估值/);
+  assert.doesNotMatch(workspace, /20万元人工实操账户/);
   assert.doesNotMatch(workspace, /一键再平衡|模拟风险值|示例组合/);
   assert.doesNotMatch(shell, /组合与风险[^\n]+建设中/);
   assert.match(styles, /\.portfolio-command-grid/);
@@ -1449,6 +1594,9 @@ test("builds portfolio risk as an interactive verified-analysis cockpit", async 
   assert.match(styles, /\.portfolio-lineage-flow/);
   assert.match(styles, /\.portfolio-account-stack/);
   assert.match(styles, /\.portfolio-policy-list/);
+  assert.match(styles, /\.portfolio-alert-ledger-grid/);
+  assert.match(styles, /\.portfolio-terminal-position-list/);
+  assert.match(styles, /\.portfolio-successor-evidence/);
 });
 
 test("builds Jiuzhang AI as a controlled evidence-grounded research terminal", async () => {
@@ -1462,6 +1610,9 @@ test("builds Jiuzhang AI as a controlled evidence-grounded research terminal", a
   assert.match(workspace, /\/api\/v1\/research\/snapshot\/current/);
   assert.match(workspace, /\/api\/v1\/ai\/strategy-analysis\/latest/);
   assert.match(workspace, /受控研究会话/);
+  assert.match(workspace, /顺序刷新 \{staleSessionCount\} 个过期会话/);
+  assert.match(workspace, /任一失败即停止/);
+  assert.match(workspace, /核对会话/);
   assert.match(workspace, /严谨模式/);
   assert.match(workspace, /启发模式/);
   assert.match(workspace, /风险与审计任务强制人工审核/);
@@ -1477,6 +1628,7 @@ test("builds Jiuzhang AI as a controlled evidence-grounded research terminal", a
   assert.match(styles, /\.ai-command-grid/);
   assert.match(styles, /\.ai-session-list > button > i\s*\{[^}]*grid-column:\s*3;[^}]*grid-row:\s*auto;/s);
   assert.match(styles, /\.ai-lineage-grid/);
+  assert.match(styles, /\.ai-stale-refresh/);
   assert.match(styles, /\.ai-workbench-grid/);
 });
 

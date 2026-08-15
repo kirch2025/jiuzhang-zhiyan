@@ -18,8 +18,9 @@ from .migrations import apply_migrations
 from .trading_activity_service import load_trading_activity_contexts
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-TARGET_CACHE_SECONDS = 2.0
-TRADING_ACTIVITY_CACHE_SECONDS = 10.0
+TARGET_CACHE_SECONDS = 60.0
+TRADING_ACTIVITY_CACHE_SECONDS = 60.0
+TARGET_STALE_AFTER_SECONDS = 90
 TDX_RETRY_SECONDS = 15.0
 TUSHARE_RETRY_SECONDS = 60.0
 TUSHARE_PERMISSION_RETRY_SECONDS = 3600.0
@@ -47,7 +48,34 @@ def _series(row: RawRow, name: str) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _parse_quote(ts_code: str, row: RawRow, captured_at: datetime) -> dict[str, Any] | None:
+def _event_time(
+    date_value: Any,
+    time_value: Any,
+    received_at: datetime,
+) -> datetime | None:
+    date_digits = "".join(character for character in str(date_value or "") if character.isdigit())
+    time_digits = "".join(character for character in str(time_value or "") if character.isdigit())
+    if not time_digits or int(time_digits) == 0:
+        return None
+    if len(time_digits) >= 13:
+        return datetime.fromtimestamp(int(time_digits[:13]) / 1000, SHANGHAI_TZ)
+    if len(time_digits) == 10 and time_digits.startswith(("1", "2")):
+        return datetime.fromtimestamp(int(time_digits), SHANGHAI_TZ)
+    if len(date_digits) < 8:
+        date_digits = received_at.strftime("%Y%m%d")
+    hhmmss = (
+        time_digits[-4:].zfill(4) + "00"
+        if len(time_digits) <= 4
+        else time_digits[-6:].zfill(6)
+    )
+    try:
+        parsed = datetime.strptime(date_digits[:8] + hhmmss, "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=SHANGHAI_TZ)
+
+
+def _parse_quote(ts_code: str, row: RawRow, received_at: datetime) -> dict[str, Any] | None:
     dates = [str(value).replace("-", "") for value in _series(row, "Date")]
     closes = [_decimal(value) for value in _series(row, "Close")]
     if len(dates) < 2 or len(closes) < 2:
@@ -102,10 +130,20 @@ def _parse_quote(ts_code: str, row: RawRow, captured_at: datetime) -> dict[str, 
         trade_date = datetime.strptime(dates[-1], "%Y%m%d").date()
     except ValueError:
         return None
+    times = _series(row, "Time")
+    source_event_time = _event_time(
+        dates[-1],
+        times[-1] if times else None,
+        received_at,
+    )
     return {
         "ts_code": ts_code,
         "trade_date": trade_date,
-        "captured_at": captured_at,
+        # captured_at is retained for API compatibility.  Freshness is never
+        # inferred from it when the upstream did not expose an event time.
+        "captured_at": source_event_time or received_at,
+        "source_event_time": source_event_time,
+        "received_at": received_at,
         "price": price,
         "previous_close": previous_close,
         "open": open_price,
@@ -125,8 +163,13 @@ def _parse_quote(ts_code: str, row: RawRow, captured_at: datetime) -> dict[str, 
     }
 
 
-def _provider_captured_at(value: Any, checked_at: datetime) -> datetime:
+def _provider_captured_at(value: Any, checked_at: datetime) -> datetime | None:
     text = str(value or "").strip()
+    digits = "".join(character for character in text if character.isdigit())
+    if text.isdigit() and len(digits) >= 13:
+        return datetime.fromtimestamp(int(digits[:13]) / 1000, SHANGHAI_TZ)
+    if text.isdigit() and len(digits) == 10 and digits.startswith(("1", "2")):
+        return datetime.fromtimestamp(int(digits), SHANGHAI_TZ)
     for pattern in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%H:%M:%S"):
         try:
             parsed = datetime.strptime(text, pattern)
@@ -135,7 +178,7 @@ def _provider_captured_at(value: Any, checked_at: datetime) -> datetime:
         if pattern == "%H:%M:%S":
             parsed = datetime.combine(checked_at.date(), parsed.time())
         return parsed.replace(tzinfo=SHANGHAI_TZ)
-    return checked_at
+    return None
 
 
 def _parse_provider_quote(
@@ -169,7 +212,7 @@ def _parse_provider_quote(
     low_price = _decimal(row.get("low"))
     if not all(value is not None and value > ZERO for value in (open_price, high_price, low_price)):
         open_price = high_price = low_price = None
-    captured_at = _provider_captured_at(row.get("trade_time"), checked_at)
+    source_event_time = _provider_captured_at(row.get("trade_time"), checked_at)
     pct_change = _decimal(row.get("pct_chg"))
     if pct_change is None:
         pct_change = ((price / previous_close - Decimal("1")) * HUNDRED).quantize(
@@ -182,8 +225,10 @@ def _parse_provider_quote(
     )
     return {
         "ts_code": ts_code,
-        "trade_date": captured_at.date(),
-        "captured_at": captured_at,
+        "trade_date": (source_event_time or checked_at).date(),
+        "captured_at": source_event_time or checked_at,
+        "source_event_time": source_event_time,
+        "received_at": checked_at,
         "price": price,
         "previous_close": previous_close,
         "open": open_price,
@@ -252,7 +297,107 @@ class TargetQuoteService:
 
     @staticmethod
     def _freshness_seconds(source_priority: int) -> int:
-        return {1: 5, 2: 90, 3: 45}.get(source_priority, 0)
+        return TARGET_STALE_AFTER_SECONDS if source_priority in {1, 2, 3} else 0
+
+    def _cache_ttl(self, _quote: dict[str, Any]) -> float:
+        return self._cache_seconds
+
+    def _time_state(
+        self,
+        quote: dict[str, Any],
+        *,
+        checked_at: datetime,
+        session: str,
+    ) -> dict[str, Any]:
+        event_time = quote.get("source_event_time")
+        received_at = quote.get("received_at") or quote.get("captured_at")
+        if not isinstance(event_time, datetime):
+            return {
+                "status": "stale",
+                "freshness_status": "unverified",
+                "age_seconds": None,
+                "transport_latency_ms": None,
+            }
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=SHANGHAI_TZ)
+        if isinstance(received_at, datetime) and received_at.tzinfo is None:
+            received_at = received_at.replace(tzinfo=SHANGHAI_TZ)
+        if event_time > checked_at.replace(microsecond=0) and (
+            event_time - checked_at
+        ).total_seconds() > 5:
+            return {
+                "status": "stale",
+                "freshness_status": "unverified",
+                "age_seconds": 0,
+                "transport_latency_ms": None,
+            }
+        age_seconds = max(0, int((checked_at - event_time).total_seconds()))
+        transport_latency_ms = (
+            max(0, int((received_at - event_time).total_seconds() * 1000))
+            if isinstance(received_at, datetime)
+            else None
+        )
+        if event_time.date() != checked_at.date():
+            return {
+                "status": "stale",
+                "freshness_status": "stale",
+                "age_seconds": age_seconds,
+                "transport_latency_ms": transport_latency_ms,
+            }
+        if session == "lunch":
+            return {
+                "status": "ready",
+                "freshness_status": "frozen",
+                "age_seconds": age_seconds,
+                "transport_latency_ms": transport_latency_ms,
+            }
+        if session == "closed":
+            return {
+                "status": "ready",
+                "freshness_status": "closed",
+                "age_seconds": age_seconds,
+                "transport_latency_ms": transport_latency_ms,
+            }
+        if session == "preopen":
+            return {
+                "status": "ready",
+                "freshness_status": "preopen",
+                "age_seconds": age_seconds,
+                "transport_latency_ms": transport_latency_ms,
+            }
+        priority = int(quote.get("source_priority") or 99)
+        threshold = self._freshness_seconds(priority)
+        if threshold == 0 or age_seconds > threshold:
+            return {
+                "status": "stale",
+                "freshness_status": "stale",
+                "age_seconds": age_seconds,
+                "transport_latency_ms": transport_latency_ms,
+            }
+        return {
+            "status": "ready",
+            "freshness_status": (
+                "realtime" if priority == 1 and age_seconds <= 5 else "delayed"
+            ),
+            "age_seconds": age_seconds,
+            "transport_latency_ms": transport_latency_ms,
+        }
+
+    def _eligible(
+        self,
+        quote: dict[str, Any],
+        *,
+        checked_at: datetime,
+        session: str,
+    ) -> bool:
+        return bool(
+            self._time_state(
+                quote,
+                checked_at=checked_at,
+                session=session,
+            )["status"]
+            == "ready"
+        )
 
     @staticmethod
     def _normalize(codes: list[str]) -> list[str]:
@@ -282,14 +427,27 @@ class TargetQuoteService:
 
         with self._lock:
             fresh: dict[str, dict[str, Any]] = {}
+            provisional: dict[str, dict[str, Any]] = {}
             missing: list[str] = []
             point = monotonic()
             for code in requested:
                 cached = self._cache.get(code)
-                if cached and point - cached[0] <= self._cache_seconds:
-                    fresh[code] = dict(cached[1])
+                cached_item = dict(cached[1]) if cached else None
+                if (
+                    cached
+                    and cached_item is not None
+                    and point - cached[0] <= self._cache_ttl(cached_item)
+                    and self._eligible(
+                        cached_item,
+                        checked_at=checked_at,
+                        session=session,
+                    )
+                ):
+                    fresh[code] = cached_item
                     cache_hit_count += 1
                 else:
+                    if cached_item is not None:
+                        provisional[code] = cached_item
                     missing.append(code)
 
             if missing and point >= self._retry_after["tdx"]:
@@ -298,15 +456,32 @@ class TargetQuoteService:
                         missing,
                         period="1d",
                         count=2,
-                        field_list=["Date", "Open", "High", "Low", "Close", "Volume", "Amount"],
+                        field_list=[
+                            "Date",
+                            "Time",
+                            "Open",
+                            "High",
+                            "Low",
+                            "Close",
+                            "Volume",
+                            "Amount",
+                        ],
+                        fill_data=False,
                     )
-                    captured_at = datetime.now(SHANGHAI_TZ)
+                    received_at = checked_at
                     for code in missing:
-                        self._remember(
-                            self._cache,
-                            fresh,
-                            _parse_quote(code, raw.get(code, {}), captured_at),
-                        )
+                        quote = _parse_quote(code, raw.get(code, {}), received_at)
+                        if quote is None:
+                            continue
+                        self._cache[code] = (monotonic(), dict(quote))
+                        if self._eligible(
+                            quote,
+                            checked_at=checked_at,
+                            session=session,
+                        ):
+                            fresh[code] = quote
+                        else:
+                            provisional[code] = quote
                 except DataSourceError as exc:
                     source_errors.append(f"TDX: {exc}")
                     self._retry_after["tdx"] = monotonic() + TDX_RETRY_SECONDS
@@ -320,16 +495,23 @@ class TargetQuoteService:
                 try:
                     rows = self._fetch_tushare(store, missing, checked_at)
                     for row in rows:
-                        self._remember(
-                            self._cache,
-                            fresh,
-                            _parse_provider_quote(
-                                row,
-                                checked_at=checked_at,
-                                source="tushare",
-                                source_priority=2,
-                            ),
+                        quote = _parse_provider_quote(
+                            row,
+                            checked_at=checked_at,
+                            source="tushare",
+                            source_priority=2,
                         )
+                        if quote is None:
+                            continue
+                        code = str(quote["ts_code"])
+                        if self._eligible(
+                            quote,
+                            checked_at=checked_at,
+                            session=session,
+                        ):
+                            self._remember(self._cache, fresh, quote)
+                        elif code not in provisional:
+                            provisional[code] = quote
                 except DataSourceError as exc:
                     source_errors.append(f"Tushare: {exc}")
                     retry_seconds = (
@@ -348,20 +530,31 @@ class TargetQuoteService:
                 try:
                     rows = self._akshare_adapter.fetch_realtime_quotes(missing)
                     for row in rows:
-                        self._remember(
-                            self._cache,
-                            fresh,
-                            _parse_provider_quote(
-                                row,
-                                checked_at=checked_at,
-                                source="akshare",
-                                source_priority=3,
-                            ),
+                        quote = _parse_provider_quote(
+                            row,
+                            checked_at=checked_at,
+                            source="akshare",
+                            source_priority=3,
                         )
+                        if quote is None:
+                            continue
+                        code = str(quote["ts_code"])
+                        if self._eligible(
+                            quote,
+                            checked_at=checked_at,
+                            session=session,
+                        ):
+                            self._remember(self._cache, fresh, quote)
+                        elif code not in provisional:
+                            provisional[code] = quote
                 except DataSourceError as exc:
                     source_errors.append(f"AKShare: {exc}")
                     self._retry_after["akshare"] = monotonic() + AKSHARE_RETRY_SECONDS
 
+            unresolved = [code for code in requested if code not in fresh]
+            for code in unresolved:
+                if code in provisional:
+                    fresh[code] = provisional[code]
             unresolved = [code for code in requested if code not in fresh]
             if unresolved:
                 for item in self._stored_fallback(store, unresolved):
@@ -374,22 +567,15 @@ class TargetQuoteService:
             if quote_item is None:
                 continue
             next_item = dict(quote_item)
-            captured_at = next_item["captured_at"]
-            if captured_at.tzinfo is None:
-                captured_at = captured_at.replace(tzinfo=SHANGHAI_TZ)
-            age_seconds = max(0, int((checked_at - captured_at).total_seconds()))
-            source_priority = int(next_item.get("source_priority") or 99)
-            freshness_seconds = self._freshness_seconds(source_priority)
+            time_state = self._time_state(
+                next_item,
+                checked_at=checked_at,
+                session=session,
+            )
             limit = limits.get((code, next_item["trade_date"]), {})
             next_item.update(
                 {
-                    "age_seconds": age_seconds,
-                    "status": (
-                        "stale"
-                        if session == "open"
-                        and (freshness_seconds == 0 or age_seconds > freshness_seconds)
-                        else "ready"
-                    ),
+                    **time_state,
                     "up_limit": limit.get("up_limit"),
                     "down_limit": limit.get("down_limit"),
                     "limit_source": limit.get("source"),
@@ -437,7 +623,7 @@ class TargetQuoteService:
 
         if not items:
             status = "unavailable"
-        elif len(items) < len(requested) or any(item["status"] == "stale" for item in items):
+        elif len(items) < len(requested) or any(item["status"] != "ready" for item in items):
             status = "partial"
         else:
             status = "ready"
@@ -449,13 +635,26 @@ class TargetQuoteService:
             "received_count": len(items),
             "cache_hit_count": cache_hit_count,
             "latency_ms": int((monotonic() - started) * 1000),
+            "realtime_count": sum(
+                1 for item in items if item["freshness_status"] == "realtime"
+            ),
+            "delayed_count": sum(
+                1 for item in items if item["freshness_status"] == "delayed"
+            ),
+            "unverified_count": sum(
+                1 for item in items if item["freshness_status"] == "unverified"
+            ),
+            "stale_count": sum(
+                1 for item in items if item["status"] == "stale"
+            ),
             "source_priority": ["tdx", "tushare", "akshare", "stored_snapshot"],
             "source_error": "；".join(source_errors) or None,
-            "refresh_after_seconds": 3,
+            "refresh_after_seconds": 60,
             "items": items,
             "evidence_boundary": (
-                "目标证券行情按通达信优先、两秒服务端短缓存获取；失败时仅回退最近已核验盘中快照并显式标记降级。"
-                "量比、换手率与分位证据采用十秒短缓存，避免高频重复扫描历史及行业截面。"
+                "目标证券行情按一分钟节奏先请求通达信；只有来源事件时间、当前交易日和90秒时效门禁均通过时才标记可用。"
+                "通达信时间证据不足时依次尝试Tushare与AKShare，落库快照始终标记过期。"
+                "量比、换手率与分位证据采用一分钟缓存，避免重复扫描历史及行业截面。"
                 "该行情用于人工观察与交易门禁，不改写权威日线、因子、模型排名或自动创建订单。"
             ),
         }
@@ -471,7 +670,9 @@ class TargetQuoteService:
             apply_migrations(connection)
             rows = connection.execute(
                 """
-                select ts_code, trade_date, captured_at, price, previous_close,
+                select ts_code, trade_date, captured_at, source_event_time,
+                       received_at, transport_latency_ms, freshness_status,
+                       price, previous_close,
                        open, high, low, pct_change, volume, amount, source,
                        quality_status
                 from intraday_market_quote_current

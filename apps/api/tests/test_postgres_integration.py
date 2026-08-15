@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 
 from app.config_store import EncryptedBootstrapStore
 from app.database import close_database_pools, database_pool_snapshot, open_database
-from app.migrations import apply_migrations, verify_migrations
+from app.migrations import apply_migrations, latest_migration_version, verify_migrations
 
 pytestmark = pytest.mark.postgres_integration
 
@@ -107,7 +107,7 @@ def test_full_migration_chain_runs_in_isolated_schema_and_cleans_up() -> None:
             ).fetchone()
 
             assert applied[0] == "0001_sprint1a_foundation"
-            assert applied[-1] == "0111_artifact_pinned_model_release"
+            assert applied[-1] == latest_migration_version()
             corrected_alias = connection.execute(
                 sql.SQL(
                     "select valid_to from {}.security_code_alias "
@@ -139,7 +139,13 @@ def test_runtime_role_is_read_only_for_schema_and_release_governance() -> None:
                    ) as migration_insert,
                    has_table_privilege(
                        current_user, 'public.production_release_pointer', 'insert'
-                   ) as release_insert
+                   ) as release_insert,
+                   has_table_privilege(
+                       current_user, 'public.daily_bar', 'maintain'
+                   ) as daily_bar_maintain,
+                   has_table_privilege(
+                       current_user, 'public.financial_report_metric', 'maintain'
+                   ) as financial_report_maintain
             """
         ).fetchone()
 
@@ -148,6 +154,8 @@ def test_runtime_role_is_read_only_for_schema_and_release_governance() -> None:
     assert privileges["schema_create"] is False
     assert privileges["migration_insert"] is False
     assert privileges["release_insert"] is False
+    assert privileges["daily_bar_maintain"] is True
+    assert privileges["financial_report_maintain"] is True
 
 
 def test_runtime_connections_are_reused_through_the_bounded_pool() -> None:

@@ -4,7 +4,6 @@ import {
   useEffect,
   useMemo,
   useState,
-  type CSSProperties,
   type FormEvent,
 } from "react";
 
@@ -15,7 +14,8 @@ import {
 } from "../lib/apiContract.mjs";
 import type { MarketRegimeState } from "./MarketRegimeCenter";
 import type { MarketTreemapSelection } from "./MarketTreemap";
-import { useTargetQuotes } from "./useTargetQuotes";
+import { ManualAccountCommandChart } from "./ManualAccountCommandChart";
+import { targetQuoteFreshnessLabel, useTargetQuotes } from "./useTargetQuotes";
 
 const BROKER_API =
   "/api/v1/models/broker-execution/overview";
@@ -25,6 +25,7 @@ const RISK_API = "/api/v1/models/risk-monitor";
 const CAPITAL_FLOW_API = "/api/v1/market/capital-flow";
 const MACRO_CALENDAR_API = "/api/v1/market/macro-calendar/cockpit";
 const MANUAL_ACCOUNT_API = "/api/v1/trading/manual-account";
+const V14_FORWARD_TRIAL_API = "/api/v1/research/model-v14-forward-trial";
 const TDX_HEALTH_API = "/api/v1/system/data-sources/tdx-health";
 const TASK_CONTROL_API = "/api/v1/system/task-control";
 
@@ -150,6 +151,43 @@ type CommandEvidence = {
   manualAccount?: ManualAccountOverview;
   tdx?: TdxConnectivityState;
   operationsSupport?: OperationsSupportState;
+  v14ForwardTrial?: ModelV14ForwardTrial;
+};
+
+type ModelV14ForwardTrial = {
+  plan: {
+    id: string;
+    lifecycle: "scheduled" | "active" | "awaiting_evaluation";
+    model_version: string;
+    planned_start_date: string;
+    evidence_fingerprint: string;
+  };
+  shadow: {
+    strategy_code: "V14-TOP30-FWD-R1";
+    member_count: number;
+    proves_model_performance: true;
+  };
+  micro_pilot: {
+    strategy_code: "V14-MICRO-PILOT-R1";
+    member_count: number;
+    proves_model_performance: false;
+    budget: {
+      reference_nav_cny: string | null;
+      reference_total_limit_cny: string | null;
+      reference_single_limit_cny: string | null;
+      maximum_simultaneous_holdings: number;
+    };
+    members: Array<{
+      observation_rank: number;
+      ts_code: string;
+      name: string;
+      industry: string | null;
+      selection_reason: string;
+      risk_items: string[];
+    }>;
+  };
+  automatic_execution_allowed: false;
+  boundary: string;
 };
 
 export type ManualStrategy = {
@@ -427,14 +465,6 @@ function ratioPercent(value: string | null | undefined, digits = 1): string {
   return Number.isFinite(parsed) ? `${(parsed * 100).toFixed(digits)}%` : "—";
 }
 
-function amount(value: string | null | undefined): string {
-  if (value == null) return "—";
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return "—";
-  if (parsed >= 1e12) return `${(parsed / 1e12).toFixed(2)}万亿`;
-  return `${(parsed / 1e8).toFixed(2)}亿`;
-}
-
 function tone(value: string | null | undefined): string {
   const parsed = Number(value);
   return parsed > 0 ? "up" : parsed < 0 ? "down" : "flat";
@@ -566,6 +596,10 @@ export function ManualTradeWorkbench({
     templateCode: "industry_leader";
     observationRunId: string;
     label: string;
+  } | {
+    templateCode: "v14_micro_pilot";
+    planId: string;
+    label: string;
   };
 }) {
   const [tsCode, setTsCode] = useState(initialTsCode);
@@ -646,7 +680,14 @@ export function ManualTradeWorkbench({
           share_quantity: Number(shares),
           reference_price: referencePrice,
           research_template_code: researchContext?.templateCode ?? null,
-          research_observation_run_id: researchContext?.observationRunId ?? null,
+          research_observation_run_id:
+            researchContext && "observationRunId" in researchContext
+              ? researchContext.observationRunId
+              : null,
+          model_trial_plan_id:
+            researchContext && "planId" in researchContext
+              ? researchContext.planId
+              : null,
         }),
       });
       const payload: unknown = await response.json().catch(() => null);
@@ -956,9 +997,13 @@ export function MarketOperationsPanel({
   const [accountRefresh, setAccountRefresh] = useState(0);
   const [manualDialog, setManualDialog] = useState<"DEPOSIT" | "WITHDRAWAL" | "TRADE" | null>(null);
   const [manualAccountTab, setManualAccountTab] = useState<"overview" | "funds" | "performance" | "reference">("overview");
-  const [actionCenterTab, setActionCenterTab] = useState<"manual" | "events" | "risk">("manual");
+  const [manualAccountDetailsOpen, setManualAccountDetailsOpen] = useState(false);
+  const [actionCenterTabOverride, setActionCenterTab] = useState<"manual" | "events" | "risk" | null>(null);
   const [selectedManualAction, setSelectedManualAction] = useState<
     ManualAccountOverview["action_items"][number]
+  >();
+  const [selectedTrialMember, setSelectedTrialMember] = useState<
+    ModelV14ForwardTrial["micro_pilot"]["members"][number]
   >();
 
   useEffect(() => {
@@ -975,6 +1020,7 @@ export function MarketOperationsPanel({
           manualAccount,
           tdx,
           operationsSupport,
+          v14ForwardTrial,
         ] = await Promise.all([
           optionalJson<BrokerOverview>(BROKER_API, controller.signal),
           optionalJson<AdvancementOverview>(ADVANCEMENT_API, controller.signal),
@@ -991,6 +1037,10 @@ export function MarketOperationsPanel({
           ),
           optionalJson<TdxConnectivityState>(TDX_HEALTH_API, controller.signal),
           optionalJson<OperationsSupportState>(TASK_CONTROL_API, controller.signal),
+          optionalJson<ModelV14ForwardTrial>(
+            V14_FORWARD_TRIAL_API,
+            controller.signal,
+          ),
         ]);
         setEvidence({
           broker,
@@ -1002,6 +1052,7 @@ export function MarketOperationsPanel({
           manualAccount,
           tdx,
           operationsSupport,
+          v14ForwardTrial,
         });
         setUnavailable(!broker && !advancement && !risk);
       } catch (error) {
@@ -1026,6 +1077,7 @@ export function MarketOperationsPanel({
     manualAccount,
     tdx,
     operationsSupport,
+    v14ForwardTrial,
   } = evidence;
   const manualPositionCodes = useMemo(
     () => manualAccount?.positions.map((position) => position.ts_code) ?? [],
@@ -1037,10 +1089,6 @@ export function MarketOperationsPanel({
   const exposure = Number.isFinite(cashWeight)
     ? Math.max(0, Math.min(100, (1 - cashWeight) * 100))
     : null;
-  const temperature = Number(regime?.temperature_score);
-  const gaugeValue = Number.isFinite(temperature)
-    ? Math.max(0, Math.min(100, temperature))
-    : 0;
   const latestAlerts = useMemo(
     () => alerts.filter((item) => item.trade_date === risk?.latest_trade_date).slice(0, 4),
     [alerts, risk?.latest_trade_date],
@@ -1058,14 +1106,20 @@ export function MarketOperationsPanel({
   const manualBlockingItems = manualReadinessItems.filter(
     (item) => item.blocking && item.status === "blocked",
   );
+  const manualPreparationItems = manualBlockingItems.filter((item) =>
+    ["broker-cash-confirmation", "daily-candidate-freeze"].includes(item.code),
+  );
+  const manualHardBlockingItems = manualBlockingItems.filter((item) =>
+    !["broker-cash-confirmation", "daily-candidate-freeze"].includes(item.code),
+  );
   const manualWaitingItems = manualReadinessItems.filter((item) => item.status === "waiting");
   const manualTotalBudget =
     manualAccount?.current_position_budget_cny ?? manualAccount?.initial_position_budget_cny;
   const manualSingleBudget =
     manualAccount?.current_single_position_budget_cny ?? manualAccount?.single_position_budget_cny;
-  const manualExposureStyle = {
-    "--manual-exposure": `${manualExposure * 3.6}deg`,
-  } as CSSProperties;
+  const manualExposureLimit = manualAccount?.account
+    ? Math.max(0, Math.min(100, Number(manualAccount.account.total_position_limit_rate) * 100))
+    : 0;
   const positionEventCount = manualAccount?.position_event_state?.event_count ?? 0;
   const positionEventState = manualAccount?.position_event_state;
   const manualCash = Number(manualAccount?.account?.cash_balance_cny);
@@ -1079,18 +1133,32 @@ export function MarketOperationsPanel({
     (manualAccount?.action_items.length ?? 0) +
     positionEventCount +
     (risk?.latest_alert_count ?? 0);
+  const actionCenterTab = actionCenterTabOverride
+    ?? ((manualAccount?.action_items.length ?? 0) > 0
+      ? "manual"
+      : (risk?.latest_alert_count ?? 0) > 0
+        ? "risk"
+        : positionEventCount > 0
+          ? "events"
+          : "manual");
   const decisionPriority = !manualAccount || !risk
     ? {
         state: "loading",
         label: "决策证据读取中",
         detail: "账户或风险证据尚未完整返回，不形成优先级结论。",
       }
-    : manualBlockingItems.length > 0
+    : manualHardBlockingItems.length > 0
     ? {
         state: "blocked",
         label: "先处理硬阻断",
-        detail: `${manualBlockingItems.length} 项静态证据未通过，暂不进入人工成交登记。`,
+        detail: `${manualHardBlockingItems.map((item) => item.name).join("、")}未通过，暂不进入人工成交登记。`,
       }
+    : manualPreparationItems.length > 0
+      ? {
+          state: "attention",
+          label: "完成盘前人工确认",
+          detail: `${manualPreparationItems.map((item) => item.name).join("、")}；登记成交前必须完成。`,
+        }
     : (manualAccount?.action_items.length ?? 0) > 0
       ? {
           state: "attention",
@@ -1134,14 +1202,16 @@ export function MarketOperationsPanel({
     >
       <header className="market-operations-header">
         <div>
-          <span>01 · MANUAL DECISION DECK</span>
-          <h2>人工决策主甲板</h2>
-          <p>先确认当前优先事项，再核验账户、仓位、市场与行动证据；系统只给证据，不替用户下单。</p>
+          <span>01 · PORTFOLIO COMMAND DECK</span>
+          <h2>账户决策中枢</h2>
+          <p>资金、仓位、风险与人工行动统一研判；所有成交继续由人决定并在外部券商执行。</p>
         </div>
         <div className="market-operations-actions">
-          <strong>自动交易永久关闭</strong>
-          <button onClick={() => { setSelectedManualAction(undefined); setManualDialog("TRADE"); }} type="button">登记人工成交</button>
-          <button onClick={() => setActionCenterTab("risk")} type="button">查看风险</button>
+          <strong><i aria-hidden="true">LOCK</i> 自动交易永久关闭</strong>
+          <button onClick={() => setManualAccountDetailsOpen(true)} type="button">
+            {manualBlockingItems.length > 0 ? `查看${manualBlockingItems.length}项门禁` : "账户详情"}
+          </button>
+          <button onClick={() => { setSelectedManualAction(undefined); setSelectedTrialMember(undefined); setManualDialog("TRADE"); }} type="button">登记人工成交</button>
         </div>
       </header>
       <div className="cockpit-decision-brief" data-state={decisionPriority.state} aria-label="人工决策摘要">
@@ -1151,9 +1221,15 @@ export function MarketOperationsPanel({
           <em>{decisionPriority.detail}</em>
         </div>
         <div className="cockpit-decision-signals" aria-label="人工决策四项核验">
-          <article data-state={manualBlockingItems.length > 0 ? "blocked" : "ready"}>
+          <article data-state={manualHardBlockingItems.length > 0 ? "blocked" : manualPreparationItems.length > 0 ? "attention" : "ready"}>
             <span>账户门禁</span>
-            <strong>{manualBlockingItems.length > 0 ? `${manualBlockingItems.length} 项阻断` : "可人工实操"}</strong>
+            <strong>
+              {manualHardBlockingItems.length > 0
+                ? `${manualHardBlockingItems.length} 项硬阻断`
+                : manualPreparationItems.length > 0
+                  ? `${manualPreparationItems.length} 项待确认`
+                  : "可人工实操"}
+            </strong>
             <em>{manualReadiness ? `${manualReadiness.passed_count}/${manualReadiness.total_count} 项通过` : "等待证据"}</em>
           </article>
           <article data-state="ready">
@@ -1183,21 +1259,20 @@ export function MarketOperationsPanel({
         <article className="quant-strategy-card manual-account-command-card">
           <header className="manual-command-card-header">
             <div>
-              <span>MANUAL ACCOUNT · PRIMARY PERFORMANCE</span>
-              <h3>人工实操账户</h3>
-              <p>真实资金、人工成交、动态仓位与复盘绩效统一口径</p>
+              <span>ASSET & EXPOSURE · PRIMARY PERFORMANCE</span>
+              <h3>资产与仓位</h3>
+              <p>真实净值、可用资金和仓位边界同屏呈现</p>
             </div>
             <div className="manual-account-status-stack">
               <em data-state={manualAccount?.account?.lifecycle_status === "active" ? "ready" : "pending"}>
                 {manualAccount?.account?.lifecycle_status === "active" ? "人工账户运行中" : "等待初始化"}
               </em>
-              <b>自动下单永久关闭</b>
             </div>
           </header>
 
           <section className="manual-command-hero" aria-label="人工实操账户核心状态">
             <div className="manual-command-primary">
-              <span>OBSERVABLE NET ASSET VALUE</span>
+              <span>OBSERVABLE NAV · 权威可观察净值</span>
               <strong>{money(manualAccount?.observable_nav_cny)}</strong>
               <div>
                 <b className={tone(manualAccount?.capital_based_return)}>
@@ -1205,24 +1280,47 @@ export function MarketOperationsPanel({
                 </b>
                 <em>累计投资收益 · {money(manualAccount?.account_pnl_cny)}</em>
               </div>
+              <div className="manual-capital-structure" aria-label="人工账户资金结构">
+                <div>
+                  <span>权益市值</span>
+                  <strong>{money(manualAccount?.equity_market_value_cny)}</strong>
+                  <i data-kind="equity" style={{ width: `${manualExposure}%` }} />
+                </div>
+                <div>
+                  <span>可用现金</span>
+                  <strong>{money(manualAccount?.account?.cash_balance_cny)}</strong>
+                  <i data-kind="cash" style={{ width: `${manualCashRate ?? 0}%` }} />
+                </div>
+              </div>
             </div>
             <div className="manual-allocation-visual">
-              <div className="manual-allocation-ring" style={manualExposureStyle}>
-                <div><strong>{manualExposure.toFixed(1)}%</strong><span>权益仓位</span></div>
-              </div>
+              <ManualAccountCommandChart
+                available={Boolean(manualAccount?.initialized && manualAccount.account)}
+                exposure={manualExposure}
+                exposureLimit={manualExposureLimit}
+              />
               <p>
-                <span><i data-kind="equity" />权益 {money(manualAccount?.equity_market_value_cny)}</span>
-                <span><i data-kind="cash" />现金 {money(manualAccount?.account?.cash_balance_cny)}</span>
+                <span><i data-kind="equity" />当前 {manualExposure.toFixed(1)}%</span>
+                <span><i data-kind="limit" />上限 {manualAccount ? `${manualExposureLimit.toFixed(1)}%` : "—"}</span>
               </p>
             </div>
             <div className="manual-command-status-grid">
-              <div><span>可用现金</span><strong>{money(manualAccount?.account?.cash_balance_cny)}</strong><em>券商实有资金</em></div>
-              <div><span>待人工复核</span><strong data-state={(manualAccount?.action_items.length ?? 0) > 0 ? "attention" : "clear"}>{manualAccount?.action_items.length ?? "—"} 项</strong><em>只提示，不下单</em></div>
+              <div><span>总仓位预算</span><strong>{money(manualTotalBudget)}</strong><em>当前净值动态计算</em></div>
+              <div><span>单券预算</span><strong>{money(manualSingleBudget)}</strong><em>研究预警上限</em></div>
               <div><span>下一交易日</span><strong>{manualReadiness?.next_open_trade_date ?? "—"}</strong><em>交易日历权威口径</em></div>
               <div><span>持仓 / 成交</span><strong>{manualAccount?.position_count ?? "—"} / {manualAccount?.fill_count ?? "—"}</strong><em>证券数 / 真实回报</em></div>
             </div>
           </section>
 
+          <details
+            className="manual-account-details"
+            open={manualAccountDetailsOpen}
+            onToggle={(event) => setManualAccountDetailsOpen(event.currentTarget.open)}
+          >
+            <summary>
+              <div><span>ACCOUNT EVIDENCE</span><strong>账户详情与审计</strong></div>
+              <p><b>{manualReadiness ? `${manualReadiness.passed_count}/${manualReadiness.total_count} 门禁通过` : "证据读取中"}</b><em>持仓 · 资金成交 · 门禁证据 · 规则审计</em></p>
+            </summary>
           <nav className="manual-account-tabs" role="tablist" aria-label="人工账户视图">
             {[
               ["overview", "决策总览", "DECISION"],
@@ -1267,7 +1365,7 @@ export function MarketOperationsPanel({
                       const liveQuote = manualPositionQuotes.get(position.ts_code);
                       return <p key={position.ts_code}>
                         <strong>{position.name}</strong>
-                        <em>{position.ts_code} · {Number(position.shares).toLocaleString("zh-CN")} 股 · {liveQuote ? `实时 ¥${Number(liveQuote.price).toFixed(2)} · ${liveQuote.age_seconds}秒` : `收盘估值 · 已观察${position.observed_trade_days}日`}</em>
+                        <em>{position.ts_code} · {Number(position.shares).toLocaleString("zh-CN")} 股 · {liveQuote ? `${targetQuoteFreshnessLabel(liveQuote)} · ¥${Number(liveQuote.price).toFixed(2)}` : `收盘估值 · 已观察${position.observed_trade_days}日`}</em>
                         <b className={tone(liveQuote?.pct_change ?? position.unrealized_return)}>{liveQuote ? percent(liveQuote.pct_change) : percent(position.unrealized_return)}</b>
                       </p>;
                     })}
@@ -1310,7 +1408,10 @@ export function MarketOperationsPanel({
                       </article>
                     ))}
                   </div>
-                  <footer>{manualReadiness.conclusion}</footer>
+                  <footer>
+                    <span>{manualReadiness.conclusion}</span>
+                    {manualBlockingItems.length > 0 && <a href="/settings?tab=manual">前往实操账户处理 →</a>}
+                  </footer>
                 </details>
               )}
               <section className="manual-operations-support" aria-label="实盘支持环境">
@@ -1351,10 +1452,42 @@ export function MarketOperationsPanel({
                 <div><span>人工成交登记</span><strong>先在券商端成交，再录入真实回报</strong><em>系统执行门禁、费用核算和审计留痕，但不会向券商发送订单。</em></div>
                 <b>交易所硬规则强制执行 · 研究风控仅友情提示</b>
               </div>
+              {v14ForwardTrial ? (
+                <section className="manual-v14-trial-panel">
+                  <header>
+                    <div><span>V1.4 DUAL-TRACK TRIAL</span><strong>Top30影子验证 · 人工微型试用</strong></div>
+                    <em data-state={v14ForwardTrial.plan.lifecycle}>{v14ForwardTrial.plan.lifecycle === "scheduled" ? `${v14ForwardTrial.plan.planned_start_date} 启动` : v14ForwardTrial.plan.lifecycle === "active" ? "前向观察中" : "等待评价"}</em>
+                  </header>
+                  <div className="manual-v14-trial-budget">
+                    <span><b>{v14ForwardTrial.shadow.member_count}只</b>科学影子池</span>
+                    <span><b>{money(v14ForwardTrial.micro_pilot.budget.reference_total_limit_cny)}</b>试用总上限 5%</span>
+                    <span><b>{money(v14ForwardTrial.micro_pilot.budget.reference_single_limit_cny)}</b>单券硬上限 1%</span>
+                    <span><b>{v14ForwardTrial.micro_pilot.budget.maximum_simultaneous_holdings}只</b>同时持仓上限</span>
+                  </div>
+                  <div className="manual-v14-trial-members">
+                    {v14ForwardTrial.micro_pilot.members.map((member) => (
+                      <button
+                        key={member.ts_code}
+                        onClick={() => {
+                          setSelectedManualAction(undefined);
+                          setSelectedTrialMember(member);
+                          setManualDialog("TRADE");
+                        }}
+                        type="button"
+                      >
+                        <b>{String(member.observation_rank).padStart(2, "0")}</b>
+                        <span><strong>{member.name}</strong><em>{member.ts_code} · {member.industry ?? "行业待补"}</em></span>
+                        <i>人工预检 →</i>
+                      </button>
+                    ))}
+                  </div>
+                  <footer>微型试用只积累人工操作与风险纪律记录，不计入V1.4 Top30晋级证据。</footer>
+                </section>
+              ) : null}
               <div className="manual-account-actions" aria-label="人工账户快捷操作">
                 <button type="button" onClick={() => setManualDialog("DEPOSIT")}>充值</button>
                 <button type="button" onClick={() => setManualDialog("WITHDRAWAL")}>取现</button>
-                <button type="button" onClick={() => { setSelectedManualAction(undefined); setManualDialog("TRADE"); }}>人工交易</button>
+                <button type="button" onClick={() => { setSelectedManualAction(undefined); setSelectedTrialMember(undefined); setManualDialog("TRADE"); }}>人工交易</button>
                 <a href="/settings?tab=manual">完整账户管理</a>
               </div>
               <div className="manual-account-operation-note">
@@ -1386,7 +1519,7 @@ export function MarketOperationsPanel({
                       <span>{position.name} · {position.ts_code}</span>
                       <strong className={tone(liveQuote?.pct_change ?? position.unrealized_return)}>{liveQuote ? `¥${Number(liveQuote.price).toFixed(2)} · ${percent(liveQuote.pct_change)}` : percent(position.unrealized_return)}</strong>
                       <em>
-                        {liveQuote ? `${liveQuote.source.toUpperCase()} · ${liveQuote.age_seconds}秒` : "权威收盘"} · 已观察{position.observed_trade_days}个交易日 · MFE {percent(position.maximum_favorable_excursion)} · MAE {percent(position.maximum_adverse_excursion)}
+                        {liveQuote ? `${liveQuote.source.toUpperCase()} · ${targetQuoteFreshnessLabel(liveQuote)}` : "权威收盘"} · 已观察{position.observed_trade_days}个交易日 · MFE {percent(position.maximum_favorable_excursion)} · MAE {percent(position.maximum_adverse_excursion)}
                       </em>
                     </article>;
                   })}
@@ -1425,11 +1558,13 @@ export function MarketOperationsPanel({
           <p className="quant-evidence-boundary manual-account-boundary">
             人工实操记录 · 交易所与账务规则硬约束 · 研究风控仅预警 · 不自动交易
           </p>
+          </details>
           {manualDialog && (
             <div className="manual-account-modal-backdrop" role="presentation" onMouseDown={(event) => {
               if (event.target === event.currentTarget) {
                 setManualDialog(null);
                 setSelectedManualAction(undefined);
+                setSelectedTrialMember(undefined);
               }
             }}>
               <section className="manual-account-modal" role="dialog" aria-modal="true" aria-label={manualDialog === "TRADE" ? "人工交易" : manualDialog === "DEPOSIT" ? "充值" : "取现"}>
@@ -1438,16 +1573,22 @@ export function MarketOperationsPanel({
                     <span>{manualDialog === "TRADE" ? "MANUAL BROKER FILL" : "ACCOUNT CASH FLOW"}</span>
                     <strong>{manualDialog === "TRADE" ? "人工交易与成交回报" : manualDialog === "DEPOSIT" ? "登记充值" : "登记取现"}</strong>
                   </div>
-                  <button type="button" aria-label="关闭账户操作弹窗" onClick={() => { setManualDialog(null); setSelectedManualAction(undefined); }}>×</button>
+                  <button type="button" aria-label="关闭账户操作弹窗" onClick={() => { setManualDialog(null); setSelectedManualAction(undefined); setSelectedTrialMember(undefined); }}>×</button>
                 </header>
                 {manualDialog === "TRADE" ? (
                   <ManualTradeWorkbench
                     expandedByDefault
                     initialSide={selectedManualAction?.action_code === "SELL_REVIEW" ? "SELL" : "BUY"}
-                    initialTsCode={selectedManualAction?.ts_code ?? ""}
+                    initialTsCode={selectedTrialMember?.ts_code ?? selectedManualAction?.ts_code ?? ""}
+                    researchContext={selectedTrialMember && v14ForwardTrial ? {
+                      templateCode: "v14_micro_pilot",
+                      planId: v14ForwardTrial.plan.id,
+                      label: `${v14ForwardTrial.micro_pilot.strategy_code} · #${selectedTrialMember.observation_rank} ${selectedTrialMember.name}`,
+                    } : undefined}
                     onUpdated={() => {
                       setAccountRefresh((value) => value + 1);
                       setSelectedManualAction(undefined);
+                      setSelectedTrialMember(undefined);
                     }}
                   />
                 ) : (
@@ -1460,55 +1601,6 @@ export function MarketOperationsPanel({
               </section>
             </div>
           )}
-        </article>
-
-        <article className="quant-regime-card">
-          <header>
-            <div>
-              <span>MARKET REGIME · {mode === "intraday" ? "INTRADAY" : "CLOSE"}</span>
-              <h3>市场温度</h3>
-            </div>
-            <em data-state={fallback ? "warning" : mode === "intraday" ? "ready" : undefined}>
-              {fallback
-                ? `收盘回退 · ${regime?.trade_date ?? "等待截面"}`
-                : mode === "intraday"
-                  ? `盘中 · ${regimeTimestamp ?? "等待快照"}`
-                  : `收盘权威 · ${regimeTimestamp ?? "等待截面"}`}
-            </em>
-          </header>
-          <div className="quant-temperature-gauge">
-            <div style={{ "--gauge-value": `${gaugeValue * 3.6}deg` } as CSSProperties}>
-              <strong>{regime?.temperature_score ? Number(regime.temperature_score).toFixed(1) : "—"}</strong>
-              <span>/ 100</span>
-            </div>
-            <h4>{regime?.temperature_label ?? "计算中"}</h4>
-            <p>{regime ? `${regime.advancers} 涨 · ${regime.decliners} 跌 · ${regime.flat} 平` : "等待权威市场截面"}</p>
-          </div>
-          <div className="quant-regime-facts">
-            <div><span>{mode === "intraday" ? "当日累计成交额" : "全市场成交额"}</span><strong>{amount(regime?.total_amount)}</strong></div>
-            <div><span>涨跌幅中位数</span><strong className={tone(regime?.median_pct_change)}>{regime ? `${Number(regime.median_pct_change) > 0 ? "+" : ""}${Number(regime.median_pct_change).toFixed(2)}%` : "—"}</strong></div>
-            <div><span>评分覆盖</span><strong>{ratioPercent(regime?.score_coverage)}</strong></div>
-          </div>
-          <div className="quant-regime-components" aria-label="市场温度分项贡献">
-            {regime?.components.map((component) => {
-              const score = component.score === null ? 0 : Number(component.score);
-              return (
-                <article data-available={component.available} key={component.key}>
-                  <div><span>{component.label}</span><strong>{component.available ? `${score.toFixed(1)}分` : "未纳入"}</strong></div>
-                  <i><b style={{ width: `${Math.max(0, Math.min(100, score))}%` }} /></i>
-                  <em>{component.evidence}</em>
-                </article>
-              );
-            })}
-            {!regime && <div className="quant-alert-empty">等待市场温度分项证据</div>}
-          </div>
-          <p className="quant-evidence-boundary">
-            {fallback
-              ? "盘中快照不可用 · 已明确回退收盘权威口径"
-              : mode === "intraday"
-                ? `通达信盘中实时参考 · 交易日 ${regime?.trade_date ?? "—"} · 只参与人工执行核验`
-                : "收盘权威口径 · 用于研究、回测与正式报告"}
-          </p>
         </article>
 
         <article className="quant-risk-card">
@@ -1543,6 +1635,7 @@ export function MarketOperationsPanel({
                   key={`${item.action_code}-${item.ts_code}`}
                   onClick={() => {
                     setSelectedManualAction(item);
+                    setSelectedTrialMember(undefined);
                     setManualDialog("TRADE");
                   }}
                   type="button"

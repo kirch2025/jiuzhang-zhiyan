@@ -1,4 +1,3 @@
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -56,11 +55,14 @@ from .auth_service import (
     UserConflictError,
 )
 from .automation_scheduler import daily_sync_scheduler
-from .backtest_center_service import BacktestCenterService
 from .broker_execution_service import (
     BrokerExecutionConfig,
     BrokerExecutionError,
     BrokerExecutionService,
+)
+from .company_geography_service import (
+    CompanyGeographyError,
+    CompanyGeographyService,
 )
 from .config_store import ConfigStoreError, EncryptedBootstrapStore
 from .cross_asset_service import (
@@ -115,7 +117,11 @@ from .linear_model_service import (
     LinearModelConfig,
     LinearModelError,
 )
-from .manual_trading_service import ManualTradingError, ManualTradingService
+from .manual_trading_service import (
+    ManualTradingError,
+    ManualTradingService,
+    invalidate_manual_overview_cache,
+)
 from .market_dragon_tiger_service import (
     MarketDragonTigerError,
     load_market_dragon_tiger,
@@ -130,17 +136,15 @@ from .market_research_context import (
     index_correlations,
     verified_dividend_events,
 )
-from .market_technical_breadth_service import (
-    MarketTechnicalBreadthError,
-    MarketTechnicalBreadthService,
-)
 from .migrations import MigrationError, apply_migrations
+from .model_evidence_router import router as model_evidence_router
 from .model_horizon_stability_service import (
     ModelHorizonStabilityError,
     ModelHorizonStabilityService,
 )
 from .model_research_service import ModelResearchError, ModelResearchService
-from .observability import RequestContextMiddleware
+from .observability import RequestContextMiddleware, request_id_context
+from .operational_read_model_router import router as operational_read_model_router
 from .portfolio_nav_service import (
     PortfolioNavConfig,
     PortfolioNavError,
@@ -158,7 +162,6 @@ from .risk_monitor_service import (
 )
 from .schemas import (
     AdjustmentFactorSeriesResponse,
-    BacktestCenterReadinessState,
     BrokerExecutionCorporateActionItem,
     BrokerExecutionCorporateActionResponse,
     BrokerExecutionDailyItem,
@@ -171,6 +174,7 @@ from .schemas import (
     BrokerExecutionRequest,
     BrokerExecutionRunState,
     BrokerRecommendationBoardState,
+    CompanyGeographyState,
     CrossAssetOverviewState,
     DailyBackfillRequest,
     DailySeriesResponse,
@@ -178,7 +182,6 @@ from .schemas import (
     DailyWorkflowRequest,
     DataBatchState,
     DataCoverageAudit,
-    DataOverviewState,
     DataQualityIssueState,
     DataQualityIssueSummaryItem,
     DividendBackfillRequest,
@@ -262,7 +265,6 @@ from .schemas import (
     MarketHeatmapState,
     MarketIndexTickerState,
     MarketRegimeState,
-    MarketTechnicalBreadthState,
     ModelHorizonStabilityState,
     ModelResearchControlUpdate,
     ModelResearchOperationsState,
@@ -291,6 +293,8 @@ from .schemas import (
     RiskMonitorOverviewState,
     RiskMonitorRequest,
     RiskMonitorRunState,
+    RiskMonitorTerminalPositionEvidenceItem,
+    RiskMonitorTerminalPositionEvidenceResponse,
     ScoreStabilityConstituentItem,
     ScoreStabilityConstituentResponse,
     ScoreStabilityMetricItem,
@@ -299,6 +303,9 @@ from .schemas import (
     ScoreStabilityRebalanceResponse,
     ScoreStabilityRequest,
     ScoreStabilityRunState,
+    ScreenerAiReviewAttemptState,
+    ScreenerAiReviewRequest,
+    ScreenerAiReviewState,
     ScreenerConfigurationState,
     ScreenerEvaluationRequest,
     ScreenerEvaluationState,
@@ -353,6 +360,10 @@ from .score_stability_service import (
     ScoreStabilityError,
     ScoreStabilityService,
 )
+from .screener_ai_review_service import (
+    ScreenerAiReviewError,
+    ScreenerAiReviewService,
+)
 from .screener_service import ScreenerError, ScreenerService
 from .security_ai_service import SecurityAiService
 from .security_chip_service import (
@@ -360,6 +371,8 @@ from .security_chip_service import (
     fetch_security_chip_history,
     unavailable_chip_state,
 )
+from .security_headers import SecurityHeadersMiddleware
+from .security_policy import secure_cookies_enabled, validate_startup_security
 from .security_radar_service import load_security_research_radar
 from .security_technical_service import build_security_technical_position
 from .shareholder_structure_service import (
@@ -395,6 +408,7 @@ from .turnover_control_service import (
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    validate_startup_security()
     daily_sync_scheduler.start()
     intraday_market_scheduler.start()
     try:
@@ -424,16 +438,18 @@ app.add_middleware(AccessBoundaryMiddleware)
 app.add_middleware(AuditTrailMiddleware)
 app.add_middleware(AuthenticationMiddleware)
 app.add_middleware(RequestContextMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
+app.include_router(model_evidence_router)
+app.include_router(operational_read_model_router)
 app.include_router(system_settings_router)
 
 market_index_service = MarketIndexService()
 market_heatmap_service = MarketHeatmapService()
-backtest_center_service = BacktestCenterService()
+company_geography_service = CompanyGeographyService()
 model_research_service = ModelResearchService()
 model_horizon_stability_service = ModelHorizonStabilityService()
 industry_leader_observation_service = IndustryLeaderObservationService()
 market_regime_service = MarketRegimeService()
-market_technical_breadth_service = MarketTechnicalBreadthService()
 
 
 def get_audit_service() -> PlatformAuditService:
@@ -445,7 +461,7 @@ def get_auth_service() -> AuthService:
 
 
 def secure_cookies() -> bool:
-    return os.getenv("JIUZHANG_SECURE_COOKIES", "false").lower() in {"1", "true", "yes"}
+    return secure_cookies_enabled()
 
 
 def require_admin(request: Request) -> AuthPrincipal:
@@ -966,22 +982,6 @@ def sync_job_state(
     return SyncJobState.model_validate(job)
 
 
-@app.get("/api/v1/data/overview", response_model=DataOverviewState)
-def data_overview(
-    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
-) -> DataOverviewState:
-    try:
-        with open_database(store) as connection:
-            apply_migrations(connection)
-            overview = DataRepository(connection).overview()
-    except (DatabaseUnavailableError, MigrationError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-    return DataOverviewState(schema_ready=True, **overview)
-
-
 @app.get(
     "/api/v1/market/indices/realtime",
     response_model=MarketIndexTickerState,
@@ -1059,20 +1059,6 @@ def intraday_timeseries_readiness(
             ),
         }
     )
-
-
-@app.get(
-    "/api/v1/backtests/readiness",
-    response_model=BacktestCenterReadinessState,
-)
-def backtest_center_readiness() -> BacktestCenterReadinessState:
-    try:
-        return BacktestCenterReadinessState.model_validate(backtest_center_service.readiness())
-    except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="回测中心权威输入与策略契约暂不可用",
-        ) from exc
 
 
 @app.get(
@@ -1255,7 +1241,7 @@ def intraday_market_state(
     except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="盘中市场实时参考暂不可用",
+            detail="分钟级盘中市场参考暂不可用",
         ) from exc
 
 
@@ -1345,7 +1331,7 @@ def intraday_security_snapshot(
     except (DatabaseUnavailableError, MigrationError, psycopg.Error) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="证券盘中实时参考暂不可用",
+            detail="证券分钟级盘中参考暂不可用",
         ) from exc
 
 
@@ -1401,6 +1387,33 @@ def market_heatmap(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="市场热力图权威数据暂不可用",
+        ) from exc
+
+
+@app.get(
+    "/api/v1/market/company-geography",
+    response_model=CompanyGeographyState,
+)
+def market_company_geography(
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> CompanyGeographyState:
+    try:
+
+        def load_rows() -> list[dict[str, Any]]:
+            with open_database(store) as connection:
+                apply_migrations(connection)
+                return DataRepository(connection).company_geography_rows()
+
+        return company_geography_service.snapshot(load_rows)
+    except (
+        CompanyGeographyError,
+        DatabaseUnavailableError,
+        MigrationError,
+        psycopg.Error,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="上市公司地域分布暂不可用",
         ) from exc
 
 
@@ -1547,36 +1560,6 @@ def market_capital_flow(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="行业与概念资金流向证据暂不可用",
-        ) from exc
-
-
-@app.get(
-    "/api/v1/market/technical-breadth",
-    response_model=MarketTechnicalBreadthState,
-)
-def market_technical_breadth(
-    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
-) -> MarketTechnicalBreadthState:
-    try:
-        with open_database(store) as connection:
-            apply_migrations(connection)
-            repository = DataRepository(connection)
-            heatmap = market_heatmap_service.snapshot(repository.market_heatmap_rows)
-            return market_technical_breadth_service.snapshot(
-                heatmap.trade_date,
-                lambda: repository.market_kdj_rows(heatmap.trade_date),
-                lambda: repository.market_bollinger_industry_rows(heatmap.trade_date),
-            )
-    except (
-        DatabaseUnavailableError,
-        MarketHeatmapError,
-        MarketTechnicalBreadthError,
-        MigrationError,
-        psycopg.Error,
-    ) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="市场技术广度权威数据暂不可用",
         ) from exc
 
 
@@ -2503,6 +2486,15 @@ def evaluate_screener(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "screener_internal_error",
+                "message": "智能选股系统执行异常，请按请求编号核查运行日志",
+                "request_id": request_id_context.get(),
+            },
+        ) from exc
     return ScreenerEvaluationState.model_validate(result)
 
 
@@ -2527,6 +2519,93 @@ def screener_financial_quality(
             detail=str(exc),
         ) from exc
     return ScreenerFinancialQualityState.model_validate(result)
+
+
+@app.get(
+    "/api/v1/screener/evaluations/{run_id}/ai-review",
+    response_model=ScreenerAiReviewState,
+)
+def latest_screener_ai_review(
+    run_id: UUID,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> ScreenerAiReviewState:
+    try:
+        result = ScreenerAiReviewService(store=store).latest(run_id)
+    except (
+        ConfigStoreError,
+        DatabaseUnavailableError,
+        MigrationError,
+        ScreenerAiReviewError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="当前候选池尚无AI二次复核结果",
+        )
+    return result
+
+
+@app.get(
+    "/api/v1/screener/evaluations/{run_id}/ai-review/status",
+    response_model=ScreenerAiReviewAttemptState,
+)
+def screener_ai_review_status(
+    run_id: UUID,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> ScreenerAiReviewAttemptState:
+    try:
+        return ScreenerAiReviewService(store=store).status(run_id)
+    except (
+        ConfigStoreError,
+        DatabaseUnavailableError,
+        MigrationError,
+        ScreenerAiReviewError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+@app.post(
+    "/api/v1/screener/evaluations/{run_id}/ai-review",
+    response_model=ScreenerAiReviewState,
+)
+def generate_screener_ai_review(
+    run_id: UUID,
+    payload: ScreenerAiReviewRequest,
+    request: Request,
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> ScreenerAiReviewState:
+    try:
+        result = ScreenerAiReviewService(store=store).generate(run_id, payload)
+        request.state.audit_target_id = str(result.id)
+        request.state.audit_model_version = result.model_id
+        request.state.audit_data_cutoff = result.factor_trade_date
+        request.state.audit_detail = {
+            "screener_run_id": str(result.screener_run_id),
+            "prompt_version": result.prompt_version,
+            "target_count": result.target_count,
+            "retained_count": result.retained_count,
+            "regenerated": payload.regenerate,
+            "policy_evidence_status": result.policy_evidence_status,
+            "automatic_execution_allowed": False,
+        }
+        return result
+    except (
+        ConfigStoreError,
+        DatabaseUnavailableError,
+        MigrationError,
+        ScreenerAiReviewError,
+    ) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
 
 
 @app.get("/api/v1/factors/overview", response_model=FactorOverviewState)
@@ -4067,6 +4146,7 @@ def initialize_manual_trading_account(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+    invalidate_manual_overview_cache()
     return ManualAccountOverviewState.model_validate(result)
 
 
@@ -4107,6 +4187,7 @@ def confirm_manual_account_daily_cash(
         )
     except (ManualTradingError, DatabaseUnavailableError, MigrationError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    invalidate_manual_overview_cache()
     return ManualDailyCashConfirmationState.model_validate(result)
 
 
@@ -4128,6 +4209,7 @@ def freeze_manual_account_daily_candidates(
         )
     except (ManualTradingError, DatabaseUnavailableError, MigrationError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    invalidate_manual_overview_cache()
     return ManualDailyCandidateFreezeState.model_validate(result)
 
 
@@ -4183,6 +4265,7 @@ def manual_trading_precheck(
             quote_snapshot=quote,
             research_template_code=payload.research_template_code,
             research_observation_run_id=payload.research_observation_run_id,
+            model_trial_plan_id=payload.model_trial_plan_id,
         )
     except (
         ManualTradingError,
@@ -4193,6 +4276,7 @@ def manual_trading_precheck(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+    invalidate_manual_overview_cache()
     return ManualPretradeCheckState.model_validate(result)
 
 
@@ -4251,6 +4335,7 @@ def record_manual_broker_fill(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+    invalidate_manual_overview_cache()
     return ManualTradeFillState.model_validate(result)
 
 
@@ -4282,6 +4367,7 @@ def record_manual_account_cash_flow(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+    invalidate_manual_overview_cache()
     return ManualCashFlowState.model_validate(result)
 
 
@@ -4331,6 +4417,7 @@ def record_manual_broker_statement_line(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+    invalidate_manual_overview_cache()
     return ManualBrokerReconciliationState.model_validate(result)
 
 
@@ -4838,6 +4925,33 @@ def risk_monitor_alert_summary(
         ) from exc
     return RiskMonitorAlertSummaryResponse(
         items=[RiskMonitorAlertSummaryItem.model_validate(item) for item in items]
+    )
+
+
+@app.get(
+    "/api/v1/models/risk-monitor/terminal-position-evidence",
+    response_model=RiskMonitorTerminalPositionEvidenceResponse,
+)
+def risk_monitor_terminal_position_evidence(
+    store: Annotated[EncryptedBootstrapStore, Depends(get_store)],
+) -> RiskMonitorTerminalPositionEvidenceResponse:
+    try:
+        with open_database(store) as connection:
+            apply_migrations(connection)
+            repository = DataRepository(connection)
+            overview = repository.risk_monitor_overview()
+            items = repository.risk_monitor_terminal_position_evidence()
+    except (DatabaseUnavailableError, MigrationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    return RiskMonitorTerminalPositionEvidenceResponse(
+        trade_date=overview.get("latest_trade_date"),
+        items=[
+            RiskMonitorTerminalPositionEvidenceItem.model_validate(item)
+            for item in items
+        ],
     )
 
 

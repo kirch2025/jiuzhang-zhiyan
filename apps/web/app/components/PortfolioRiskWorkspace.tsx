@@ -50,6 +50,10 @@ type Overview = {
   latest_top10_weight: string | null;
   latest_factor_coverage_weight: string | null;
   latest_alert_count: number;
+  latest_zero_recovery_stress_nav: string | null;
+  latest_governed_nav: string | null;
+  latest_valuation_status: "complete" | "stale_mark" | "terminal_unresolved" | null;
+  latest_terminal_unresolved_count: number;
   completed_at: string | null;
   result_boundary: string;
 };
@@ -86,6 +90,47 @@ type Alert = {
   actual_value: string;
   threshold_description: string;
   observation_regime: "historical_baseline" | "forward_observation";
+};
+
+type AlertSummary = {
+  alert_code: string;
+  severity: "warning" | "critical";
+  alert_count: number;
+  first_trade_date: string;
+  latest_trade_date: string;
+};
+
+type TerminalPositionEvidence = {
+  trade_date: string;
+  ts_code: string;
+  name: string;
+  acquired_trade_date: string;
+  share_quantity: string;
+  pending_share_quantity: string;
+  mark_status: "terminal_unresolved";
+  last_observed_trade_date: string;
+  raw_close_used: string;
+  observable_market_value: string;
+  stress_market_value: string;
+  observable_weight: string | null;
+  successor_market: string | null;
+  successor_code: string | null;
+  successor_name: string | null;
+  successor_first_trade_date: string | null;
+  mapping_status: "identified" | "verified" | "rejected" | null;
+  share_conversion_status: "pending" | "verified" | "not_applicable" | null;
+  price_evidence_status: "pending" | "available" | "unavailable" | null;
+  valuation_policy: "not_applied" | "observable_mark" | "resolved_exit" | null;
+  automatic_valuation_allowed: boolean;
+  evidence_available_date: string | null;
+  official_evidence: Array<Record<string, unknown>>;
+  evidence_note: string | null;
+};
+
+type TerminalPositionEvidenceResponse = {
+  trade_date: string | null;
+  items: TerminalPositionEvidence[];
+  result_boundary: string;
 };
 
 type RunState = {
@@ -205,6 +250,42 @@ function compactNav(value: string | null | undefined) {
   return parsed >= 100_000_000
     ? `${(parsed / 100_000_000).toFixed(2)}亿`
     : `${(parsed / 10_000).toFixed(1)}万`;
+}
+
+function cny(value: string | null | undefined) {
+  if (value === null || value === undefined) return "—";
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? `¥${parsed.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}` : "—";
+}
+
+function alertActual(alert: Alert) {
+  if (alert.metric_name === "terminal_unresolved_count") return `${Number(alert.actual_value).toFixed(0)}只`;
+  if (
+    alert.metric_name.includes("annualized")
+    || alert.metric_name === "drawdown"
+    || alert.metric_name.endsWith("_weight")
+  ) return percentage(alert.actual_value);
+  return decimal(alert.actual_value);
+}
+
+function alertThreshold(alert: Alert) {
+  const labels: Record<string, string> = {
+    terminal_unresolved: "应为0只",
+    factor_coverage_low: "覆盖率应不低于95%",
+    drawdown_20pct: "回撤应高于-20%",
+    volatility_20_high: "年化波动应不高于30%",
+    tracking_error_60_high: "年化跟踪误差应不高于25%",
+    beta_60_outside_band: "允许区间0.70—1.30",
+    maximum_security_weight_high: "单券权重应不高于5%",
+    top10_weight_high: "前十权重应不高于20%",
+    cash_weight_high: "现金权重应不高于25%",
+    momentum_20_exposure_high: "绝对暴露应不高于0.50",
+    reversal_5_exposure_high: "绝对暴露应不高于0.50",
+    volatility_20_exposure_high: "绝对暴露应不高于0.50",
+    liquidity_20_exposure_high: "绝对暴露应不高于0.50",
+    size_log_mv_exposure_high: "绝对暴露应不高于0.50",
+  };
+  return labels[alert.alert_code] ?? alert.threshold_description;
 }
 
 function chartPalette() {
@@ -338,6 +419,8 @@ export function PortfolioRiskWorkspace() {
   const [manualAccount, setManualAccount] = useState<ManualAccountOverview>();
   const [days, setDays] = useState<Daily[]>([]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [alertSummaries, setAlertSummaries] = useState<AlertSummary[]>([]);
+  const [terminalEvidence, setTerminalEvidence] = useState<TerminalPositionEvidenceResponse>();
   const [message, setMessage] = useState("正在装载组合风险证据");
   const [busy, setBusy] = useState(false);
   const [horizon, setHorizon] = useState<Horizon>("252");
@@ -363,19 +446,25 @@ export function PortfolioRiskWorkspace() {
         setRun(undefined);
         setDays([]);
         setAlerts([]);
+        setAlertSummaries([]);
+        setTerminalEvidence(undefined);
         setMessage("暂无通过治理门禁的组合风险快照");
         return;
       }
-      const [dailyResponse, alertsResponse, runResponse] = await Promise.all([
+      const [dailyResponse, alertsResponse, summaryResponse, terminalResponse, runResponse] = await Promise.all([
         authFetch(`${API}/daily?limit=2000`),
         authFetch(`${API}/alerts?limit=100`),
+        authFetch(`${API}/alert-summary`),
+        authFetch(`${API}/terminal-position-evidence`),
         authFetch(`${API}/runs/${current.run_id}`),
       ]);
-      if (![dailyResponse, alertsResponse, runResponse].every((response) => response.ok)) {
+      if (![dailyResponse, alertsResponse, summaryResponse, terminalResponse, runResponse].every((response) => response.ok)) {
         throw new Error("组合风险证据链不完整");
       }
       setDays(((await dailyResponse.json()) as { items: Daily[] }).items);
       setAlerts(((await alertsResponse.json()) as { items: Alert[] }).items);
+      setAlertSummaries(((await summaryResponse.json()) as { items: AlertSummary[] }).items);
+      setTerminalEvidence((await terminalResponse.json()) as TerminalPositionEvidenceResponse);
       setRun((await runResponse.json()) as RunState);
       setMessage(current.governance_status === "forward_monitoring" ? "固定管线前瞻监控中" : "历史风险基线已验收");
     } catch (error: unknown) {
@@ -400,6 +489,11 @@ export function PortfolioRiskWorkspace() {
     () => alerts.filter((alert) => alert.trade_date === overview?.latest_trade_date),
     [alerts, overview?.latest_trade_date],
   );
+  const alertSummaryByCode = useMemo(
+    () => new Map(alertSummaries.map((summary) => [summary.alert_code, summary])),
+    [alertSummaries],
+  );
+  const criticalAlertCount = latestAlerts.filter((item) => item.severity === "critical").length;
   const scenarioEvidence = useMemo(() => {
     if (scenario !== "covid_2020") return null;
     const window = days.filter((day) => day.trade_date >= "2020-02-04" && day.trade_date <= "2020-03-31");
@@ -436,9 +530,10 @@ export function PortfolioRiskWorkspace() {
     <AppShell active="组合与风险">
       <main className="portfolio-risk-workspace institutional-workspace">
         <ResearchPageHeader
+          showModelEvidence
           code={`PORTFOLIO RISK CONTROL · ${overview?.model_version ?? "EVIDENCE PENDING"}`}
           title="组合与风险"
-          description="将组合净值、暴露、集中度、风险告警和计算血缘统一到同一历史时点的动态分析驾驶舱"
+          description="研究参考组合风险、自动仿真与人工实操账户严格隔离；最后可观察标记、压力估值和正式治理净值分别呈现"
           status={message}
           detail={overview?.latest_available_date ? `证据可用至 ${overview.latest_available_date}` : "等待可信组合证据"}
           action={<button className="header-inline-refresh" type="button" onClick={() => void load()} disabled={busy}>{busy ? "核验中" : "刷新证据"}</button>}
@@ -453,7 +548,7 @@ export function PortfolioRiskWorkspace() {
           items={[
             {
               label: "组合证据",
-              value: overview?.run_id ? "受控账户已绑定" : "等待受控组合",
+              value: overview?.run_id ? "研究参考账户已绑定" : "等待受控组合",
               detail: overview?.model_version ?? "无计算版本",
               tone: overview?.run_id ? "ready" : "blocked",
             },
@@ -470,9 +565,9 @@ export function PortfolioRiskWorkspace() {
               tone: overview?.latest_drawdown === null || overview?.latest_drawdown === undefined ? "watch" : "accent",
             },
             {
-              label: "风险告警",
+              label: "研究组合告警",
               value: `${overview?.latest_alert_count ?? 0}项`,
-              detail: `${latestAlerts.filter((item) => item.severity === "critical").length}项严重`,
+              detail: `${criticalAlertCount}项严重 · 人工账户独立`,
               tone: latestAlerts.some((item) => item.severity === "critical") ? "blocked" : latestAlerts.length ? "watch" : "ready",
             },
             {
@@ -492,7 +587,7 @@ export function PortfolioRiskWorkspace() {
         </nav>
 
         <section className="portfolio-risk-boundary" id="portfolio-overview" role="status">
-          <strong>{overview?.readiness_passed ? "已验证风险证据" : "风险结果未通过门禁"}</strong>
+          <strong>{overview?.readiness_passed ? criticalAlertCount ? "证据链已验证 · 风险未放行" : "证据链已验证" : "风险结果未通过门禁"}</strong>
           <span>{overview?.result_boundary ?? "只有持仓、价格、计算版本与质量状态完整对齐后，结果才进入分析层。"}</span>
         </section>
 
@@ -509,11 +604,12 @@ export function PortfolioRiskWorkspace() {
           </section>
         ) : (
           <>
-            <section className="portfolio-decision-strip">
-              <article><span>组合估值</span><strong>{compactNav(overview.latest_observable_nav)}</strong><em>{overview.latest_trade_date}</em></article>
+            <section className="portfolio-decision-strip is-valuation-split">
+              <article className="is-governed"><span>正式治理净值</span><strong>{overview.latest_governed_nav === null ? "未生成" : compactNav(overview.latest_governed_nav)}</strong><em>{overview.latest_valuation_status === "terminal_unresolved" ? "终端回收未知期间锁定" : overview.latest_trade_date}</em></article>
+              <article><span>最后可观察标记</span><strong>{compactNav(overview.latest_observable_nav)}</strong><em>不可成交价 · 仅诊断</em></article>
+              <article><span>零回收压力估值</span><strong>{compactNav(overview.latest_zero_recovery_stress_nav)}</strong><em>压力情景 · 非实际收益</em></article>
               <article><span>当前回撤</span><strong>{percentage(overview.latest_drawdown)}</strong><em>历史高水位口径</em></article>
-              <article><span>20日波动</span><strong>{percentage(overview.latest_volatility_20_annualized)}</strong><em>年化 √252</em></article>
-              <article><span>最新告警</span><strong>{overview.latest_alert_count}</strong><em>{latestAlerts.filter((item) => item.severity === "critical").length} 项严重</em></article>
+              <article><span>研究组合告警</span><strong>{overview.latest_alert_count}</strong><em>{criticalAlertCount} 项严重</em></article>
               <article><span>因子覆盖</span><strong>{percentage(overview.latest_factor_coverage_weight)}</strong><em>{overview.factor_coverage_pass_day_count}日通过</em></article>
             </section>
 
@@ -534,7 +630,7 @@ export function PortfolioRiskWorkspace() {
                     <small>{advancement?.actual_ready_end ?? "等待权威交易日"}</small>
                   </article>
                   <article className="portfolio-account-card is-manual" role="listitem">
-                    <header><span><i className={manualAccount?.initialized ? "is-green" : "is-amber"} />20万元人工实操账户</span><em>{manualAccount?.account?.lifecycle_status === "active" ? "人工运行中" : "等待初始化"}</em></header>
+                    <header><span><i className={manualAccount?.initialized ? "is-green" : "is-amber"} />人工实操账户</span><em>{manualAccount?.account?.lifecycle_status === "active" ? "人工运行中" : "等待初始化"}</em></header>
                     <strong>{manualAccount?.initialized ? `${manualAccount.position_count}只持仓 / ${manualAccount.fill_count}笔成交` : "尚未初始化"}</strong>
                     <p>系统提供信号、门禁和对照，实际委托与成交回报始终由人工完成。</p>
                     <small>{manualAccount?.account?.start_trade_date ?? "—"}</small>
@@ -595,15 +691,63 @@ export function PortfolioRiskWorkspace() {
               <article className="portfolio-panel portfolio-action-card" id="portfolio-alerts">
                 <div className="portfolio-panel-title"><div><span>ACTIONABLE RISK</span><h2>处置与告警</h2></div><em>{latestAlerts.length}项当前告警</em></div>
                 <div className="portfolio-alert-list">
-                  {latestAlerts.slice(0, 4).map((alert) => <div key={`${alert.trade_date}-${alert.alert_code}`} className={`is-${alert.severity}`}><span>{alert.severity === "critical" ? "严重" : "观察"}</span><strong>{alertNames[alert.alert_code] ?? alert.metric_name}</strong><small>{alert.threshold_description}</small></div>)}
+                  {latestAlerts.map((alert) => <div key={`${alert.trade_date}-${alert.alert_code}`} className={`is-${alert.severity}`}><span>{alert.severity === "critical" ? "严重" : "观察"}</span><strong>{alertNames[alert.alert_code] ?? alert.metric_name}</strong><small>{alertActual(alert)} · {alertThreshold(alert)}</small></div>)}
                   {!latestAlerts.length && <p>最新交易日没有风险告警，仍需持续监控。</p>}
                 </div>
-                <button type="button" className={latestAlerts.length ? "portfolio-action-button is-alert" : "portfolio-action-button"} onClick={() => document.getElementById("portfolio-diagnostics")?.scrollIntoView({ behavior: "smooth" })}>{latestAlerts.length ? "查看完整风险诊断" : "查看风险证据"}</button>
-                  <small>仿真账户可自动再平衡；人工实操账户不自动再平衡、不自动下单，任何委托仍需门禁、人工确认和外部券商操作。</small>
+                <button type="button" className={latestAlerts.length ? "portfolio-action-button is-alert" : "portfolio-action-button"} onClick={() => document.getElementById("portfolio-diagnostics")?.scrollIntoView({ behavior: "smooth" })}>{latestAlerts.length ? "定位完整告警台账" : "查看风险证据"}</button>
+                <small>以上均为研究参考组合告警；人工实操账户不自动再平衡、不自动下单。</small>
               </article>
             </section>
 
-            <section className="portfolio-analysis-grid" id="portfolio-diagnostics">
+            <section className="portfolio-panel portfolio-alert-ledger" id="portfolio-diagnostics">
+              <div className="portfolio-panel-title"><div><span>REFERENCE ACCOUNT ALERT LEDGER</span><h2>研究参考组合完整告警台账</h2></div><em>{overview.latest_trade_date} · {latestAlerts.length}项</em></div>
+              <div className="portfolio-alert-ledger-grid">
+                {latestAlerts.map((alert) => {
+                  const summary = alertSummaryByCode.get(alert.alert_code);
+                  return <article key={`ledger-${alert.trade_date}-${alert.alert_code}`} className={`is-${alert.severity}`}>
+                    <header><span>{alert.severity === "critical" ? "CRITICAL · 严重" : "WATCH · 观察"}</span><em>{alert.observation_regime === "forward_observation" ? "前瞻观测" : "历史基线"}</em></header>
+                    <strong>{alertNames[alert.alert_code] ?? alert.metric_name}</strong>
+                    <dl>
+                      <div><dt>实际值</dt><dd>{alertActual(alert)}</dd></div>
+                      <div><dt>预注册阈值</dt><dd>{alertThreshold(alert)}</dd></div>
+                      <div><dt>历史触发</dt><dd>{summary ? `${summary.alert_count.toLocaleString("zh-CN")}日` : "—"}</dd></div>
+                    </dl>
+                    <p>{summary ? `首次 ${summary.first_trade_date} · 最近 ${summary.latest_trade_date}` : `观测日 ${alert.trade_date}`}</p>
+                  </article>;
+                })}
+              </div>
+              <footer>阈值来自冻结的 jz-forward-risk-monitor-v1.7.0；结果用于诊断结构性暴露，不因当前告警结果事后调宽。</footer>
+            </section>
+
+            {terminalEvidence?.items.length ? <section className="portfolio-panel portfolio-terminal-evidence">
+              <div className="portfolio-panel-title"><div><span>TERMINAL POSITION EVIDENCE</span><h2>终端持仓处置与后续证券映射</h2></div><em>{terminalEvidence.items.length}只未解决</em></div>
+              <div className="portfolio-terminal-position-list">
+                {terminalEvidence.items.map((item) => <article key={`${item.ts_code}-${item.acquired_trade_date}`}>
+                  <header><div><span>{item.ts_code}</span><strong>{item.name}</strong></div><em>严重告警保留</em></header>
+                  <div className="portfolio-terminal-metrics">
+                    <p><span>研究持仓</span><strong>{Number(item.share_quantity).toLocaleString("zh-CN")}股</strong><small>取得 {item.acquired_trade_date}</small></p>
+                    <p><span>最后可观察</span><strong>{cny(item.observable_market_value)}</strong><small>{item.last_observed_trade_date} · ¥{Number(item.raw_close_used).toFixed(2)}</small></p>
+                    <p><span>零回收压力</span><strong>{cny(item.stress_market_value)}</strong><small>压力情景，不是实际回款</small></p>
+                    <p><span>参考组合占比</span><strong>{percentage(item.observable_weight)}</strong><small>最后可观察口径</small></p>
+                  </div>
+                  <div className="portfolio-successor-evidence">
+                    <div><span>后续证券身份</span><strong>{item.successor_code ? `${item.successor_code} · ${item.successor_name ?? "待命名"}` : "尚未识别"}</strong><small>{item.successor_market ?? "未知市场"}{item.successor_first_trade_date ? ` · ${item.successor_first_trade_date}起` : ""}</small></div>
+                    <div><span>股份转换</span><strong>{item.share_conversion_status === "verified" ? "已核验" : "待核验"}</strong><small>未核验前不继承持仓数量</small></div>
+                    <div><span>行情证据</span><strong>{item.price_evidence_status === "available" ? "已接入" : "待接入"}</strong><small>未接入前不生成后续估值</small></div>
+                    <div><span>自动估值</span><strong>{item.automatic_valuation_allowed ? "已授权" : "关闭"}</strong><small>{item.valuation_policy === "not_applied" ? "未应用后续价格" : item.valuation_policy}</small></div>
+                  </div>
+                  <p className="portfolio-terminal-note">{item.evidence_note ?? terminalEvidence.result_boundary}</p>
+                  <div className="portfolio-terminal-sources">{item.official_evidence.map((evidence, index) => {
+                    const href = typeof evidence.url === "string" ? evidence.url : undefined;
+                    const evidenceType = evidence.evidence_type === "szse_delisting" ? "深交所终止上市" : evidence.evidence_type === "neeq_successor_identity" ? "全国股转后续身份" : `官方证据${index + 1}`;
+                    return href ? <a key={href} href={href} target="_blank" rel="noreferrer">{evidenceType}</a> : null;
+                  })}</div>
+                </article>)}
+              </div>
+              <footer>{terminalEvidence.result_boundary}</footer>
+            </section> : null}
+
+            <section className="portfolio-analysis-grid" id="portfolio-metrics">
               <article className="portfolio-panel portfolio-metric-panel">
                 <div className="portfolio-panel-title"><div><span>SELECTED METRICS</span><h2>已选风险指标</h2></div><em>{metrics.length}项</em></div>
                 <div className="portfolio-metric-grid">{metrics.map((metric) => <div key={metric}><span>{metricValues[metric][0]}</span><strong>{metricValues[metric][1]}</strong></div>)}</div>

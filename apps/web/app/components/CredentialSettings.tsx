@@ -16,6 +16,40 @@ const sourceNames: Record<SourceId, string> = {
 
 type ConfigurationHealth = "ready" | "pending" | "unavailable";
 
+type AiProviderPreset = {
+  id: string;
+  name: string;
+  base_url: string;
+  default_model: string;
+  model_examples: string[];
+  protocol: "openai_compatible";
+  note: string;
+  custom_endpoint: boolean;
+};
+
+const fallbackAiProviders: AiProviderPreset[] = [
+  {
+    id: "mimo",
+    name: "Xiaomi MiMo",
+    base_url: "https://token-plan-cn.xiaomimimo.com/v1",
+    default_model: "mimo-v2.5-pro",
+    model_examples: ["mimo-v2.5-pro", "mimo-v2.5"],
+    protocol: "openai_compatible",
+    note: "MiMo OpenAI兼容端点",
+    custom_endpoint: false,
+  },
+  {
+    id: "custom",
+    name: "自定义兼容服务",
+    base_url: "http://127.0.0.1:11434/v1",
+    default_model: "",
+    model_examples: [],
+    protocol: "openai_compatible",
+    note: "任意OpenAI Chat Completions兼容端点",
+    custom_endpoint: true,
+  },
+];
+
 export function DataSourcesSettings({
   onConfiguredChange,
 }: {
@@ -266,31 +300,53 @@ export function AiModelSettings({
 }: {
   onConfiguredChange?: (state: ConfigurationHealth) => void;
 }) {
+  const [providers, setProviders] = useState<AiProviderPreset[]>(fallbackAiProviders);
+  const [provider, setProvider] = useState("mimo");
+  const [providerName, setProviderName] = useState("Xiaomi MiMo");
   const [baseUrl, setBaseUrl] = useState("https://token-plan-cn.xiaomimimo.com/v1");
   const [model, setModel] = useState("mimo-v2.5-pro");
   const [apiKey, setApiKey] = useState("");
   const [configured, setConfigured] = useState(false);
+  const [apiKeyConfigured, setApiKeyConfigured] = useState(false);
+  const [savedIdentity, setSavedIdentity] = useState({ provider: "", baseUrl: "" });
   const [state, setState] = useState<AsyncState>("loading");
-  const [message, setMessage] = useState("读取MiMo配置中…");
+  const [message, setMessage] = useState("读取AI模型配置中…");
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch(`${API_BASE}/ai-model`, { signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error("读取MiMo配置失败");
+    Promise.all([
+      fetch(`${API_BASE}/ai-model/providers`, { signal: controller.signal }).then(async (response) => {
+        if (!response.ok) throw new Error("读取AI供应商目录失败");
+        return (await response.json()) as AiProviderPreset[];
+      }),
+      fetch(`${API_BASE}/ai-model`, { signal: controller.signal }).then(async (response) => {
+        if (!response.ok) throw new Error("读取AI模型配置失败");
         return (await response.json()) as {
           configured: boolean;
+          provider?: string;
+          provider_name?: string;
           base_url?: string;
           model?: string;
+          api_key_configured?: boolean;
         };
-      })
-      .then((result) => {
+      }),
+    ])
+      .then(([providerCatalog, result]) => {
+        const nextProviders = providerCatalog.length ? providerCatalog : fallbackAiProviders;
+        const selectedProvider = result.provider ?? "mimo";
+        const preset = nextProviders.find((item) => item.id === selectedProvider) ?? nextProviders[0];
+        const nextBaseUrl = result.base_url ?? preset.base_url;
+        setProviders(nextProviders);
+        setProvider(selectedProvider);
+        setProviderName(result.provider_name ?? preset.name);
         setConfigured(result.configured);
+        setApiKeyConfigured(Boolean(result.api_key_configured));
+        setSavedIdentity({ provider: selectedProvider, baseUrl: nextBaseUrl });
         onConfiguredChange?.(result.configured ? "ready" : "pending");
-        setBaseUrl(result.base_url ?? "https://token-plan-cn.xiaomimimo.com/v1");
-        setModel(result.model ?? "mimo-v2.5-pro");
+        setBaseUrl(nextBaseUrl);
+        setModel(result.model ?? preset.default_model);
         setState("idle");
-        setMessage(result.configured ? "MiMo凭据已加密保存" : "尚未保存MiMo凭据");
+        setMessage(result.configured ? `${result.provider_name ?? preset.name}凭据已加密保存` : "尚未保存AI模型凭据");
       })
       .catch((error: unknown) => {
         if ((error as Error).name !== "AbortError") {
@@ -302,13 +358,40 @@ export function AiModelSettings({
     return () => controller.abort();
   }, [onConfiguredChange]);
 
-  const payload = { provider: "mimo", base_url: baseUrl.trim(), model: model.trim(), api_key: apiKey };
-  const readyToSubmit = baseUrl.startsWith("https://") && model.trim() && apiKey.length >= 16;
+  const selectedPreset = providers.find((item) => item.id === provider) ?? providers[0];
+  const normalizedBaseUrl = baseUrl.trim().replace(/\/$/, "");
+  const credentialReusable = apiKeyConfigured
+    && savedIdentity.provider === provider
+    && savedIdentity.baseUrl.replace(/\/$/, "") === normalizedBaseUrl;
+  const loopbackHttp = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(normalizedBaseUrl);
+  const endpointValid = normalizedBaseUrl.startsWith("https://") || loopbackHttp;
+  const payload = {
+    provider,
+    provider_name: providerName.trim(),
+    protocol: "openai_compatible",
+    base_url: normalizedBaseUrl,
+    model: model.trim(),
+    ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+  };
+  const readyToSubmit = Boolean(endpointValid && model.trim() && providerName.trim()
+    && (apiKey.trim() || credentialReusable || loopbackHttp));
+
+  const selectProvider = (providerId: string) => {
+    const preset = providers.find((item) => item.id === providerId);
+    if (!preset) return;
+    setProvider(providerId);
+    setProviderName(preset.name);
+    setBaseUrl(preset.base_url);
+    setModel(preset.default_model);
+    setApiKey("");
+    setState("idle");
+    setMessage(`${preset.name}预设已加载，请核对端点、模型ID和凭据。`);
+  };
 
   const testModel = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setState("testing");
-    setMessage("正在验证MiMo Token Plan连接…");
+    setMessage("正在验证供应商、凭据与模型；必要时执行一次最小推理…");
     try {
       const response = await authFetch(`${API_BASE}/ai-model/test`, {
         method: "POST",
@@ -316,31 +399,40 @@ export function AiModelSettings({
         body: JSON.stringify(payload),
       });
       const result = (await response.json()) as { ok?: boolean; message?: string; detail?: string };
-      if (!response.ok || !result.ok) throw new Error(result.detail ?? result.message ?? "MiMo验证失败");
+      if (!response.ok || !result.ok) throw new Error(result.detail ?? result.message ?? "AI模型验证失败");
       setState("success");
-      setMessage(result.message ?? "MiMo验证通过");
+      setMessage(result.message ?? "AI模型验证通过");
     } catch (error) {
       setState("error");
-      setMessage(error instanceof Error ? error.message : "MiMo验证失败");
+      setMessage(error instanceof Error ? error.message : "AI模型验证失败");
     }
   };
 
   const saveModel = async () => {
     setState("saving");
-    setMessage("正在加密保存MiMo配置…");
+    setMessage("正在加密保存AI模型配置…");
     try {
       const response = await authFetch(`${API_BASE}/ai-model`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const result = (await response.json()) as { configured?: boolean; detail?: string };
+      const result = (await response.json()) as {
+        configured?: boolean;
+        provider?: string;
+        provider_name?: string;
+        base_url?: string;
+        api_key_configured?: boolean;
+        detail?: string;
+      };
       if (!response.ok || !result.configured) throw new Error(result.detail ?? "保存失败");
       setConfigured(true);
+      setApiKeyConfigured(Boolean(result.api_key_configured));
+      setSavedIdentity({ provider: result.provider ?? provider, baseUrl: result.base_url ?? normalizedBaseUrl });
       onConfiguredChange?.("ready");
       setApiKey("");
       setState("success");
-      setMessage("MiMo API Key已加密保存，不会在页面回显");
+      setMessage(`${result.provider_name ?? providerName}配置已加密保存，API Key不会在页面或接口回显。`);
     } catch (error) {
       setState("error");
       setMessage(error instanceof Error ? error.message : "保存失败");
@@ -351,24 +443,48 @@ export function AiModelSettings({
     <>
       <div className="settings-content-header">
         <div>
-          <h2>小米MiMo模型</h2>
-          <p>使用OpenAI兼容协议接入Token Plan，API Key加密保存且不会回显。</p>
+          <h2>多供应商AI模型</h2>
+          <p>统一接入主流OpenAI兼容模型，供应商、端点和模型ID均可配置；原有MiMo配置自动兼容。</p>
         </div>
         <span className={`config-badge ${configured ? "ready" : ""}`}>
-          {configured ? "凭据已保存" : "未配置"}
+          {configured ? `${providerName}已启用` : "未配置"}
         </span>
       </div>
       <form className="settings-card ai-config-card" onSubmit={testModel}>
         <div className="ai-provider-banner">
           <span>JIUZHANG AI PROVIDER</span>
-          <strong>Xiaomi MiMo</strong>
-          <em>OpenAI-compatible · Token Plan</em>
+          <strong>{providerName}</strong>
+          <em>OPENAI CHAT COMPLETIONS · {model || "待填写模型ID"}</em>
+        </div>
+        <div className="ai-provider-switcher" aria-label="AI供应商预设">
+          {providers.map((item) => (
+            <button
+              type="button"
+              key={item.id}
+              className={item.id === provider ? "active" : ""}
+              aria-pressed={item.id === provider}
+              onClick={() => selectProvider(item.id)}
+            >
+              <strong>{item.name}</strong>
+              <span>{item.custom_endpoint ? "自定义" : "预设"}</span>
+            </button>
+          ))}
         </div>
         <div className="form-grid">
+          <div className="field">
+            <label htmlFor="ai-provider">供应商身份</label>
+            <select id="ai-provider" value={provider} onChange={(event) => selectProvider(event.target.value)}>
+              {providers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="ai-provider-name">显示名称</label>
+            <input id="ai-provider-name" value={providerName} onChange={(event) => setProviderName(event.target.value)} required />
+          </div>
           <div className="field full">
-            <label htmlFor="mimo-base-url">Base URL</label>
+            <label htmlFor="ai-base-url">Base URL</label>
             <input
-              id="mimo-base-url"
+              id="ai-base-url"
               name="base_url"
               type="url"
               value={baseUrl}
@@ -377,36 +493,44 @@ export function AiModelSettings({
             />
           </div>
           <div className="field">
-            <label htmlFor="mimo-model">主模型</label>
+            <label htmlFor="ai-model-id">主模型ID</label>
             <input
-              id="mimo-model"
+              id="ai-model-id"
               name="model"
               value={model}
               onChange={(event) => setModel(event.target.value)}
+              list="ai-model-examples"
+              placeholder="输入账户实际可用的模型ID"
               required
             />
+            <datalist id="ai-model-examples">
+              {selectedPreset?.model_examples.map((item) => <option key={item} value={item} />)}
+            </datalist>
           </div>
           <div className="field">
-            <label htmlFor="mimo-api-key">API Key</label>
+            <label htmlFor="ai-api-key">API Key</label>
             <input
-              id="mimo-api-key"
+              id="ai-api-key"
               name="api_key"
               type="password"
               value={apiKey}
               onChange={(event) => setApiKey(event.target.value)}
-              placeholder={configured ? "输入新Key以覆盖现有配置" : "输入Token Plan API Key"}
+              placeholder={credentialReusable ? "留空沿用已加密凭据；输入新Key可覆盖" : loopbackHttp ? "本机服务可留空" : "请输入该供应商API Key"}
               autoComplete="new-password"
-              required
             />
           </div>
         </div>
+        <div className="ai-provider-note">
+          <strong>{selectedPreset?.note}</strong>
+          <span>Claude、Gemini等原生协议当前需经OpenAI兼容网关接入；系统不会把未经适配的原生端点标为可用。</span>
+        </div>
         <div className="security-callout">
           <strong>模型数值边界</strong>
-          <span>MiMo负责推理和撰写；行情、因子、回测和风险数字只能来自授权量化工具。</span>
+          <span>任一供应商只负责受控推理和撰写；行情、因子、回测和风险数字仍只能来自授权量化工具，切换模型不改变人工决策边界。</span>
         </div>
         <div className="form-actions">
           <button className="secondary-button" type="submit" disabled={!readyToSubmit || state === "testing"}>
-            {state === "testing" ? "验证中…" : "验证MiMo"}
+            {state === "testing" ? "验证中…" : "验证当前模型"}
           </button>
           <button
             className="primary-button"

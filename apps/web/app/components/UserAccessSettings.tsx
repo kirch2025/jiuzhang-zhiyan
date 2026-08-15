@@ -45,7 +45,7 @@ type AuditItem = {
 
 const roles: Array<{ code: RoleCode; label: string; note: string }> = [
   { code: "system_admin", label: "系统管理员", note: "用户、配置、数据、研究与审计" },
-  { code: "quant_researcher", label: "量化研究员", note: "可信数据、研究计算与MiMo" },
+  { code: "quant_researcher", label: "量化研究员", note: "可信数据、研究计算与受控AI" },
   { code: "data_admin", label: "数据管理员", note: "数据同步、调度与质量治理" },
   { code: "auditor", label: "审计只读", note: "研究结果和审计证据只读" },
 ];

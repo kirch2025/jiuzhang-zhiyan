@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from .ai_model_gateway import request_chat_completion, response_message_content
 from .config_store import EncryptedBootstrapStore
 from .data_repository import DataRepository
 from .data_sources.base import DataSourceError
@@ -50,7 +51,7 @@ _RESEARCH_SENTENCE = re.compile(r"[^。！？!?；;\n]+(?:[。！？!?；;]+|$)"
 
 
 def _strip_forbidden_research_sentences(text: str) -> str:
-    """Remove only actionable sentences while preserving the remaining MiMo research."""
+    """Remove only actionable sentences while preserving the remaining AI research."""
     clean = str(text or "").strip()
     if not clean or not FORBIDDEN_RECOMMENDATION.search(clean):
         return clean
@@ -251,7 +252,7 @@ def _build_comprehensive_rating(
         "cap_reasons": cap_reasons,
         "methodology": (
             "以冻结20日量化研究评级为基准；数据完整度低于70%时最高3星，"
-            "关键证据冲突时不得评为5星。MiMo只能解释，不能修改星级。"
+            "关键证据冲突时不得评为5星。AI模型只能解释，不能修改星级。"
         ),
         "boundary": (
             "星级是研究评级，不是收益承诺、自动交易信号或仓位建议；"
@@ -567,7 +568,7 @@ def _build_deep_adjudication(
 
 
 class SecurityAiService(StrategyAiService):
-    """Generate a controlled MiMo explanation for one security evidence snapshot."""
+    """Generate a controlled AI explanation for one security evidence snapshot."""
 
     def __init__(
         self,
@@ -1027,7 +1028,7 @@ class SecurityAiService(StrategyAiService):
         evidence_hash = _evidence_hash(evidence)
         config = self.store.raw_ai_model()
         if config is None:
-            raise StrategyAiError("小米MiMo尚未配置")
+            raise StrategyAiError("AI模型尚未配置")
 
         with open_database(self.store) as connection:
             apply_migrations(connection)
@@ -1060,13 +1061,14 @@ class SecurityAiService(StrategyAiService):
                     id, ts_code, status, evidence_hash, evidence_snapshot,
                     provider, model_id, prompt_version, analysis_mode
                 )
-                values (%s, %s, 'running', %s, %s::jsonb, 'mimo', %s, %s, %s)
+                values (%s, %s, 'running', %s, %s::jsonb, %s, %s, %s, %s)
                 """,
                 (
                     analysis_id,
                     ts_code,
                     evidence_hash,
                     json.dumps(evidence, ensure_ascii=False),
+                    config["provider"],
                     config["model"],
                     (DEEP_PROMPT_VERSION if analysis_mode == "deep" else STANDARD_PROMPT_VERSION),
                     analysis_mode,
@@ -1080,7 +1082,7 @@ class SecurityAiService(StrategyAiService):
             self._mark_security_failed(analysis_id, exc)
             if isinstance(exc, StrategyAiError):
                 raise
-            raise StrategyAiError("MiMo个股研究解读生成失败") from exc
+            raise StrategyAiError("AI个股研究解读生成失败") from exc
 
         with open_database(self.store) as connection:
             row = connection.execute(
@@ -1124,12 +1126,6 @@ class SecurityAiService(StrategyAiService):
             ],
             "response_format": {"type": "json_object"},
         }
-        headers = {
-            "Authorization": f"Bearer {config['api_key']}",
-            "api-key": config["api_key"],
-            "Content-Type": "application/json",
-        }
-        endpoint = f"{str(config['base_url']).rstrip('/')}/chat/completions"
         attempt_count = 2 if analysis_mode == "deep" else 1
         last_contract_error: StrategyAiError | None = None
         for attempt in range(attempt_count):
@@ -1148,50 +1144,46 @@ class SecurityAiService(StrategyAiService):
                     }
                 )
             try:
-                with httpx.Client(
+                body = request_chat_completion(
+                    config,
+                    attempt_payload,
                     transport=self.transport,
                     timeout=httpx.Timeout(
                         DEEP_REQUEST_TIMEOUT_SECONDS if analysis_mode == "deep" else 50.0,
                         connect=10.0,
                     ),
-                ) as client:
-                    response = client.post(endpoint, headers=headers, json=attempt_payload)
-                    if response.status_code == 400:
-                        attempt_payload.pop("response_format", None)
-                        response = client.post(endpoint, headers=headers, json=attempt_payload)
-                    response.raise_for_status()
-                    body = response.json()
+                )
             except httpx.TimeoutException as exc:
                 timeout_seconds = (
                     int(DEEP_REQUEST_TIMEOUT_SECONDS) if analysis_mode == "deep" else 50
                 )
                 raise StrategyAiError(
-                    f"MiMo综合研判超过{timeout_seconds}秒未返回，未保存不完整文档"
+                    f"AI模型综合研判超过{timeout_seconds}秒未返回，未保存不完整文档"
                 ) from exc
             except httpx.RequestError as exc:
-                raise StrategyAiError(f"MiMo接口网络调用失败：{exc}") from exc
-            except ValueError as exc:
-                last_contract_error = StrategyAiError("MiMo响应不是有效JSON")
+                raise StrategyAiError(f"AI模型接口网络调用失败：{exc}") from exc
+            except (ValueError, RuntimeError) as exc:
+                last_contract_error = StrategyAiError("AI模型响应不是有效JSON")
                 if attempt + 1 < attempt_count:
                     continue
                 raise last_contract_error from exc
 
             try:
-                content = body["choices"][0]["message"]["content"]
-            except (KeyError, IndexError, TypeError) as exc:
-                last_contract_error = StrategyAiError("MiMo响应缺少有效正文")
+                content = response_message_content(body)
+            except RuntimeError as exc:
+                last_contract_error = StrategyAiError("AI模型响应缺少有效正文")
                 if attempt + 1 < attempt_count:
                     continue
                 raise last_contract_error from exc
             if not isinstance(content, str):
-                last_contract_error = StrategyAiError("MiMo响应正文格式无效")
+                last_contract_error = StrategyAiError("AI模型响应正文格式无效")
                 if attempt + 1 < attempt_count:
                     continue
                 raise last_contract_error
             finish_reason = body.get("choices", [{}])[0].get("finish_reason")
             if analysis_mode == "deep" and finish_reason == "length":
                 last_contract_error = StrategyAiError(
-                    "MiMo综合研判响应被长度上限截断，未保存残缺文档"
+                    "AI模型综合研判响应被长度上限截断，未保存残缺文档"
                 )
                 if attempt + 1 < attempt_count:
                     continue
@@ -1207,7 +1199,7 @@ class SecurityAiService(StrategyAiService):
             analysis = self._parse_analysis(content, set(evidence["datasets"]))
             return self._bounded_analysis(analysis, analysis_mode)
 
-        raise last_contract_error or StrategyAiError("MiMo综合研判未形成有效结果")
+        raise last_contract_error or StrategyAiError("AI模型综合研判未形成有效结果")
 
     @staticmethod
     def _parse_deep_analysis(
@@ -1225,7 +1217,7 @@ class SecurityAiService(StrategyAiService):
             raw_payload = SecurityAiService._normalize_deep_payload(raw_payload, evidence)
             analysis = SecurityDeepAnalysisPayload.model_validate(raw_payload)
         except (json.JSONDecodeError, ValueError) as exc:
-            raise StrategyAiError("MiMo未返回符合深度综合研判契约的结构化结果") from exc
+            raise StrategyAiError("AI模型未返回符合深度综合研判契约的结构化结果") from exc
 
         allowed_keys = set(evidence["datasets"])
         adjudication = evidence.get("deep_adjudication") or {}
@@ -1240,20 +1232,20 @@ class SecurityAiService(StrategyAiService):
         }
         returned_keys = {item.key for item in analysis.dimensions}
         if returned_keys != expected_keys:
-            raise StrategyAiError("MiMo深度综合研判未完整覆盖六维证据")
+            raise StrategyAiError("AI模型深度综合研判未完整覆盖六维证据")
 
         expected_section_keys = {"core_evidence", "market_context", "deep_reasoning"}
         returned_section_keys = {item.key for item in analysis.report_sections}
         if returned_section_keys != expected_section_keys:
-            raise StrategyAiError("MiMo综合研判未完整覆盖三段解释与五星评级前置结构")
+            raise StrategyAiError("AI模型综合研判未完整覆盖三段解释与五星评级前置结构")
         for section in analysis.report_sections:
             section.evidence_keys = list(
                 dict.fromkeys(key for key in section.evidence_keys if key in allowed_keys)
             )
             if not section.evidence_keys:
-                raise StrategyAiError("MiMo综合研判段落缺少可审计证据")
+                raise StrategyAiError("AI模型综合研判段落缺少可审计证据")
             if section.key == "market_context" and "market_regime" not in section.evidence_keys:
-                raise StrategyAiError("MiMo市场大势研判未引用权威市场状态")
+                raise StrategyAiError("AI模型市场大势研判未引用权威市场状态")
             section.summary = (
                 _strip_forbidden_research_sentences(section.summary)
                 or (
@@ -1303,13 +1295,13 @@ class SecurityAiService(StrategyAiService):
             setattr(analysis, field, verified)
 
         if len(analysis.logic_chain) < 2:
-            raise StrategyAiError("MiMo深度综合研判缺少跨维度核心逻辑链")
+            raise StrategyAiError("AI模型深度综合研判缺少跨维度核心逻辑链")
         for scenario in analysis.scenarios:
             scenario.evidence_keys = list(
                 dict.fromkeys(key for key in scenario.evidence_keys if key in allowed_keys)
             )
             if len(scenario.evidence_keys) < 2:
-                raise StrategyAiError("MiMo情景推演缺少跨维度证据")
+                raise StrategyAiError("AI模型情景推演缺少跨维度证据")
             scenario.trigger = (
                 _strip_forbidden_research_sentences(scenario.trigger)
                 or "该情景触发条件未形成可审计表述，需人工复核关联证据。"
@@ -1361,7 +1353,7 @@ class SecurityAiService(StrategyAiService):
                 "tradeability_status": "unknown",
                 "cap_reasons": ["冻结量化评级证据未形成"],
                 "methodology": "五星评级只能由服务端冻结量化证据产生。",
-                "boundary": "MiMo不能生成或修改评级。",
+                "boundary": "AI模型不能生成或修改评级。",
             }
         )
         return SecurityAiService._bound_deep_analysis(analysis)
@@ -1371,7 +1363,7 @@ class SecurityAiService(StrategyAiService):
         raw_payload: dict[str, Any],
         evidence: dict[str, Any],
     ) -> dict[str, Any]:
-        """Repair harmless MiMo JSON shape drift without inventing research facts."""
+        """Repair harmless AI JSON shape drift without inventing research facts."""
         normalized = dict(raw_payload)
         allowed_keys = set(evidence.get("datasets") or {})
         adjudication = evidence.get("deep_adjudication") or {}
@@ -1770,7 +1762,7 @@ class SecurityAiService(StrategyAiService):
             ts_code=row["ts_code"],
             status="succeeded",
             evidence_hash=str(row["evidence_hash"]),
-            provider="mimo",
+            provider=row["provider"],
             analysis_mode=row.get("analysis_mode") or evidence.get("analysis_mode", "standard"),
             model_id=row["model_id"],
             prompt_version=row["prompt_version"],

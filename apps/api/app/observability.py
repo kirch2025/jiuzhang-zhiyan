@@ -6,7 +6,7 @@ import re
 import time
 from contextvars import ContextVar, Token
 from threading import Lock
-from typing import Any
+from typing import Any, TypedDict
 from uuid import uuid4
 
 from fastapi import Request
@@ -18,6 +18,13 @@ from starlette.responses import Response
 logger = logging.getLogger("uvicorn.error")
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 request_id_context: ContextVar[str | None] = ContextVar("jiuzhang_request_id", default=None)
+
+
+class RuntimeMetricsSnapshot(TypedDict):
+    request_count: int
+    server_error_count: int
+    average_duration_ms: float
+    maximum_duration_ms: float
 
 
 class RuntimeMetrics:
@@ -38,7 +45,7 @@ class RuntimeMetrics:
             self._duration_total_ms += duration_ms
             self._duration_max_ms = max(self._duration_max_ms, duration_ms)
 
-    def snapshot(self) -> dict[str, int | float]:
+    def snapshot(self) -> RuntimeMetricsSnapshot:
         with self._lock:
             average = (
                 self._duration_total_ms / self._request_count if self._request_count else 0.0

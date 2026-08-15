@@ -13,6 +13,7 @@ from .migrations import apply_migrations
 FROZEN_LIFECYCLE_STATUSES = frozenset(
     {"mixed", "rejected", "superseded", "archived", "stale"}
 )
+ACTIVE_RESEARCH_STATUSES = frozenset({"draft", "pending_review", "observing"})
 
 
 class ResearchAssetGovernanceError(RuntimeError):
@@ -36,6 +37,45 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"Unsupported fingerprint value: {type(value)!r}")
 
 
+def build_research_triage(
+    status_counts: dict[str, int],
+    type_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    queue: list[dict[str, Any]] = [
+        {
+            "asset_type": str(row["asset_type"]),
+            "total_count": int(row["asset_count"]),
+            "pending_review_count": int(row["pending_review_count"]),
+            "observing_count": int(row["observing_count"]),
+            "frozen_count": int(row["frozen_count"]),
+        }
+        for row in type_rows
+        if int(row["pending_review_count"]) > 0
+    ]
+    queue.sort(
+        key=lambda item: (
+            -int(item["pending_review_count"]),
+            str(item["asset_type"]),
+        )
+    )
+    return {
+        "current_research_count": sum(
+            status_counts.get(status, 0) for status in ACTIVE_RESEARCH_STATUSES
+        ),
+        "manual_review_queue_count": status_counts.get("pending_review", 0),
+        "frozen_history_count": sum(
+            status_counts.get(status, 0) for status in FROZEN_LIFECYCLE_STATUSES
+        ),
+        "released_count": status_counts.get("released", 0),
+        "review_queue_by_type": queue,
+        "automatic_lifecycle_change_allowed": False,
+        "personal_research_boundary": (
+            "按资产类型逐批人工复核；历史混合、拒绝和替代结论继续保留，"
+            "不因积压自动删除、重跑或晋级。"
+        ),
+    }
+
+
 class ResearchAssetGovernanceService:
     def __init__(self, store: EncryptedBootstrapStore | None = None) -> None:
         self.store = store or EncryptedBootstrapStore()
@@ -54,7 +94,18 @@ class ResearchAssetGovernanceService:
             ).fetchall()
             type_rows = connection.execute(
                 """
-                select asset_type, count(*)::integer as asset_count
+                select asset_type, count(*)::integer as asset_count,
+                       count(*) filter (
+                           where lifecycle_status='pending_review'
+                       )::integer as pending_review_count,
+                       count(*) filter (
+                           where lifecycle_status='observing'
+                       )::integer as observing_count,
+                       count(*) filter (
+                           where lifecycle_status in (
+                               'mixed', 'rejected', 'superseded', 'archived', 'stale'
+                           )
+                       )::integer as frozen_count
                 from research_asset
                 group by asset_type
                 order by asset_type
@@ -158,6 +209,10 @@ class ResearchAssetGovernanceService:
             },
             "status_counts": status_counts,
             "type_counts": {row["asset_type"]: row["asset_count"] for row in type_rows},
+            "triage": build_research_triage(
+                {str(key): int(value) for key, value in status_counts.items()},
+                [dict(row) for row in type_rows],
+            ),
             "execution_claim_counts": {
                 row["claim_status"]: row["claim_count"] for row in claim_rows
             },

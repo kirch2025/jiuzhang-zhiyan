@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -41,6 +42,10 @@ class _Connection:
         return nullcontext()
 
 
+class _RealisticConnection(_Connection):
+    info = SimpleNamespace(host="127.0.0.1", port=5432, dbname="cache-test")
+
+
 def _manifest_dir(tmp_path: Path) -> Path:
     directory = tmp_path / "migrations"
     directory.mkdir()
@@ -64,6 +69,28 @@ def test_default_migration_check_never_executes_ddl(
     assert migrations.apply_migrations(connection) == []
     assert all("create table" not in statement.lower() for statement in connection.statements)
     assert all("pg_advisory" not in statement.lower() for statement in connection.statements)
+
+
+def test_repeated_runtime_migration_check_uses_process_verification_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    migrations.clear_migration_verification_cache()
+    directory = _manifest_dir(tmp_path)
+    checksum = hashlib.sha256((directory / "0001_initial.sql").read_bytes()).hexdigest()
+    monkeypatch.setattr(migrations, "migration_directory", lambda: directory)
+    connection = _RealisticConnection(
+        [
+            _Result(one={"relation": "schema_migration"}),
+            _Result(many=[{"version": "0001_initial", "checksum": checksum}]),
+        ]
+    )
+
+    assert migrations.apply_migrations(connection) == []
+    first_statement_count = len(connection.statements)
+    assert migrations.apply_migrations(connection) == []
+
+    assert first_statement_count == 2
+    assert len(connection.statements) == first_statement_count
 
 
 def test_default_migration_check_fails_closed_when_pending(
@@ -114,3 +141,56 @@ def test_unknown_target_migration_fails_before_database_access(
             allow_changes=True,
             target_version="0000_missing",
         )
+
+
+def test_known_corrected_migration_accepts_only_exact_legacy_checksum() -> None:
+    version = "0117_terminal_security_successor_evidence"
+    current_checksum = "b" * 64
+    legacy_checksum = next(iter(migrations.LEGACY_MIGRATION_CHECKSUMS[version]))
+    manifest = {version: (Path("0117.sql"), current_checksum)}
+
+    assert migrations._validate_existing({version: legacy_checksum}, manifest) == []
+    with pytest.raises(MigrationError, match="校验和不一致"):
+        migrations._validate_existing({version: "c" * 64}, manifest)
+
+
+def test_latest_migration_version_comes_from_ordered_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        migrations,
+        "_migration_manifest",
+        lambda: {
+            "0001_initial": (Path("0001.sql"), "a" * 64),
+            "0002_next": (Path("0002.sql"), "b" * 64),
+        },
+    )
+
+    assert migrations.migration_versions() == ("0001_initial", "0002_next")
+    assert migrations.latest_migration_version() == "0002_next"
+
+
+def test_screener_ai_review_migration_is_append_only_and_manual_only() -> None:
+    sql = (
+        migrations.migration_directory() / "0116_screener_ai_candidate_review.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "CREATE TABLE IF NOT EXISTS screener_ai_review_run" in sql
+    assert "CREATE TABLE IF NOT EXISTS screener_ai_review_item" in sql
+    assert "target_count BETWEEN 5 AND 10" in sql
+    assert "source_candidate_count BETWEEN 1 AND 20" in sql
+    assert "automatic_execution_allowed = false" in sql
+    assert "BEFORE UPDATE OR DELETE ON screener_ai_review_run" in sql
+    assert "BEFORE UPDATE OR DELETE ON screener_ai_review_item" in sql
+
+
+def test_screener_ai_review_status_events_and_semantic_reuse_are_append_only() -> None:
+    sql = (
+        migrations.migration_directory() / "0120_screener_ai_review_runtime_status.sql"
+    ).read_text(encoding="utf-8")
+
+    assert "candidate_fingerprint" in sql
+    assert "reused_from_review_id" in sql
+    assert "CREATE TABLE IF NOT EXISTS screener_ai_review_attempt_event" in sql
+    assert "status IN ('running', 'succeeded', 'failed')" in sql
+    assert "BEFORE UPDATE OR DELETE ON screener_ai_review_attempt_event" in sql

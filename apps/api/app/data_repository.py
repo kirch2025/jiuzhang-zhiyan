@@ -2331,7 +2331,8 @@ class DataRepository(SyncJobRepository):
             """
             select id, batch_id, dataset, natural_key, rule_code, severity,
                    details, status, disposition, disposition_reason,
-                   disposition_at, created_at
+                   disposition_at, reviewed_at, reviewed_by, review_note,
+                   created_at
             from data_quality_issue
             where (%s::text is null or status = %s)
               and (%s::text is null or dataset = %s)
@@ -5182,6 +5183,12 @@ class DataRepository(SyncJobRepository):
                 latest.factor_coverage_weight as
                     latest_factor_coverage_weight,
                 latest.alert_count as latest_alert_count,
+                broker_latest.zero_recovery_stress_nav as
+                    latest_zero_recovery_stress_nav,
+                broker_latest.governed_nav as latest_governed_nav,
+                broker_latest.valuation_status as latest_valuation_status,
+                broker_latest.terminal_unresolved_count as
+                    latest_terminal_unresolved_count,
                 totals.total_reference_market_pnl,
                 totals.total_active_timing_residual_pnl,
                 totals.total_dividend_pnl,
@@ -5198,6 +5205,17 @@ class DataRepository(SyncJobRepository):
                 order by daily.trade_date desc
                 limit 1
             ) latest on true
+            left join lateral (
+                select
+                    daily.zero_recovery_stress_nav,
+                    daily.governed_nav,
+                    daily.valuation_status,
+                    daily.terminal_unresolved_count
+                from broker_execution_daily daily
+                where daily.run_id=run.base_broker_run_id
+                  and daily.trade_date=latest.trade_date
+                limit 1
+            ) broker_latest on true
             left join lateral (
                 select
                     coalesce(sum(daily.reference_market_pnl), 0)
@@ -5295,6 +5313,59 @@ class DataRepository(SyncJobRepository):
             join latest on latest.id=alert.run_id
             group by alert.alert_code, alert.severity
             order by alert.severity, alert.alert_code
+            """
+        ).fetchall()
+
+    def risk_monitor_terminal_position_evidence(self) -> list[dict[str, Any]]:
+        return self.connection.execute(
+            """
+            with latest_risk as (
+                select id, base_broker_run_id
+                from risk_monitor_run
+                where status='succeeded'
+                order by completed_at desc
+                limit 1
+            ),
+            latest_day as (
+                select max(daily.trade_date) as trade_date
+                from risk_monitor_daily daily
+                join latest_risk risk on risk.id=daily.run_id
+            )
+            select
+                position.trade_date,
+                position.ts_code,
+                master.name,
+                position.acquired_trade_date,
+                position.share_quantity,
+                position.pending_share_quantity,
+                position.mark_status,
+                position.last_observed_trade_date,
+                position.raw_close_used,
+                position.observable_market_value,
+                position.stress_market_value,
+                position.observable_weight,
+                mapping.successor_market,
+                mapping.successor_code,
+                mapping.successor_name,
+                mapping.successor_first_trade_date,
+                mapping.mapping_status,
+                mapping.share_conversion_status,
+                mapping.price_evidence_status,
+                mapping.valuation_policy,
+                coalesce(mapping.automatic_valuation_allowed, false)
+                    as automatic_valuation_allowed,
+                mapping.evidence_available_date,
+                coalesce(mapping.official_evidence, '[]'::jsonb)
+                    as official_evidence,
+                mapping.evidence_note
+            from broker_execution_position_daily position
+            join latest_risk risk on risk.base_broker_run_id=position.run_id
+            join latest_day on latest_day.trade_date=position.trade_date
+            join security_master master on master.ts_code=position.ts_code
+            left join terminal_security_successor_mapping mapping
+              on mapping.source_ts_code=position.ts_code
+            where position.mark_status='terminal_unresolved'
+            order by position.observable_market_value desc, position.ts_code
             """
         ).fetchall()
 
@@ -5453,6 +5524,28 @@ class DataRepository(SyncJobRepository):
     def overview(self) -> dict[str, Any]:
         counts = self.connection.execute(
             """
+            with latest_valid_stock_date as (
+                select max(bar.trade_date) as trade_date
+                from daily_bar bar
+                where bar.quality_status = 'valid'
+            ), latest_valid_stock_daily as (
+                select bar.ts_code, bar.trade_date, bar.volume, bar.amount
+                from daily_bar bar
+                join latest_valid_stock_date latest
+                  on latest.trade_date = bar.trade_date
+                join security_master security
+                  on security.ts_code = bar.ts_code
+                 and security.asset_class = 'stock'
+                where bar.quality_status = 'valid'
+                  and (
+                      security.list_date is null
+                      or security.list_date <= bar.trade_date
+                  )
+                  and (
+                      security.delist_date is null
+                      or security.delist_date >= bar.trade_date
+                  )
+            )
             select
                 (select count(*) from security_master) as security_count,
                 (select count(*) from trade_calendar) as calendar_count,
@@ -5493,7 +5586,75 @@ class DataRepository(SyncJobRepository):
                 (
                     select count(distinct trade_date) from trading_halt_event
                 ) as trading_halt_trade_date_count,
-                (select max(trade_date) from daily_bar) as latest_trade_date,
+                (
+                    select trade_date from latest_valid_stock_date
+                ) as latest_trade_date,
+                (
+                    select count(*)
+                    from security_master security
+                    cross join latest_valid_stock_date latest
+                    where security.asset_class = 'stock'
+                      and latest.trade_date is not null
+                      and (
+                          security.list_date is null
+                          or security.list_date <= latest.trade_date
+                      )
+                      and (
+                          security.delist_date is null
+                          or security.delist_date >= latest.trade_date
+                      )
+                ) as latest_expected_stock_count,
+                (
+                    select count(*) from latest_valid_stock_daily
+                ) as latest_daily_stock_count,
+                (
+                    select count(*)
+                    from latest_valid_stock_daily daily
+                    where daily.volume > 0 and daily.amount > 0
+                ) as latest_traded_stock_count,
+                (
+                    select count(*)
+                    from latest_valid_stock_daily daily
+                    where not (
+                        coalesce(daily.volume, 0) > 0
+                        and coalesce(daily.amount, 0) > 0
+                    )
+                      and exists (
+                          select 1
+                          from trading_halt_event halt
+                          where halt.ts_code = daily.ts_code
+                            and halt.trade_date = daily.trade_date
+                            and halt.suspend_type = 'S'
+                            and halt.quality_status = 'valid'
+                      )
+                ) as latest_suspended_stock_count,
+                (
+                    select count(*)
+                    from latest_valid_stock_daily daily
+                    where not (
+                        coalesce(daily.volume, 0) > 0
+                        and coalesce(daily.amount, 0) > 0
+                    )
+                      and not exists (
+                          select 1
+                          from trading_halt_event halt
+                          where halt.ts_code = daily.ts_code
+                            and halt.trade_date = daily.trade_date
+                            and halt.suspend_type = 'S'
+                            and halt.quality_status = 'valid'
+                      )
+                ) as latest_unclassified_nontrading_stock_count,
+                (
+                    select coalesce(
+                        array_agg(distinct bar.source order by bar.source)
+                            filter (where bar.source is not null),
+                        array[]::text[]
+                    )
+                    from daily_bar bar
+                    join latest_valid_stock_date latest
+                      on latest.trade_date = bar.trade_date
+                    where bar.quality_status = 'valid'
+                ) as latest_daily_sources,
                 (
                     select count(*) from data_quality_issue
                     where status = 'open'
@@ -5521,6 +5682,11 @@ class DataRepository(SyncJobRepository):
                     where status = 'open'
                       and disposition = 'review_required'
                 ) as review_required_quality_issue_count,
+                (
+                    select count(*) from data_quality_issue
+                    where status = 'acknowledged'
+                      and disposition = 'review_required'
+                ) as acknowledged_review_required_quality_issue_count,
                 (
                     select count(*) from data_quality_issue
                     where status = 'open'
@@ -5558,6 +5724,15 @@ class DataRepository(SyncJobRepository):
                       and disposition = 'review_required'
                 ) as review_required_impacted_security_count,
                 (
+                    select count(distinct COALESCE(
+                        details ->> 'ts_code',
+                        split_part(natural_key, '|', 1)
+                    ))
+                    from data_quality_issue
+                    where status = 'acknowledged'
+                      and disposition = 'review_required'
+                ) as acknowledged_review_impacted_security_count,
+                (
                     select completed_at from sync_job
                     where status in ('succeeded', 'partial')
                     order by completed_at desc nulls last
@@ -5567,6 +5742,40 @@ class DataRepository(SyncJobRepository):
             """
         ).fetchone()
         return counts or {}
+
+    def company_geography_rows(self) -> list[dict[str, Any]]:
+        return self.connection.execute(
+            """
+            with latest_company_profile as (
+                select distinct on (profile.ts_code)
+                       profile.ts_code,
+                       profile.province,
+                       profile.city,
+                       profile.observed_on,
+                       profile.source
+                from security_company_profile_snapshot profile
+                where profile.quality_status = 'valid'
+                order by profile.ts_code, profile.observed_on desc,
+                         profile.updated_at desc
+            )
+            select profile.province,
+                   profile.city,
+                   profile.observed_on,
+                   profile.source,
+                   count(*) as company_count,
+                   array_agg(security.ts_code order by security.ts_code)
+                       as security_codes
+            from security_master security
+            left join latest_company_profile profile
+              on profile.ts_code = security.ts_code
+            where security.asset_class = 'stock'
+              and security.list_status = 'L'
+            group by profile.province, profile.city,
+                     profile.observed_on, profile.source
+            order by company_count desc, profile.province nulls last,
+                     profile.city nulls last
+            """
+        ).fetchall()
 
     def market_heatmap_rows(self) -> list[dict[str, Any]]:
         return list(
@@ -5629,7 +5838,8 @@ class DataRepository(SyncJobRepository):
                     group by candidate.trade_date
                     having count(*) filter (
                         where bar.pct_change is not null
-                          and bar.amount >= 0
+                          and bar.volume > 0
+                          and bar.amount > 0
                           and metric.circulating_market_value is not null
                           and metric.circulating_market_value > 0
                     ) >= greatest(1, ceil(count(*) * 0.95))
@@ -5662,7 +5872,8 @@ class DataRepository(SyncJobRepository):
                   and bar.quality_status = 'valid'
                   and metric.quality_status = 'valid'
                   and bar.pct_change is not null
-                  and bar.amount >= 0
+                  and bar.volume > 0
+                  and bar.amount > 0
                   and metric.circulating_market_value is not null
                   and metric.circulating_market_value > 0
                 order by bar.amount desc, security.ts_code
@@ -5723,7 +5934,8 @@ class DataRepository(SyncJobRepository):
                       on limits.ts_code = bar.ts_code
                      and limits.trade_date = bar.trade_date
                     where bar.pct_change is not null
-                      and bar.amount >= 0
+                      and bar.volume > 0
+                      and bar.amount > 0
                 )
                 select trade_date,
                        count(*) as stock_count,

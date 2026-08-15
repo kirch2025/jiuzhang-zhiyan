@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time as monotonic_time
+from copy import deepcopy
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from threading import RLock
 from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
@@ -22,6 +25,8 @@ START_TRADE_DATE = date(2026, 8, 10)
 INITIAL_CAPITAL = Decimal("200000.00")
 TOTAL_POSITION_LIMIT = Decimal("0.20")
 SINGLE_POSITION_LIMIT = Decimal("0.05")
+MODEL_TRIAL_TOTAL_LIMIT = Decimal("0.05")
+MODEL_TRIAL_SINGLE_LIMIT = Decimal("0.01")
 MAXIMUM_HOLDING_COUNT = 3
 BOARD_LOT = 100
 PRECHECK_TTL_SECONDS = 300
@@ -35,6 +40,14 @@ A_SHARE_TRANSFER_FEE_RATE = Decimal("0.00001")
 PER_TRADE_RISK_BUDGET_RATE = Decimal("0.005")
 INDUSTRY_POSITION_LIMIT_RATE = Decimal("0.15")
 RISK_LINE_FALLBACK_RATE = Decimal("0.08")
+MANUAL_OVERVIEW_CACHE_SECONDS = 30.0
+_manual_overview_cache_lock = RLock()
+_manual_overview_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def invalidate_manual_overview_cache() -> None:
+    with _manual_overview_cache_lock:
+        _manual_overview_cache.clear()
 
 
 def _cash_confirmation_state(
@@ -557,6 +570,18 @@ class ManualTradingService:
         }
 
     def overview(self) -> dict[str, Any]:
+        cache_key = str(getattr(self.store, "_path", "default"))
+        now = monotonic_time.monotonic()
+        with _manual_overview_cache_lock:
+            cached = _manual_overview_cache.get(cache_key)
+            if cached is not None and now - cached[0] <= MANUAL_OVERVIEW_CACHE_SECONDS:
+                return deepcopy(cached[1])
+        result = self._load_overview()
+        with _manual_overview_cache_lock:
+            _manual_overview_cache[cache_key] = (now, deepcopy(result))
+        return result
+
+    def _load_overview(self) -> dict[str, Any]:
         now = datetime.now(SHANGHAI_TZ)
         calendar_floor_date = _next_trade_calendar_floor(now)
         with open_database(self.store) as connection:
@@ -1636,6 +1661,7 @@ class ManualTradingService:
         quote_snapshot: dict[str, Any],
         research_template_code: str | None = None,
         research_observation_run_id: UUID | None = None,
+        model_trial_plan_id: UUID | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(SHANGHAI_TZ)
         hard_blocks: list[str] = []
@@ -1714,11 +1740,17 @@ class ManualTradingService:
                 trade_date_value=trade_date_value,
                 research_template_code=research_template_code,
                 research_observation_run_id=research_observation_run_id,
+                model_trial_plan_id=model_trial_plan_id,
             )
             if research_signal_snapshot:
-                warnings.append(
-                    "该证券来自已人工启用的行业龙头观察池；研究血缘已冻结，仍需人工决定是否成交"
-                )
+                if research_template_code == "v14_micro_pilot":
+                    warnings.append(
+                        "该证券来自V1.4人工微型试用池；其成交只计入独立试用绩效，不能证明Top30模型已晋级"
+                    )
+                else:
+                    warnings.append(
+                        "该证券来自已人工启用的行业龙头观察池；研究血缘已冻结，仍需人工决定是否成交"
+                    )
             tradeability = connection.execute(
                 """
                 select s.*, r.engine_version
@@ -1790,6 +1822,7 @@ class ManualTradingService:
             total_budget = _advisory_budget(
                 observable_nav, Decimal(account["total_position_limit_rate"])
             )
+            trial_budget: dict[str, Any] | None = None
             if side == "BUY":
                 if shares % BOARD_LOT != 0:
                     hard_blocks.append("买入数量必须为100股整数倍")
@@ -1802,6 +1835,19 @@ class ManualTradingService:
                     warnings.append(
                         f"预计总持仓市值超过当前净值20%建议阈值（{total_budget}元）"
                     )
+                if research_template_code == "v14_micro_pilot":
+                    if model_trial_plan_id is None:
+                        hard_blocks.append("V1.4人工微型试用缺少冻结计划标识")
+                    else:
+                        trial_budget = self._model_trial_budget_state(
+                            connection=connection,
+                            plan_id=model_trial_plan_id,
+                            trade_date_value=trade_date_value,
+                            observable_nav=observable_nav,
+                            ts_code=ts_code,
+                            requested_gross=gross,
+                        )
+                        hard_blocks.extend(trial_budget["hard_blocks"])
                 if ts_code not in open_by_code and len(open_rows) >= MAXIMUM_HOLDING_COUNT:
                     warnings.append("持仓证券数量将超过3只建议阈值")
                 estimated_fee = Decimal(
@@ -1873,6 +1919,8 @@ class ManualTradingService:
                 "manual_limit_only": True,
                 "automatic_order_allowed": False,
             }
+            if trial_budget is not None:
+                account_rules["model_trial_overlay"] = trial_budget
             regime_date = (
                 rating_snapshot.get("factor_date") if rating_snapshot else None
             )
@@ -1917,13 +1965,14 @@ class ManualTradingService:
                     warnings, hard_block_reasons, acknowledgement_required,
                     account_rule_snapshot, tradeability_snapshot, quote_snapshot,
                     quant_rating_snapshot, research_template_code,
-                    research_observation_run_id, research_signal_snapshot,
+                    research_observation_run_id, model_trial_plan_id,
+                    research_signal_snapshot,
                     daily_candidate_freeze_id, screener_signal_snapshot,
                     expires_at, created_by
                 ) values (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s
                 )
                 """,
                 (
@@ -1945,6 +1994,7 @@ class ManualTradingService:
                     Jsonb(_json_safe(rating_snapshot or {})),
                     research_template_code,
                     research_observation_run_id,
+                    model_trial_plan_id,
                     Jsonb(_json_safe(research_signal_snapshot)),
                     candidate_freeze["id"] if candidate_freeze else None,
                     Jsonb(_json_safe(screener_signal_snapshot)),
@@ -1977,9 +2027,87 @@ class ManualTradingService:
                 "decision_sheet": decision_sheet,
                 "research_template_code": research_template_code,
                 "research_observation_run_id": research_observation_run_id,
+                "model_trial_plan_id": model_trial_plan_id,
                 "research_signal_snapshot": research_signal_snapshot,
                 "result_boundary": "门禁结果只用于人工决策，不会创建、路由或提交订单。",
             }
+
+    @staticmethod
+    def _model_trial_budget_state(
+        *,
+        connection: Any,
+        plan_id: UUID,
+        trade_date_value: date,
+        observable_nav: Decimal,
+        ts_code: str,
+        requested_gross: Decimal,
+    ) -> dict[str, Any]:
+        plan = connection.execute(
+            """
+            select micro_pilot_policy
+            from model_v14_forward_trial_plan where id=%s
+            """,
+            (plan_id,),
+        ).fetchone()
+        if plan is None:
+            raise ManualTradingError("V1.4人工微型试用计划不存在")
+        policy = dict(plan.get("micro_pilot_policy") or {})
+        if (
+            Decimal(str(policy.get("total_capital_limit_rate")))
+            != MODEL_TRIAL_TOTAL_LIMIT
+            or Decimal(str(policy.get("single_security_limit_rate")))
+            != MODEL_TRIAL_SINGLE_LIMIT
+            or bool(policy.get("leverage_allowed"))
+            or bool(policy.get("automatic_order_allowed"))
+        ):
+            raise ManualTradingError("V1.4人工微型试用风险契约发生漂移")
+        open_rows = connection.execute(
+            """
+            select lot.ts_code,
+                   sum(lot.remaining_share_quantity) as shares,
+                   sum(lot.cost_basis_cny * lot.remaining_share_quantity /
+                       lot.original_share_quantity) as remaining_cost
+            from manual_position_lot lot
+            join manual_trade_fill buy_fill on buy_fill.id=lot.buy_fill_id
+            where lot.account_id=%s
+              and lot.remaining_share_quantity>0
+              and buy_fill.model_trial_plan_id=%s
+            group by lot.ts_code
+            """,
+            (ACCOUNT_ID, plan_id),
+        ).fetchall()
+        values = _marked_position_values(connection, open_rows, trade_date_value)
+        pilot_market_value = sum(values.values(), Decimal("0"))
+        current_security_value = values.get(ts_code, Decimal("0"))
+        total_limit = _advisory_budget(observable_nav, MODEL_TRIAL_TOTAL_LIMIT)
+        single_limit = _advisory_budget(observable_nav, MODEL_TRIAL_SINGLE_LIMIT)
+        hard_blocks: list[str] = []
+        if current_security_value + requested_gross > single_limit:
+            hard_blocks.append(
+                f"V1.4微型试用单券硬上限为当前净值1%（{single_limit}元）"
+            )
+        if pilot_market_value + requested_gross > total_limit:
+            hard_blocks.append(
+                f"V1.4微型试用总资金硬上限为当前净值5%（{total_limit}元）"
+            )
+        if ts_code not in values and len(values) >= MAXIMUM_HOLDING_COUNT:
+            hard_blocks.append("V1.4微型试用同时持仓不得超过3只")
+        return {
+            "plan_id": str(plan_id),
+            "observable_nav_cny": str(_money(observable_nav)),
+            "pilot_market_value_cny": str(_money(pilot_market_value)),
+            "current_security_value_cny": str(_money(current_security_value)),
+            "requested_gross_cny": str(_money(requested_gross)),
+            "single_limit_rate": str(MODEL_TRIAL_SINGLE_LIMIT),
+            "single_limit_cny": str(single_limit),
+            "total_limit_rate": str(MODEL_TRIAL_TOTAL_LIMIT),
+            "total_limit_cny": str(total_limit),
+            "maximum_simultaneous_holdings": MAXIMUM_HOLDING_COUNT,
+            "leverage_allowed": False,
+            "automatic_order_allowed": False,
+            "risk_controls_mode": "hard",
+            "hard_blocks": hard_blocks,
+        }
 
     @staticmethod
     def _research_signal_snapshot(
@@ -1989,13 +2117,66 @@ class ManualTradingService:
         trade_date_value: date,
         research_template_code: str | None,
         research_observation_run_id: UUID | None,
+        model_trial_plan_id: UUID | None = None,
     ) -> dict[str, Any]:
-        if research_template_code is None and research_observation_run_id is None:
+        if (
+            research_template_code is None
+            and research_observation_run_id is None
+            and model_trial_plan_id is None
+        ):
             return {}
+        if research_template_code == "v14_micro_pilot":
+            if model_trial_plan_id is None:
+                raise ManualTradingError("V1.4人工微型试用缺少冻结计划")
+            if research_observation_run_id is not None:
+                raise ManualTradingError("V1.4人工微型试用不得混用行业龙头观察批次")
+            row = connection.execute(
+                """
+                select plan.id, plan.plan_version, plan.model_version,
+                       plan.artifact_checksum, plan.factor_trade_date,
+                       plan.signal_available_date,
+                       plan.shadow_strategy_code, plan.micro_strategy_code,
+                       plan.evidence_fingerprint, member.observation_rank,
+                       member.selection_reason, member.risk_items,
+                       member.model_evidence
+                from model_v14_forward_trial_plan plan
+                join model_v14_forward_trial_micro_member member
+                  on member.plan_id=plan.id
+                where plan.id=%s and member.ts_code=%s
+                  and plan.planned_start_date<=%s
+                """,
+                (model_trial_plan_id, ts_code, trade_date_value),
+            ).fetchone()
+            if row is None:
+                raise ManualTradingError(
+                    "证券不属于该时点已冻结的V1.4人工微型试用池"
+                )
+            return {
+                "template_code": "v14_micro_pilot",
+                "model_trial_plan_id": str(row["id"]),
+                "plan_version": row["plan_version"],
+                "model_version": row["model_version"],
+                "artifact_checksum": str(row["artifact_checksum"]).strip(),
+                "factor_trade_date": row["factor_trade_date"],
+                "signal_available_date": row["signal_available_date"],
+                "shadow_strategy_code": row["shadow_strategy_code"],
+                "micro_strategy_code": row["micro_strategy_code"],
+                "observation_rank": row["observation_rank"],
+                "selection_reason": row["selection_reason"],
+                "risk_items": row["risk_items"],
+                "model_evidence": row["model_evidence"],
+                "plan_evidence_fingerprint": str(
+                    row["evidence_fingerprint"]
+                ).strip(),
+                "proves_v14_top30_performance": False,
+                "automatic_order": False,
+            }
         if research_template_code != "industry_leader":
-            raise ManualTradingError("当前仅支持行业龙头观察池的人工绩效血缘")
+            raise ManualTradingError("不支持的人工研究绩效血缘")
         if research_observation_run_id is None:
             raise ManualTradingError("行业龙头人工核验缺少观察批次")
+        if model_trial_plan_id is not None:
+            raise ManualTradingError("行业龙头观察池不得混用V1.4试用计划")
         row = connection.execute(
             """
             select run.id, run.observation_version, run.as_of_date,
@@ -2193,6 +2374,40 @@ class ManualTradingService:
             new_cash = _money(Decimal(account["cash_balance_cny"]) + cash_delta)
             if new_cash < 0:
                 raise ManualTradingError("成交回报将导致账户现金为负，禁止录入")
+            if side == "BUY" and check.get("research_template_code") == "v14_micro_pilot":
+                plan_id = check.get("model_trial_plan_id")
+                if plan_id is None:
+                    raise ManualTradingError("V1.4微型试用成交缺少冻结计划血缘")
+                open_rows = connection.execute(
+                    """
+                    select ts_code, sum(remaining_share_quantity) as shares,
+                           sum(cost_basis_cny * remaining_share_quantity /
+                               original_share_quantity) as remaining_cost
+                    from manual_position_lot
+                    where account_id=%s and remaining_share_quantity>0
+                    group by ts_code
+                    """,
+                    (ACCOUNT_ID,),
+                ).fetchall()
+                market_value = sum(
+                    _marked_position_values(
+                        connection, open_rows, check["trade_date"]
+                    ).values(),
+                    Decimal("0"),
+                )
+                trial_budget = self._model_trial_budget_state(
+                    connection=connection,
+                    plan_id=plan_id,
+                    trade_date_value=check["trade_date"],
+                    observable_nav=Decimal(account["cash_balance_cny"]) + market_value,
+                    ts_code=str(check["ts_code"]),
+                    requested_gross=gross,
+                )
+                if trial_budget["hard_blocks"]:
+                    raise ManualTradingError(
+                        "成交登记时V1.4微型试用硬门禁已变化："
+                        + "；".join(trial_budget["hard_blocks"])
+                    )
             fill_id = uuid4()
             connection.execute(
                 """
@@ -2204,12 +2419,13 @@ class ManualTradingService:
                     fee_calculation_source, fee_policy_snapshot,
                     fee_quote_fingerprint, fee_confirmed_by, fee_confirmed_at,
                     research_template_code, research_observation_run_id,
-                    research_signal_snapshot, daily_candidate_freeze_id,
+                    model_trial_plan_id, research_signal_snapshot,
+                    daily_candidate_freeze_id,
                     screener_signal_snapshot, created_by
                 ) values (
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, clock_timestamp(), %s, %s, %s, %s, %s, %s
+                    %s, clock_timestamp(), %s, %s, %s, %s, %s, %s, %s
                 )
                 """,
                 (
@@ -2236,6 +2452,7 @@ class ManualTradingService:
                     actor,
                     check.get("research_template_code"),
                     check.get("research_observation_run_id"),
+                    check.get("model_trial_plan_id"),
                     Jsonb(_json_safe(check.get("research_signal_snapshot") or {})),
                     check.get("daily_candidate_freeze_id"),
                     Jsonb(_json_safe(check.get("screener_signal_snapshot") or {})),
@@ -2314,6 +2531,7 @@ class ManualTradingService:
                 "gate_exception": gate_exception,
                 "research_template_code": check.get("research_template_code"),
                 "research_observation_run_id": check.get("research_observation_run_id"),
+                "model_trial_plan_id": check.get("model_trial_plan_id"),
                 "result_boundary": (
                     "这是人工确认的券商成交回报；费用由系统按版本化口径估算，"
                     "最终以券商交割单逐笔对账为准，不是系统订单。"

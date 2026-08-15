@@ -658,6 +658,16 @@ def test_risk_monitor_is_frozen_point_in_time_and_auditable() -> None:
         / "app"
         / "risk_monitor_service.py"
     ).read_text("utf-8")
+    successor_migration = (
+        repo_root
+        / "apps"
+        / "api"
+        / "migrations"
+        / "0117_terminal_security_successor_evidence.sql"
+    ).read_text("utf-8")
+    repository = (
+        repo_root / "apps" / "api" / "app" / "data_repository.py"
+    ).read_text("utf-8")
 
     for table in (
         "risk_monitor_run",
@@ -673,6 +683,15 @@ def test_risk_monitor_is_frozen_point_in_time_and_auditable() -> None:
     assert "'official_benchmark_enabled', false" in service
     assert "set statement_timeout = '60s'" in service
     assert "Decimal" in service
+    assert "terminal_security_successor_mapping" in successor_migration
+    assert "'002505.SZ'" in successor_migration
+    assert "'400256'" in successor_migration
+    assert "automatic_valuation_allowed" in successor_migration
+    assert "mapping_status = 'verified'" in successor_migration
+    assert "price_evidence_status = 'available'" in successor_migration
+    assert "risk_monitor_terminal_position_evidence" in repository
+    assert "latest_zero_recovery_stress_nav" in repository
+    assert "latest_governed_nav" in repository
 
 
 def test_risk_monitor_request_rejects_unregistered_thresholds() -> None:

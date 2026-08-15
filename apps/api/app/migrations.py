@@ -1,12 +1,25 @@
 import hashlib
 import re
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 import psycopg
 
 MIGRATION_LOCK_ID = 932_028_001
+# 0117 was first deployed with an unconditional research-only seed row.  Fresh
+# databases do not necessarily contain that security, so the corrected SQL
+# makes the seed conditional.  Accept only the exact deployed checksum while
+# continuing to fail closed for every other historical migration mutation.
+LEGACY_MIGRATION_CHECKSUMS: Mapping[str, frozenset[str]] = {
+    "0117_terminal_security_successor_evidence": frozenset(
+        {"f146adb5962fa3a1522948a4c4e560e770bf08e4ddd4aefdd7f94a23dfceeb93"}
+    )
+}
+_verification_lock = RLock()
+_verified_schema_keys: set[tuple[str, str, str, str, str]] = set()
 
 
 class MigrationError(RuntimeError):
@@ -23,13 +36,61 @@ def _validate_schema_name(schema: str) -> str:
     return schema
 
 
+@lru_cache(maxsize=8)
+def _manifest_from_snapshot(
+    snapshot: tuple[tuple[str, int, int], ...],
+) -> dict[str, tuple[Path, str]]:
+    files = [Path(item[0]) for item in snapshot]
+    return {
+        path.stem: (path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in files
+    }
+
+
 def _migration_manifest() -> dict[str, tuple[Path, str]]:
     files = sorted(migration_directory().glob("*.sql"))
     if not files:
         raise MigrationError("未找到数据库迁移文件")
-    return {
-        path.stem: (path, hashlib.sha256(path.read_bytes()).hexdigest()) for path in files
-    }
+    snapshot = tuple(
+        (str(path.resolve()), path.stat().st_mtime_ns, path.stat().st_size)
+        for path in files
+    )
+    return _manifest_from_snapshot(snapshot)
+
+
+def migration_versions() -> tuple[str, ...]:
+    """Return the ordered migration contract used by tests and operators."""
+
+    return tuple(_migration_manifest())
+
+
+def latest_migration_version() -> str:
+    return migration_versions()[-1]
+
+
+def _verification_key(
+    connection: psycopg.Connection[dict[str, Any]],
+    schema: str,
+    manifest: Mapping[str, tuple[Path, str]],
+) -> tuple[str, str, str, str, str] | None:
+    info = getattr(connection, "info", None)
+    if info is None:
+        return None
+    host = str(getattr(info, "host", "") or "")
+    port = str(getattr(info, "port", "") or "")
+    database = str(getattr(info, "dbname", "") or "")
+    if not database:
+        return None
+    digest = hashlib.sha256(
+        "|".join(f"{version}:{item[1]}" for version, item in manifest.items()).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    return host, port, database, schema, digest
+
+
+def clear_migration_verification_cache() -> None:
+    with _verification_lock:
+        _verified_schema_keys.clear()
 
 
 def _validate_existing(
@@ -40,7 +101,8 @@ def _validate_existing(
         item = manifest.get(version)
         if item is None:
             raise MigrationError(f"数据库包含本地不存在的迁移{version}，禁止继续")
-        if item[1] != checksum:
+        accepted_checksums = LEGACY_MIGRATION_CHECKSUMS.get(version, frozenset())
+        if item[1] != checksum and checksum not in accepted_checksums:
             raise MigrationError(f"迁移{version}校验和不一致，禁止继续")
     return [version for version in manifest if version not in existing]
 
@@ -54,6 +116,11 @@ def verify_migrations(
 
     manifest = _migration_manifest()
     schema = _validate_schema_name(schema)
+    verification_key = _verification_key(connection, schema, manifest)
+    if verification_key is not None:
+        with _verification_lock:
+            if verification_key in _verified_schema_keys:
+                return
     try:
         relation = connection.execute(
             "select to_regclass(%s) as relation",
@@ -75,6 +142,9 @@ def verify_migrations(
         raise MigrationError(
             f"数据库存在未应用迁移：{preview}{suffix}；请先执行 tools/harness.ps1 migrate"
         )
+    if verification_key is not None:
+        with _verification_lock:
+            _verified_schema_keys.add(verification_key)
 
 
 def apply_migrations(
@@ -90,6 +160,7 @@ def apply_migrations(
         verify_migrations(connection, schema=schema)
         return []
 
+    clear_migration_verification_cache()
     manifest = _migration_manifest()
     schema = _validate_schema_name(schema)
     if target_version is not None and target_version not in manifest:

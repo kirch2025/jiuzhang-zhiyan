@@ -469,6 +469,23 @@ class BacktestCenterService:
                 if latest_model_comparison
                 else None
             )
+            latest_medium_turnover_comparison = connection.execute(
+                """
+                select id, comparison_version, status, assessment,
+                       source_model_comparison_batch_id,
+                       source_research_model_run_id, baseline_backtest_run_id,
+                       candidate_backtest_run_id, evaluation_start, evaluation_end,
+                       registered_contract, summary, evidence_fingerprint,
+                       model_parameter_changed, raw_model_score_changed,
+                       raw_model_ranking_changed, portfolio_membership_changed,
+                       parameter_search_performed, automatic_execution_allowed,
+                       completed_at
+                from backtest_medium_turnover_comparison_batch
+                where status='succeeded'
+                order by completed_at desc
+                limit 1
+                """
+            ).fetchone()
             latest_port_beta_comparison = connection.execute(
                 """
                 select id, comparison_version, assessment,
@@ -781,6 +798,11 @@ class BacktestCenterService:
                 "latest_model_stability": (
                     dict(latest_model_stability)
                     if latest_model_stability
+                    else None
+                ),
+                "latest_medium_turnover_comparison": (
+                    dict(latest_medium_turnover_comparison)
+                    if latest_medium_turnover_comparison
                     else None
                 ),
                 "latest_port_beta_comparison": (

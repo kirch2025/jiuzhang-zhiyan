@@ -87,6 +87,31 @@ def test_p2_backtest_contract_is_auditable_and_non_trading() -> None:
     assert "execute_live" not in migration
 
 
+def test_backtest_cleanup_never_deletes_append_only_audit_evidence() -> None:
+    class EmptyResult:
+        @staticmethod
+        def fetchone() -> dict[str, bool]:
+            return {"exists": False}
+
+    class RecordingConnection:
+        def __init__(self) -> None:
+            self.statements: list[str] = []
+
+        def execute(self, statement: str, _: object) -> EmptyResult:
+            self.statements.append(statement)
+            return EmptyResult()
+
+    connection = RecordingConnection()
+
+    ShortBacktestService._clear_evidence(connection, uuid4())
+
+    deletes = [statement for statement in connection.statements if statement.startswith("delete")]
+    assert all("backtest_beta_constraint_audit" not in statement for statement in deletes)
+    assert all("backtest_order_audit" not in statement for statement in deletes)
+    assert any("delete from backtest_signal_candidate" in statement for statement in deletes)
+    assert any("select exists" in statement for statement in connection.statements)
+
+
 def test_three_horizon_profiles_do_not_share_one_holding_rule() -> None:
     assert ENGINE_VERSION == "jz-daily-backtest-p2.0"
     by_horizon = {str(item["horizon_profile"]): item for item in PROFILE_CONFIGS}
@@ -103,9 +128,11 @@ def test_three_horizon_profiles_do_not_share_one_holding_rule() -> None:
 def test_backtest_endpoint_keeps_live_trading_disabled() -> None:
     root = migration_directory().parent / "app"
     main = (root / "main.py").read_text("utf-8")
+    read_model_router = (root / "operational_read_model_router.py").read_text("utf-8")
     service = (root / "backtest_center_service.py").read_text("utf-8")
 
-    assert '"/api/v1/backtests/readiness"' in main
+    assert "app.include_router(operational_read_model_router)" in main
+    assert '"/api/v1/backtests/readiness"' in read_model_router
     assert '"generic_execution_enabled": generic_execution_ready' in service
     assert '"live_trading_enabled": False' in service
     assert "generic_backtest_run_count" in service
